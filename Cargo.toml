@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "vudu/vudu_core",
+    "vudu/vudu_platform",
+    "doom/doom_wad",
+    "doom/doom_sim",
+    "doom/doom_app",
+]
+
+[workspace.package]
+edition = "2021"
+license = "GPL-2.0-or-later"

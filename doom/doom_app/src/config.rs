@@ -1,0 +1,499 @@
+//! 1:1 Vanilla Doom configuration persistence (`doom_og/m_misc.c::defaults[]`).
+//!
+//! Saves and loads every single setting from Vanilla Doom 1.10's `M_LoadDefaults`
+//! and `M_SaveDefaults` in the exact `<name>\t\t<value>` / `<name>\t\t"<str>"`
+//! format without interfering with Vudu's native audio subsystem.
+
+use std::env;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use vudu_platform::Key;
+
+// Vanilla Doom key codes (`doom_og/doomdef.h`)
+pub const KEY_RIGHTARROW: i32 = 0xae;
+pub const KEY_LEFTARROW: i32 = 0xac;
+pub const KEY_UPARROW: i32 = 0xad;
+pub const KEY_DOWNARROW: i32 = 0xaf;
+pub const KEY_ESCAPE: i32 = 27;
+pub const KEY_ENTER: i32 = 13;
+pub const KEY_TAB: i32 = 9;
+pub const KEY_BACKSPACE: i32 = 127;
+pub const KEY_PAUSE: i32 = 0xff;
+pub const KEY_EQUALS: i32 = 0x3d;
+pub const KEY_MINUS: i32 = 0x2d;
+pub const KEY_RSHIFT: i32 = 0x80 + 0x36; // 0xb6
+pub const KEY_RCTRL: i32 = 0x80 + 0x1d;  // 0x9d
+pub const KEY_RALT: i32 = 0x80 + 0x38;   // 0xb8
+pub const KEY_F1: i32 = 0x80 + 0x3b;
+pub const KEY_F2: i32 = 0x80 + 0x3c;
+pub const KEY_F3: i32 = 0x80 + 0x3d;
+pub const KEY_F4: i32 = 0x80 + 0x3e;
+pub const KEY_F5: i32 = 0x80 + 0x3f;
+pub const KEY_F6: i32 = 0x80 + 0x40;
+pub const KEY_F7: i32 = 0x80 + 0x41;
+pub const KEY_F8: i32 = 0x80 + 0x42;
+pub const KEY_F9: i32 = 0x80 + 0x43;
+pub const KEY_F10: i32 = 0x80 + 0x44;
+pub const KEY_F11: i32 = 0x80 + 0x57;
+pub const KEY_F12: i32 = 0x80 + 0x58;
+
+/// Complete Vanilla Doom 1.10 `defaults[]` configuration table (all 41 entries).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoomConfig {
+    pub mouse_sensitivity: i32,
+    pub sfx_volume: i32,
+    pub music_volume: i32,
+    pub show_messages: i32,
+
+    pub key_right: i32,
+    pub key_left: i32,
+    pub key_up: i32,
+    pub key_down: i32,
+    pub key_strafeleft: i32,
+    pub key_straferight: i32,
+    pub key_fire: i32,
+    pub key_use: i32,
+    pub key_strafe: i32,
+    pub key_speed: i32,
+
+    // Preserved for 1:1 Vanilla Linux Doom `.doomrc` parity (ignored by Vudu audio/input).
+    pub sndserver: String,
+    pub mb_used: i32,
+    pub mousedev: String,
+    pub mousetype: String,
+
+    pub use_mouse: i32,
+    pub novert: i32,
+    pub mouseb_fire: i32,
+    pub mouseb_strafe: i32,
+    pub mouseb_forward: i32,
+
+    pub use_joystick: i32,
+    pub joyb_fire: i32,
+    pub joyb_strafe: i32,
+    pub joyb_use: i32,
+    pub joyb_speed: i32,
+
+    pub screenblocks: i32,
+    pub detaillevel: i32,
+
+    pub snd_channels: i32,
+    pub soundfont: String,
+
+    pub usegamma: i32,
+
+    pub chatmacro: [String; 10],
+}
+
+impl Default for DoomConfig {
+    fn default() -> Self {
+        Self {
+            mouse_sensitivity: 5,
+            sfx_volume: 8,
+            music_volume: 8,
+            show_messages: 1,
+
+            key_right: KEY_RIGHTARROW,
+            key_left: KEY_LEFTARROW,
+            key_up: KEY_UPARROW,
+            key_down: KEY_DOWNARROW,
+            key_strafeleft: b',' as i32,
+            key_straferight: b'.' as i32,
+            key_fire: KEY_RCTRL,
+            key_use: b' ' as i32,
+            key_strafe: KEY_RALT,
+            key_speed: KEY_RSHIFT,
+
+            sndserver: "sndserver".to_string(),
+            mb_used: 2,
+            mousedev: "/dev/ttyS0".to_string(),
+            mousetype: "microsoft".to_string(),
+
+            use_mouse: 1,
+            novert: 1,
+            mouseb_fire: 0,
+            mouseb_strafe: 1,
+            mouseb_forward: 2,
+
+            use_joystick: 0,
+            joyb_fire: 0,
+            joyb_strafe: 1,
+            joyb_use: 3,
+            joyb_speed: 2,
+
+            screenblocks: 9,
+            detaillevel: 0,
+
+            snd_channels: 3,
+            soundfont: String::new(),
+
+            usegamma: 0,
+
+            chatmacro: [
+                "No".to_string(),
+                "I'm ready to kick butt!".to_string(),
+                "I'm OK.".to_string(),
+                "I'm not looking too good!".to_string(),
+                "Help!".to_string(),
+                "You suck!".to_string(),
+                "Next time, scumbag...".to_string(),
+                "Come here!".to_string(),
+                "I'll take care of it.".to_string(),
+                "Yes".to_string(),
+            ],
+        }
+    }
+}
+
+impl DoomConfig {
+    /// Vanilla default config path (`$HOME/.doomrc` on Unix, `default.cfg` on Windows).
+    pub fn default_path() -> PathBuf {
+        #[cfg(unix)]
+        {
+            if let Ok(home) = env::var("HOME") {
+                if !home.is_empty() {
+                    return PathBuf::from(home).join(".doomrc");
+                }
+            }
+            PathBuf::from("default.cfg")
+        }
+        #[cfg(not(unix))]
+        {
+            PathBuf::from("default.cfg")
+        }
+    }
+
+    /// Vanilla `M_LoadDefaults`: start from defaults, then override any keys present in `path`.
+    pub fn load(path: &Path) -> Self {
+        let mut cfg = Self::default();
+        let Ok(contents) = fs::read_to_string(path) else {
+            return cfg;
+        };
+        cfg.parse_str(&contents);
+        cfg
+    }
+
+    pub fn parse_str(&mut self, contents: &str) {
+        for raw_line in contents.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Some((key, rest)) = split_key_value(line) else {
+                continue;
+            };
+            let val = rest.trim();
+            if val.starts_with('"') && val.len() >= 2 && val.ends_with('"') {
+                let s = val[1..val.len() - 1].to_string();
+                self.apply_string(key, s);
+            } else if let Some(n) = parse_vanilla_int(val) {
+                self.apply_int(key, n);
+            }
+        }
+    }
+
+    fn apply_int(&mut self, key: &str, v: i32) {
+        match key {
+            "mouse_sensitivity" => self.mouse_sensitivity = v,
+            "sfx_volume" => self.sfx_volume = v,
+            "music_volume" => self.music_volume = v,
+            "show_messages" => self.show_messages = v,
+            "key_right" => self.key_right = v,
+            "key_left" => self.key_left = v,
+            "key_up" => self.key_up = v,
+            "key_down" => self.key_down = v,
+            "key_strafeleft" => self.key_strafeleft = v,
+            "key_straferight" => self.key_straferight = v,
+            "key_fire" => self.key_fire = v,
+            "key_use" => self.key_use = v,
+            "key_strafe" => self.key_strafe = v,
+            "key_speed" => self.key_speed = v,
+            "mb_used" => self.mb_used = v,
+            "use_mouse" => self.use_mouse = v,
+            "novert" => self.novert = v,
+            "mouseb_fire" => self.mouseb_fire = v,
+            "mouseb_strafe" => self.mouseb_strafe = v,
+            "mouseb_forward" => self.mouseb_forward = v,
+            "use_joystick" => self.use_joystick = v,
+            "joyb_fire" => self.joyb_fire = v,
+            "joyb_strafe" => self.joyb_strafe = v,
+            "joyb_use" => self.joyb_use = v,
+            "joyb_speed" => self.joyb_speed = v,
+            "screenblocks" => self.screenblocks = v,
+            "detaillevel" => self.detaillevel = v,
+            "snd_channels" => self.snd_channels = v,
+            "usegamma" => self.usegamma = v,
+            _ => {}
+        }
+    }
+
+    fn apply_string(&mut self, key: &str, s: String) {
+        match key {
+            "sndserver" => self.sndserver = s,
+            "soundfont" => self.soundfont = s,
+            "mousedev" => self.mousedev = s,
+            "mousetype" => self.mousetype = s,
+            "chatmacro0" => self.chatmacro[0] = s,
+            "chatmacro1" => self.chatmacro[1] = s,
+            "chatmacro2" => self.chatmacro[2] = s,
+            "chatmacro3" => self.chatmacro[3] = s,
+            "chatmacro4" => self.chatmacro[4] = s,
+            "chatmacro5" => self.chatmacro[5] = s,
+            "chatmacro6" => self.chatmacro[6] = s,
+            "chatmacro7" => self.chatmacro[7] = s,
+            "chatmacro8" => self.chatmacro[8] = s,
+            "chatmacro9" => self.chatmacro[9] = s,
+            _ => {}
+        }
+    }
+
+    /// Format all 41 Vanilla `defaults[]` entries identically to `M_SaveDefaults`.
+    pub fn to_vanilla_string(&self) -> String {
+        let mut out = String::with_capacity(1024);
+        macro_rules! wi {
+            ($name:expr, $val:expr) => {
+                out.push_str(&format!("{}\t\t{}\n", $name, $val));
+            };
+        }
+        macro_rules! ws {
+            ($name:expr, $val:expr) => {
+                out.push_str(&format!("{}\t\t\"{}\"\n", $name, $val));
+            };
+        }
+
+        wi!("mouse_sensitivity", self.mouse_sensitivity);
+        wi!("sfx_volume", self.sfx_volume);
+        wi!("music_volume", self.music_volume);
+        wi!("show_messages", self.show_messages);
+
+        wi!("key_right", self.key_right);
+        wi!("key_left", self.key_left);
+        wi!("key_up", self.key_up);
+        wi!("key_down", self.key_down);
+        wi!("key_strafeleft", self.key_strafeleft);
+        wi!("key_straferight", self.key_straferight);
+        wi!("key_fire", self.key_fire);
+        wi!("key_use", self.key_use);
+        wi!("key_strafe", self.key_strafe);
+        wi!("key_speed", self.key_speed);
+
+        ws!("sndserver", self.sndserver);
+        wi!("mb_used", self.mb_used);
+        ws!("mousedev", self.mousedev);
+        ws!("mousetype", self.mousetype);
+
+        wi!("use_mouse", self.use_mouse);
+        wi!("novert", self.novert);
+        wi!("mouseb_fire", self.mouseb_fire);
+        wi!("mouseb_strafe", self.mouseb_strafe);
+        wi!("mouseb_forward", self.mouseb_forward);
+
+        wi!("use_joystick", self.use_joystick);
+        wi!("joyb_fire", self.joyb_fire);
+        wi!("joyb_strafe", self.joyb_strafe);
+        wi!("joyb_use", self.joyb_use);
+        wi!("joyb_speed", self.joyb_speed);
+
+        wi!("screenblocks", self.screenblocks);
+        wi!("detaillevel", self.detaillevel);
+
+        wi!("snd_channels", self.snd_channels);
+        if !self.soundfont.is_empty() {
+            ws!("soundfont", self.soundfont);
+        }
+
+        wi!("usegamma", self.usegamma);
+
+        for i in 0..10 {
+            out.push_str(&format!("chatmacro{}\t\t\"{}\"\n", i, self.chatmacro[i]));
+        }
+
+        out
+    }
+
+    /// Vanilla `M_SaveDefaults`: write config file (silently ignored on I/O error if caller chooses).
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        fs::write(path, self.to_vanilla_string())
+    }
+}
+
+fn split_key_value(line: &str) -> Option<(&str, &str)> {
+    let idx = line.find(|c: char| c.is_ascii_whitespace())?;
+    let key = &line[..idx];
+    let rest = line[idx..].trim_start();
+    if key.is_empty() || rest.is_empty() {
+        return None;
+    }
+    Some((key, rest))
+}
+
+fn parse_vanilla_int(s: &str) -> Option<i32> {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        i32::from_str_radix(hex, 16).ok()
+    } else {
+        s.parse::<i32>().ok()
+    }
+}
+
+/// Human-readable name for a Vanilla Doom key code (for Setup UI display).
+pub fn doom_key_name(code: i32) -> String {
+    match code {
+        KEY_RIGHTARROW => "RIGHT".to_string(),
+        KEY_LEFTARROW => "LEFT".to_string(),
+        KEY_UPARROW => "UP".to_string(),
+        KEY_DOWNARROW => "DOWN".to_string(),
+        KEY_RCTRL => "CTRL".to_string(),
+        KEY_RALT => "ALT".to_string(),
+        KEY_RSHIFT => "SHIFT".to_string(),
+        KEY_ESCAPE => "ESC".to_string(),
+        KEY_ENTER => "ENTER".to_string(),
+        KEY_TAB => "TAB".to_string(),
+        KEY_BACKSPACE => "BKSP".to_string(),
+        KEY_PAUSE => "PAUSE".to_string(),
+        32 => "SPACE".to_string(),
+        KEY_F1 => "F1".to_string(),
+        KEY_F2 => "F2".to_string(),
+        KEY_F3 => "F3".to_string(),
+        KEY_F4 => "F4".to_string(),
+        KEY_F5 => "F5".to_string(),
+        KEY_F6 => "F6".to_string(),
+        KEY_F7 => "F7".to_string(),
+        KEY_F8 => "F8".to_string(),
+        KEY_F9 => "F9".to_string(),
+        KEY_F10 => "F10".to_string(),
+        KEY_F11 => "F11".to_string(),
+        KEY_F12 => "F12".to_string(),
+        33..=126 => format!("{}", (code as u8 as char).to_ascii_uppercase()),
+        _ => format!("0x{:02X}", code),
+    }
+}
+
+/// Returns `true` for hardcoded Vanilla Doom keys that cannot be bound in Setup:
+/// `Escape` (menu), `'1'..'8'` (weapon switching), `F1..F12` (system/menu),
+/// `Pause`, `Tab` (automap), and `Minus`/`Equals` (screen size).
+pub fn is_reserved_key(key: Key) -> bool {
+    matches!(
+        key,
+        Key::Escape
+            | Key::Tab
+            | Key::Pause
+            | Key::Minus
+            | Key::Equals
+            | Key::F1
+            | Key::F2
+            | Key::F3
+            | Key::F4
+            | Key::F5
+            | Key::F6
+            | Key::F7
+            | Key::F8
+            | Key::F9
+            | Key::F10
+            | Key::F11
+            | Key::F12
+            | Key::Char('1'..='8')
+    )
+}
+
+/// Convert a `vudu_platform::Key` into a Vanilla Doom key code for key-binding capture.
+pub fn platform_key_to_doom_code(key: Key) -> Option<i32> {
+    match key {
+        Key::Right => Some(KEY_RIGHTARROW),
+        Key::Left => Some(KEY_LEFTARROW),
+        Key::Up => Some(KEY_UPARROW),
+        Key::Down => Some(KEY_DOWNARROW),
+        Key::Space => Some(b' ' as i32),
+        Key::Enter => Some(KEY_ENTER),
+        Key::Tab => Some(KEY_TAB),
+        Key::Backspace | Key::Delete => Some(KEY_BACKSPACE),
+        Key::Pause => Some(KEY_PAUSE),
+        Key::Minus => Some(KEY_MINUS),
+        Key::Equals => Some(KEY_EQUALS),
+        Key::Shift => Some(KEY_RSHIFT),
+        Key::Ctrl => Some(KEY_RCTRL),
+        Key::Alt => Some(KEY_RALT),
+        Key::F1 => Some(KEY_F1),
+        Key::F2 => Some(KEY_F2),
+        Key::F3 => Some(KEY_F3),
+        Key::F4 => Some(KEY_F4),
+        Key::F5 => Some(KEY_F5),
+        Key::F6 => Some(KEY_F6),
+        Key::F7 => Some(KEY_F7),
+        Key::F8 => Some(KEY_F8),
+        Key::F9 => Some(KEY_F9),
+        Key::F10 => Some(KEY_F10),
+        Key::F11 => Some(KEY_F11),
+        Key::F12 => Some(KEY_F12),
+        Key::Char(c) if c.is_ascii_graphic() => Some(c.to_ascii_lowercase() as i32),
+        Key::Char(_) | Key::Escape => None,
+    }
+}
+
+/// Convert a saved Vanilla Doom key code back to a `vudu_platform::Key` for live polling.
+pub fn doom_code_to_platform_key(code: i32) -> Option<Key> {
+    match code {
+        KEY_RIGHTARROW => Some(Key::Right),
+        KEY_LEFTARROW => Some(Key::Left),
+        KEY_UPARROW => Some(Key::Up),
+        KEY_DOWNARROW => Some(Key::Down),
+        KEY_ESCAPE => Some(Key::Escape),
+        KEY_ENTER => Some(Key::Enter),
+        KEY_TAB => Some(Key::Tab),
+        KEY_BACKSPACE => Some(Key::Backspace),
+        KEY_PAUSE => Some(Key::Pause),
+        KEY_MINUS => Some(Key::Minus),
+        KEY_EQUALS => Some(Key::Equals),
+        KEY_RSHIFT => Some(Key::Shift),
+        KEY_RCTRL => Some(Key::Ctrl),
+        KEY_RALT => Some(Key::Alt),
+        KEY_F1 => Some(Key::F1),
+        KEY_F2 => Some(Key::F2),
+        KEY_F3 => Some(Key::F3),
+        KEY_F4 => Some(Key::F4),
+        KEY_F5 => Some(Key::F5),
+        KEY_F6 => Some(Key::F6),
+        KEY_F7 => Some(Key::F7),
+        KEY_F8 => Some(Key::F8),
+        KEY_F9 => Some(Key::F9),
+        KEY_F10 => Some(Key::F10),
+        KEY_F11 => Some(Key::F11),
+        KEY_F12 => Some(Key::F12),
+        32 => Some(Key::Space),
+        33..=126 => Some(Key::Char((code as u8 as char).to_ascii_lowercase())),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_all_41_vanilla_keys() {
+        let mut cfg = DoomConfig::default();
+        cfg.sfx_volume = 12;
+        cfg.screenblocks = 11;
+        cfg.detaillevel = 1;
+        cfg.show_messages = 0;
+        cfg.snd_channels = 8;
+        cfg.key_up = b'w' as i32;
+        cfg.chatmacro[1] = "Custom macro!".to_string();
+
+        let text = cfg.to_vanilla_string();
+        assert_eq!(text.lines().count(), 41);
+
+        let mut loaded = DoomConfig::default();
+        loaded.parse_str(&text);
+        assert_eq!(loaded, cfg);
+    }
+
+    #[test]
+    fn parses_hex_and_quoted_strings() {
+        let mut cfg = DoomConfig::default();
+        cfg.parse_str("key_fire\t\t0x9d\nchatmacro0\t\t\"Hello world\"\n");
+        assert_eq!(cfg.key_fire, 0x9d);
+        assert_eq!(cfg.chatmacro[0], "Hello world");
+    }
+}

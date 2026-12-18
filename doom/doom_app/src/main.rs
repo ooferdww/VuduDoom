@@ -1,0 +1,2065 @@
+mod config;
+mod render;
+mod setup;
+mod sound;
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use doom_sim::compat::{CompatFlags, CompatLevel};
+use doom_sim::demo::{TicCmd, VanillaDemo};
+use doom_sim::fixed::Fixed;
+use doom_sim::intermission::{
+    needs_commercial_finale, ExitKind, Finale, GameAction, GameMode, GameState, Intermission,
+};
+use doom_sim::level::Level;
+use doom_sim::player::{NetGameConfig, PlayerBody, BT_ATTACK, BT_CHANGE, BT_USE};
+use doom_sim::weapons::BT_WEAPONSHIFT;
+use doom_sim::rng::DoomRng;
+use doom_wad::map::MapLumps;
+use doom_wad::stack::WadStack;
+use vudu_platform::{DisplayWindow, Key, MouseButton, WindowConfig};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RefRow {
+    gametic: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    angle: u32,
+    momx: i32,
+    momy: i32,
+    prndindex: Option<u8>,
+}
+
+fn parse_ref_csv(csv_text: &str) -> Vec<RefRow> {
+    let mut rows = Vec::new();
+    for line in csv_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.starts_with("gametic,")
+        {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split(',').collect();
+        if cols.len() < 9 {
+            continue;
+        }
+        let (Ok(gametic), Ok(x), Ok(y), Ok(z), Ok(angle), Ok(momx), Ok(momy)) = (
+            cols[0].parse::<i32>(),
+            cols[3].parse::<i32>(),
+            cols[4].parse::<i32>(),
+            cols[5].parse::<i32>(),
+            cols[6].parse::<u32>(),
+            cols[7].parse::<i32>(),
+            cols[8].parse::<i32>(),
+        ) else {
+            continue;
+        };
+        let prndindex = cols.get(12).and_then(|s| s.parse::<u8>().ok());
+        rows.push(RefRow { gametic, x, y, z, angle, momx, momy, prndindex });
+    }
+    rows
+}
+
+fn find_player_start(lumps: &MapLumps, thing_type: i16) -> (Fixed, Fixed, u32) {
+    const ANG45: u32 = 0x2000_0000;
+    const TWO_POW_32: f64 = 4_294_967_296.0;
+
+    // Vanilla `P_SpawnPlayer`: when multiple Player 1 starts exist, the last one is the
+    // active player and earlier ones remain as voodoo dolls.
+    if let Some(mt) = lumps.things.iter().rfind(|t| t.thing_type == thing_type) {
+        let deg = mt.angle.rem_euclid(360) as u32;
+        let bam = if deg % 45 == 0 {
+            ANG45.wrapping_mul(deg / 45)
+        } else {
+            ((deg as f64) * (TWO_POW_32 / 360.0)).round() as u32
+        };
+        return (Fixed::from_int(mt.x as i32), Fixed::from_int(mt.y as i32), bam);
+    }
+    (Fixed::ZERO, Fixed::ZERO, 0)
+}
+
+fn format_map_name(mode: GameMode, episode: u8, map: u8) -> String {
+    match mode {
+        GameMode::Commercial => format!("MAP{:02}", map),
+        GameMode::Doom1 => format!("E{}M{}", episode, map),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_level_and_player(
+    stack: &WadStack,
+    mode: GameMode,
+    episode: u8,
+    map: u8,
+    map_name: &str,
+    skill: u8,
+    nomonsters: bool,
+    fast: bool,
+    respawn: bool,
+    prev_usedown: bool,
+    prev_attackdown: bool,
+    compat: CompatFlags,
+    rng: &mut DoomRng,
+) -> (MapLumps, Level, PlayerBody) {
+    load_level_and_player_net(
+        stack, mode, episode, map, map_name, skill, nomonsters, fast, respawn,
+        prev_usedown, prev_attackdown, compat, rng, NetGameConfig::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_level_and_player_net(
+    stack: &WadStack,
+    mode: GameMode,
+    episode: u8,
+    map: u8,
+    map_name: &str,
+    skill: u8,
+    nomonsters: bool,
+    fast: bool,
+    respawn: bool,
+    prev_usedown: bool,
+    prev_attackdown: bool,
+    compat: CompatFlags,
+    rng: &mut DoomRng,
+    net: NetGameConfig,
+) -> (MapLumps, Level, PlayerBody) {
+    let lumps = MapLumps::load(stack, map_name).unwrap_or_else(|| {
+        eprintln!("Failed to load map lumps for {}", map_name);
+        process::exit(1);
+    });
+    let mut level = Level::from_map_lumps_with_netgame(&lumps, skill, nomonsters, net, compat, rng).unwrap_or_else(|| {
+        eprintln!("Failed to construct runtime Level for {}", map_name);
+        process::exit(1);
+    });
+    level.episode = episode;
+    level.map = map;
+    level.is_commercial = mode == GameMode::Commercial;
+    level.fastparm = fast || skill == 4;
+    level.respawnmonsters = respawn || skill == 4;
+    level.load_texture_heights(stack);
+    let console_idx = net.consoleplayer.min(3);
+    let mut body = if net.deathmatch != 0 {
+        level.pbodies[console_idx].take().unwrap_or_else(|| {
+            let (sx, sy, sangle) = find_player_start(&lumps, console_idx as i16 + 1);
+            let ss_idx = level.point_in_subsector(sx, sy);
+            let sec_idx = level.subsectors.get(ss_idx).map(|s| s.sector).unwrap_or(0);
+            let sec = &level.sectors[sec_idx];
+            PlayerBody::spawn(sx, sy, sec.floor_height, sec.ceiling_height, sangle)
+        })
+    } else {
+        let (sx, sy, sangle) = find_player_start(&lumps, console_idx as i16 + 1);
+        let ss_idx = level.point_in_subsector(sx, sy);
+        let sec_idx = level.subsectors.get(ss_idx).map(|s| s.sector).unwrap_or(0);
+        let sec = &level.sectors[sec_idx];
+        PlayerBody::spawn(sx, sy, sec.floor_height, sec.ceiling_height, sangle)
+    };
+    body.player_index = console_idx;
+    level.set_player_block_position(body.x, body.y);
+    body.usedown = prev_usedown;
+    body.attackdown = prev_attackdown;
+    (lumps, level, body)
+}
+
+fn usage() -> ! {
+    eprintln!("Usage:");
+    eprintln!("  doom_app <wad_path> -cl <complevel> [-warp <map> | -ep <ep> -warp <map> | -warp <ep> <map>] [-skill <1-5>] [-nomonsters] [-fast] [-respawn] [-file <pwad...>] [-config <path>]");
+    eprintln!("  doom_app [wad_path] --setup [-config <path>]");
+    eprintln!("  doom_app <wad_path> -cl <complevel> -playdemo <demo_lmp_or_lump> [-skiptic <tic>] [-file <pwad...>] [-config <path>]");
+    eprintln!("  doom_app <wad_path> -cl <complevel> -tel_check -tel_demo <dir_or_lmp> [-tel_csv <dir_or_csv>] [-file <pwad...>] [-trace-rng <tic|s:e>] [-trace-sim <tic|s:e>]");
+    process::exit(2);
+}
+
+/// Parses a 1- or 2-digit positive integer (e.g. "6", "06", "15", "32").
+/// Rejects negative numbers, zero, 3+ digit numbers, and non-ASCII-digit tokens.
+fn parse_two_digit_pos(s: &str) -> Option<u8> {
+    if s.is_empty() || s.len() > 2 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let val = s.parse::<u8>().ok()?;
+    if val == 0 { None } else { Some(val) }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StartParams {
+    autostart: bool,
+    episode: u8,
+    map: u8,
+    skill: u8,
+    deathmatch: u8,
+    level_timer_mins: Option<i32>,
+}
+
+impl Default for StartParams {
+    fn default() -> Self {
+        Self {
+            autostart: false,
+            episode: 1,
+            map: 1,
+            skill: 2, // `sk_medium` (Hurt Me Plenty)
+            deathmatch: 0,
+            level_timer_mins: None,
+        }
+    }
+}
+
+fn load_playdemo_bytes(stack: &WadStack, name: &str) -> Vec<u8> {
+    let p = Path::new(name);
+    if p.is_file() {
+        return fs::read(p).unwrap_or_else(|e| {
+            eprintln!("Failed to read demo '{}': {}", name, e);
+            process::exit(1);
+        });
+    }
+    let with_ext = format!("{}.lmp", name);
+    let p_ext = Path::new(&with_ext);
+    if p_ext.is_file() {
+        return fs::read(p_ext).unwrap_or_else(|e| {
+            eprintln!("Failed to read demo '{}': {}", with_ext, e);
+            process::exit(1);
+        });
+    }
+    if let Some(lump) = stack.lump_data_by_name(&name.to_ascii_uppercase()) {
+        return lump.to_vec();
+    }
+    eprintln!("Failed to find demo '{}' (tried file, {}.lmp, and WAD lump)", name, name);
+    process::exit(1);
+}
+
+fn load_wad_stack(iwad_path: &str, pwad_paths: &[String]) -> WadStack {
+    let mut stack = WadStack::new();
+    for path in std::iter::once(iwad_path).chain(pwad_paths.iter().map(String::as_str)) {
+        let bytes = fs::read(path).unwrap_or_else(|e| {
+            eprintln!("Failed to read WAD/lump '{}': {}", path, e);
+            process::exit(1);
+        });
+        println!(" adding {}", path);
+        stack.add_file_bytes(path, bytes).unwrap_or_else(|e| {
+            eprintln!("Invalid WAD/lump '{}': {}", path, e);
+            process::exit(1);
+        });
+    }
+    stack
+}
+
+fn run_screen_wipe(
+    window: &mut DisplayWindow,
+    pal: &render::Palette,
+    rgb: &mut [u32],
+    fb: &mut render::Framebuffer,
+    wipe: &mut render::wipe::ScreenWipe,
+    start_pixels: &[u8],
+    end_pixels: &[u8],
+    tic_dur: Duration,
+    next_tic: &mut Instant,
+    allow_escape_abort: bool,
+    menu: Option<&render::menu::Menu>,
+) -> bool {
+    wipe.init_melt(start_pixels, end_pixels);
+    *next_tic = Instant::now();
+    loop {
+        window.poll_events();
+        if !window.is_open() || (allow_escape_abort && window.escape_pressed()) {
+            return false;
+        }
+        let done = wipe.step_melt(fb);
+        if let Some(m) = menu {
+            m.draw(fb);
+        }
+        fb.to_rgb_buffer(pal, rgb);
+        window.present_argb(rgb, render::SCREEN_WIDTH, render::SCREEN_HEIGHT);
+        *next_tic += tic_dur;
+        let now = Instant::now();
+        if *next_tic > now {
+            thread::sleep(*next_tic - now);
+        }
+        if done {
+            *next_tic = Instant::now();
+            return true;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_interactive_map(
+    stack: &WadStack,
+    start: StartParams,
+    cli_nomonsters: bool,
+    cli_fast: bool,
+    cli_respawn: bool,
+    playdemo: Option<VanillaDemo>,
+    skiptic: usize,
+    cfg: &mut config::DoomConfig,
+    config_path: &std::path::Path,
+    compat: CompatFlags,
+) {
+    let mode = if stack.find_lump("MAP01").is_some() {
+        GameMode::Commercial
+    } else {
+        GameMode::Doom1
+    };
+    let mut demo_playback = playdemo.is_some();
+    let mut singledemo = playdemo.is_some();
+    let mut demo_tic_idx: usize = 0;
+
+    let mut episode = playdemo
+        .as_ref()
+        .map(|d| d.header.episode.max(1))
+        .unwrap_or(start.episode);
+    let mut current_map = playdemo
+        .as_ref()
+        .map(|d| d.header.map.max(1))
+        .unwrap_or(start.map);
+    let mut current_skill: u8 = playdemo
+        .as_ref()
+        .map(|d| d.header.skill)
+        .unwrap_or(start.skill);
+    let mut nomonsters = playdemo
+        .as_ref()
+        .map(|d| d.header.nomonsters)
+        .unwrap_or(cli_nomonsters);
+    let mut fast = playdemo
+        .as_ref()
+        .map(|d| d.header.fast)
+        .unwrap_or(cli_fast);
+    let mut respawn = playdemo
+        .as_ref()
+        .map(|d| d.header.respawn)
+        .unwrap_or(cli_respawn);
+    let mut map_name = format_map_name(mode, episode, current_map);
+    let mut rng = DoomRng::new();
+    let (lumps, mut level, mut body) = load_level_and_player(
+        stack,
+        mode,
+        episode,
+        current_map,
+        &map_name,
+        current_skill,
+        nomonsters,
+        fast,
+        respawn,
+        demo_playback,
+        demo_playback,
+        compat,
+        &mut rng,
+    );
+    if start.deathmatch != 0 {
+        level.netgame = true;
+        level.deathmatch = start.deathmatch;
+        body.cards = [true; 6];
+        if let Some(mins) = start.level_timer_mins {
+            level.level_timer_tics = Some(mins * 60 * 35);
+        }
+    }
+
+    let title = if demo_playback {
+        format!("Vudu Doom - Demo ({})", map_name)
+    } else if start.autostart {
+        format!("Vudu Doom - {}", map_name)
+    } else {
+        "Vudu Doom".to_string()
+    };
+    let mut window = DisplayWindow::open(WindowConfig::new(
+        title,
+        render::SCREEN_WIDTH,
+        render::SCREEN_HEIGHT,
+        2,
+    ))
+    .unwrap_or_else(|e| {
+        eprintln!("Failed to open window: {}", e);
+        process::exit(1);
+    });
+
+    let playpal = stack.lump_data_by_name("PLAYPAL").unwrap_or_else(|| {
+        eprintln!("PLAYPAL lump not found in WAD");
+        process::exit(1);
+    });
+    let mut pal = render::Palette::from_playpal(playpal);
+    let mut sbar = render::statusbar::StatusBar::load(|name| stack.lump_data_by_name(name));
+    sbar.start(&body);
+    let mut hud = render::hud::HudMessenger::load(stack);
+    let mut menu = render::menu::Menu::load(stack, mode);
+    menu.screen_size = (cfg.screenblocks.clamp(3, 11) - 3) as u8;
+    menu.detail_level = if cfg.detaillevel != 0 { 1 } else { 0 };
+    menu.sfx_volume = cfg.sfx_volume.clamp(0, 15) as u8;
+    menu.music_volume = cfg.music_volume.clamp(0, 15) as u8;
+    menu.mouse_sensitivity = cfg.mouse_sensitivity.clamp(0, 9) as u8;
+    menu.show_messages = cfg.show_messages != 0;
+    menu.usegamma = cfg.usegamma.clamp(0, 4) as usize;
+    pal.set_gamma(menu.usegamma);
+    let view_border = render::viewport::ViewBorder::load(stack, mode);
+    let pause_patch = stack.lump_data_by_name("M_PAUSE").map(|b| b.to_vec());
+    let wi_render = render::intermission::IntermissionRenderer::load(stack);
+    let fin_render = render::finale::FinaleRenderer::load(stack);
+    let mut wipe = render::wipe::ScreenWipe::new();
+    let mut mouse_turn_accum: f64 = 0.0;
+    let mut mouse_fwd_accum: f64 = 0.0;
+    let mut atlas = render::textures::TextureAtlas::load(stack);
+    let mut rmap = render::viewport::RenderMap::build(
+        &lumps,
+        stack,
+        &mut atlas,
+        mode,
+        episode,
+        current_map,
+    );
+    let mut fb = render::Framebuffer::new();
+    let mut vp_renderer = render::viewport::ViewportRenderer::new();
+    let mut rgb = vec![0u32; render::SCREEN_WIDTH * render::SCREEN_HEIGHT];
+    let sf_path = if cfg.soundfont.is_empty() {
+        None
+    } else {
+        Some(std::path::Path::new(&cfg.soundfont))
+    };
+    let mut sound = sound::DoomSound::new(stack, menu.sfx_volume, menu.music_volume, sf_path);
+    sound.set_num_channels(cfg.snd_channels.clamp(1, 8) as usize);
+
+    let mut gamestate = if demo_playback || start.autostart {
+        if !(demo_playback && skiptic > 0) {
+            sound.start_level(stack, mode, episode, current_map);
+        }
+        GameState::Level
+    } else {
+        sound.start_music(stack, sound::title_music(mode));
+        GameState::DemoScreen
+    };
+    let mut wipe_gamestate = Some(gamestate);
+    let mut usergame = start.autostart && !demo_playback;
+    let mut gameaction = GameAction::Nothing;
+    let mut intermission: Option<Intermission> = None;
+    let mut finale: Option<Finale> = None;
+    let mut last_exit = ExitKind::Normal;
+    let mut didsecret = false;
+    let mut dofrags_accum: i32 = 0;
+    let mut level_time = 0i32;
+    let mut paused = false;
+    let mut app_tic = 0i32;
+
+    let tic_dur = Duration::from_nanos(1_000_000_000 / 35);
+    let mut next_tic = Instant::now();
+
+    while window.is_open() {
+        window.poll_events();
+        if !window.is_open() {
+            break;
+        }
+        app_tic = app_tic.wrapping_add(1);
+
+        // Route discrete key-down events to the Vanilla menu (`M_Responder`).
+        let mut quit_requested = false;
+        for key in window.take_key_events() {
+            if gamestate == GameState::DemoScreen
+                && !menu.is_active()
+                && matches!(key, Key::Enter | Key::Space)
+            {
+                menu.start_control_panel();
+                continue;
+            }
+            let was_menu_active = menu.is_active();
+            if let Some(cmd) = menu.handle_key(key, usergame, app_tic) {
+                match cmd {
+                    render::menu::MenuCommand::NewGame { skill, episode: ep, map } => {
+                        // Vanilla `G_CheckDemoStatus`: reset demo flags when leaving demo playback.
+                        demo_playback = false;
+                        singledemo = false;
+                        paused = false;
+                        nomonsters = cli_nomonsters;
+                        fast = cli_fast;
+                        respawn = cli_respawn;
+                        current_skill = skill;
+                        episode = ep;
+                        current_map = map;
+                        map_name = format_map_name(mode, episode, current_map);
+                        rng = DoomRng::new();
+                        let (new_lumps, new_level, new_body) = load_level_and_player(
+                            stack,
+                            mode,
+                            episode,
+                            current_map,
+                            &map_name,
+                            current_skill,
+                            nomonsters,
+                            fast,
+                            respawn,
+                            false,
+                            false,
+                            compat,
+                            &mut rng,
+                        );
+                        rmap = render::viewport::RenderMap::build(
+                            &new_lumps,
+                            stack,
+                            &mut atlas,
+                            mode,
+                            episode,
+                            current_map,
+                        );
+                        level = new_level;
+                        body = new_body;
+                        sbar.start(&body);
+                        hud.start();
+                        sound.start_level(stack, mode, episode, current_map);
+                        intermission = None;
+                        finale = None;
+                        level_time = 0;
+                        usergame = true;
+                        gamestate = GameState::Level;
+                        wipe_gamestate = None;
+                        gameaction = GameAction::Nothing;
+                    }
+                    render::menu::MenuCommand::EndGame => {
+                        demo_playback = false;
+                        singledemo = false;
+                        paused = false;
+                        nomonsters = cli_nomonsters;
+                        fast = cli_fast;
+                        respawn = cli_respawn;
+                        intermission = None;
+                        finale = None;
+                        usergame = false;
+                        gamestate = GameState::DemoScreen;
+                        sound.start_music(stack, sound::title_music(mode));
+                        wipe_gamestate = None;
+                        gameaction = GameAction::Nothing;
+                    }
+                    render::menu::MenuCommand::Quit => {
+                        quit_requested = true;
+                        break;
+                    }
+                }
+            } else if !was_menu_active && !menu.is_active() && gamestate == GameState::Level && key == Key::Enter {
+                hud.on_key_enter();
+            }
+            if let Some((msg, force)) = menu.take_hud_message() {
+                hud.push_message(msg, force);
+            }
+        }
+        if quit_requested {
+            break;
+        }
+
+        let skipping = demo_playback && demo_tic_idx < skiptic;
+
+        // Always animate the menu skull (`M_Ticker`).
+        if !skipping {
+            menu.tick();
+        }
+
+        // Vanilla `G_Ticker`: during demo playback, `PST_REBORN` reloads the current level
+        // at the start of the tic (matching `G_DoReborn` -> `G_DoLoadLevel`).
+        if demo_playback
+            && gamestate == GameState::Level
+            && body.player_state == doom_sim::player::PlayerState::Reborn
+        {
+            let (new_lumps, new_level, new_body) = load_level_and_player(
+                stack,
+                mode,
+                episode,
+                current_map,
+                &map_name,
+                current_skill,
+                nomonsters,
+                fast,
+                respawn,
+                true,
+                true,
+                compat,
+                &mut rng,
+            );
+            rmap = render::viewport::RenderMap::build(
+                &new_lumps,
+                stack,
+                &mut atlas,
+                mode,
+                episode,
+                current_map,
+            );
+            level = new_level;
+            body = new_body;
+            sbar.start(&body);
+            hud.start();
+            if !skipping {
+                sound.start_level(stack, mode, episode, current_map);
+                wipe_gamestate = None;
+            }
+            level_time = 0;
+        }
+
+        // Process pending GameAction at start of tic (`G_Ticker`).
+        while gameaction != GameAction::Nothing {
+            match gameaction {
+                GameAction::Completed => {
+                    gameaction = GameAction::Nothing;
+                    let exit = level.exit_requested.take().unwrap_or(ExitKind::Normal);
+                    last_exit = exit;
+                    if mode == GameMode::Doom1 && current_map == 8 {
+                        finale = Some(Finale::start_doom1(
+                            episode,
+                            current_map,
+                            render::finale::doom1_finale_text_len(episode),
+                        ));
+                        if !skipping {
+                            sound.change_music(stack, sound::MusicId::Victor, true);
+                        }
+                        gamestate = GameState::Finale;
+                    } else {
+                        if mode == GameMode::Doom1 && current_map == 9 {
+                            didsecret = true;
+                        }
+                        if level.netgame {
+                            let mut players_arr = [body; doom_sim::player::MAXPLAYERS];
+                            for i in 0..doom_sim::player::MAXPLAYERS {
+                                players_arr[i] = *doom_sim::player::pbody(&level, &body, i);
+                            }
+                            intermission = Some(Intermission::start_netgame(
+                                mode,
+                                episode,
+                                current_map,
+                                exit,
+                                didsecret,
+                                level_time,
+                                &players_arr,
+                                level.playeringame,
+                                level.netgame,
+                                level.deathmatch,
+                                level.totalkills.max(1) as i32,
+                                level.totalitems.max(1) as i32,
+                                level.totalsecret.max(1) as i32,
+                                level.compat,
+                                &mut dofrags_accum,
+                            ));
+                        } else {
+                            intermission = Some(Intermission::start(
+                                mode,
+                                episode,
+                                current_map,
+                                exit,
+                                didsecret,
+                                level_time,
+                                level.killcount as i32,
+                                level.totalkills.max(1) as i32,
+                                body.item_count as i32,
+                                level.totalitems.max(1) as i32,
+                                body.secret_count as i32,
+                                level.totalsecret.max(1) as i32,
+                                level.compat,
+                            ));
+                        }
+                        if exit == ExitKind::Secret {
+                            didsecret = true;
+                        }
+                        if !skipping {
+                            sound.change_music(stack, sound::intermission_music(mode), true);
+                        }
+                        gamestate = GameState::Intermission;
+                    }
+                }
+                GameAction::WorldDone => {
+                    gameaction = GameAction::Nothing;
+                    if let Some(wi) = intermission.take() {
+                        current_map = wi.next_map;
+                    } else if let Some(fin) = finale.take() {
+                        current_map = fin.next_map;
+                    }
+                    map_name = format_map_name(mode, episode, current_map);
+                    let was_dead = body.player_state == doom_sim::player::PlayerState::Dead;
+                    let prev_weapons = body.weapons;
+                    let prev_health = body.health;
+                    let prev_armorpoints = body.armorpoints;
+                    let prev_armortype = body.armortype;
+                    let (new_lumps, new_level, mut new_body) = load_level_and_player(
+                        stack,
+                        mode,
+                        episode,
+                        current_map,
+                        &map_name,
+                        current_skill,
+                        nomonsters,
+                        fast,
+                        respawn,
+                        body.usedown,
+                        body.attackdown,
+                        compat,
+                        &mut rng,
+                    );
+                    rmap = render::viewport::RenderMap::build(
+                        &new_lumps,
+                        stack,
+                        &mut atlas,
+                        mode,
+                        episode,
+                        current_map,
+                    );
+                    if !was_dead {
+                        new_body.weapons = prev_weapons;
+                        new_body.weapons.setup_psprites();
+                        new_body.health = prev_health;
+                        new_body.armorpoints = prev_armorpoints;
+                        new_body.armortype = prev_armortype;
+                    }
+                    level = new_level;
+                    body = new_body;
+                    sbar.start(&body);
+                    hud.start();
+                    if !skipping {
+                        sound.start_level(stack, mode, episode, current_map);
+                        // Vanilla `P_SetupPsprites` -> `P_BringUpWeapon` (`p_pspr.c:145-146`):
+                        // entering a level while holding the chainsaw plays `sfx_sawup` immediately.
+                        if body.weapons.ready_weapon == doom_sim::weapons::WP_CHAINSAW {
+                            sound.handle_event(
+                                doom_sim::sound::SoundEvent::Start {
+                                    sfx: doom_sim::sound::SfxId::Sawup,
+                                    origin: doom_sim::sound::SoundOrigin::Player,
+                                },
+                                body.x.0,
+                                body.y.0,
+                                body.angle,
+                                current_map,
+                            );
+                        }
+                    }
+                    level_time = 0;
+                    gamestate = GameState::Level;
+                }
+                GameAction::Nothing => {}
+            }
+        }
+
+        // Capture pointer only during active interactive gameplay; keep cursor uncaptured
+        // and visible on title/demo screens, menu, intermission, finale, and `-playdemo`.
+        let want_capture = cfg.use_mouse != 0
+            && !menu.is_active()
+            && !demo_playback
+            && gamestate == GameState::Level;
+        window.set_mouse_capture(want_capture);
+        let (raw_dx, raw_dy) = window.take_mouse_delta();
+
+        let mouse_btn_down = |code: i32| -> bool {
+            if !want_capture {
+                return false;
+            }
+            match code {
+                0 => window.is_mouse_button_down(MouseButton::Left),
+                1 => window.is_mouse_button_down(MouseButton::Right),
+                2 => window.is_mouse_button_down(MouseButton::Middle),
+                _ => false,
+            }
+        };
+
+        // Config-driven Vanilla `G_BuildTiccmd` (`doom_og/g_game.c:260-355`).
+        const FORWARDMOVE: [i8; 2] = [0x19, 0x32]; // [25, 50]
+        const SIDEMOVE: [i8; 2] = [0x18, 0x28];    // [24, 40]
+        const ANGLETURN: [i16; 2] = [640, 1280];
+        const MAXPLMOVE: i32 = 50;
+
+        let key_down = |code: i32| {
+            config::doom_code_to_platform_key(code).is_some_and(|k| window.is_key_down(k))
+        };
+        let speed = usize::from(key_down(cfg.key_speed));
+        let strafe = key_down(cfg.key_strafe) || mouse_btn_down(cfg.mouseb_strafe);
+
+        let mut forward_move_i32: i32 = 0;
+        if key_down(cfg.key_up) || mouse_btn_down(cfg.mouseb_forward) {
+            forward_move_i32 += FORWARDMOVE[speed] as i32;
+        }
+        if key_down(cfg.key_down) {
+            forward_move_i32 -= FORWARDMOVE[speed] as i32;
+        }
+        let mut side_move_i32: i32 = 0;
+        if key_down(cfg.key_straferight) {
+            side_move_i32 += SIDEMOVE[speed] as i32;
+        }
+        if key_down(cfg.key_strafeleft) {
+            side_move_i32 -= SIDEMOVE[speed] as i32;
+        }
+        let mut angle_turn: i16 = 0;
+        if strafe {
+            if key_down(cfg.key_right) {
+                side_move_i32 += SIDEMOVE[speed] as i32;
+            }
+            if key_down(cfg.key_left) {
+                side_move_i32 -= SIDEMOVE[speed] as i32;
+            }
+        } else {
+            if key_down(cfg.key_left) {
+                angle_turn = angle_turn.saturating_add(ANGLETURN[speed]);
+            }
+            if key_down(cfg.key_right) {
+                angle_turn = angle_turn.saturating_sub(ANGLETURN[speed]);
+            }
+        }
+
+        // Unaccelerated raw mouse input (pure linear sensitivity, zero acceleration).
+        if want_capture {
+            let sens = (menu.mouse_sensitivity as f64 + 5.0) * 1.6;
+            if strafe {
+                side_move_i32 += (raw_dx * (menu.mouse_sensitivity as f64 + 5.0) * 0.2).round() as i32;
+            } else {
+                mouse_turn_accum -= raw_dx * sens;
+                let turn_delta = mouse_turn_accum.trunc();
+                mouse_turn_accum -= turn_delta;
+                let clamped = turn_delta.clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+                angle_turn = angle_turn.saturating_add(clamped);
+            }
+            if cfg.novert == 0 {
+                mouse_fwd_accum -= raw_dy * (menu.mouse_sensitivity as f64 + 5.0) * 0.1;
+                let fwd_delta = mouse_fwd_accum.trunc();
+                mouse_fwd_accum -= fwd_delta;
+                forward_move_i32 += fwd_delta as i32;
+            } else {
+                mouse_fwd_accum = 0.0;
+            }
+        } else {
+            mouse_turn_accum = 0.0;
+            mouse_fwd_accum = 0.0;
+        }
+
+        let forward_move = forward_move_i32.clamp(-MAXPLMOVE, MAXPLMOVE) as i8;
+        let side_move = side_move_i32.clamp(-MAXPLMOVE, MAXPLMOVE) as i8;
+
+        let mut buttons: u8 = 0;
+        if key_down(cfg.key_use) {
+            buttons |= BT_USE;
+        }
+        if key_down(cfg.key_fire) || mouse_btn_down(cfg.mouseb_fire) {
+            buttons |= BT_ATTACK;
+        }
+        // Vanilla `G_BuildTiccmd` (`doom_og/g_game.c:342-348`): keys '1'..'8' (`0..NUMWEAPONS-1`).
+        for i in 0u8..8 {
+            let ch = (b'1' + i) as char;
+            if window.is_key_down(Key::Char(ch)) {
+                buttons |= BT_CHANGE | (i << BT_WEAPONSHIFT);
+                break;
+            }
+        }
+
+        let mut cmd = if demo_playback {
+            if let Some(demo) = playdemo.as_ref() {
+                if let Some(&demo_cmd) = demo.tics.get(demo_tic_idx) {
+                    demo_tic_idx += 1;
+                    // Vanilla `G_Ticker` (`doom_og/g_game.c`): handle `BT_SPECIAL | BTS_PAUSE`.
+                    if (demo_cmd.buttons & 0x80) != 0 && (demo_cmd.buttons & 0x03) == 1 {
+                        paused = !paused;
+                    }
+                    demo_cmd
+                } else {
+                    // Vanilla `G_CheckDemoStatus` (`g_game.c:1660`): quit cleanly when `singledemo`.
+                    if singledemo {
+                        break;
+                    }
+                    demo_playback = false;
+                    TicCmd::default()
+                }
+            } else {
+                demo_playback = false;
+                TicCmd::default()
+            }
+        } else {
+            TicCmd {
+                forward_move,
+                side_move,
+                angle_turn,
+                buttons,
+            }
+        };
+        // DSDA/Doom `G_Ticker` clears `BT_SPECIAL` buttons before intermission/finale ticks.
+        if (cmd.buttons & 0x80) != 0 {
+            cmd.buttons = 0;
+        }
+
+        // Vanilla `P_Ticker` (`p_tick.c:139-145`): pause single-player simulation while menu
+        // is active, EXCEPT during `demoplayback` (demo keeps running behind the menu).
+        level.game_time = app_tic.wrapping_sub(1);
+        if !menu.is_active() || demo_playback {
+            match gamestate {
+                GameState::Level => {
+                    if !paused {
+                        body.tick_movement_in_level(&cmd, &mut level, &mut rng);
+                        sbar.tick(&body);
+                        hud.tick(&mut body.message, menu.show_messages);
+                        level_time += 1;
+                        if !demo_playback
+                            && body.player_state == doom_sim::player::PlayerState::Reborn
+                        {
+                            rng = DoomRng::new();
+                            let (new_lumps, new_level, new_body) = load_level_and_player(
+                                stack,
+                                mode,
+                                episode,
+                                current_map,
+                                &map_name,
+                                current_skill,
+                                nomonsters,
+                                fast,
+                                respawn,
+                                false,
+                                false,
+                                compat,
+                                &mut rng,
+                            );
+                            level = new_level;
+                            body = new_body;
+                            sbar.start(&body);
+                            hud.start();
+                            sound.start_level(stack, mode, episode, current_map);
+                            rmap = render::viewport::RenderMap::build(
+                                &new_lumps,
+                                stack,
+                                &mut atlas,
+                                mode,
+                                episode,
+                                current_map,
+                            );
+                            level_time = 0;
+                            wipe_gamestate = None;
+                        }
+                        if skipping {
+                            level.sound_events.clear();
+                        } else {
+                            // All sim sound events are queued on `Level` in exact
+                            // chronological order (player + world thinkers), so drain
+                            // once here to preserve Vanilla `S_StartSound` ordering.
+                            for ev in level.sound_events.drain(..) {
+                                sound.handle_event(ev, body.x.0, body.y.0, body.angle, current_map);
+                            }
+                            sound.update(body.x.0, body.y.0, body.angle, current_map);
+                        }
+                        if level.exit_requested.is_some() {
+                            gameaction = GameAction::Completed;
+                        }
+                    }
+                }
+                GameState::Intermission => {
+                    if let Some(wi) = intermission.as_mut() {
+                        let done = wi.tick(&cmd, &mut body.attackdown, &mut body.usedown);
+                        if !skipping {
+                            if let Some(sfx) = wi.take_sound() {
+                                sound.play_global(sfx);
+                            }
+                        } else {
+                            let _ = wi.take_sound();
+                        }
+                        if done {
+                            if needs_commercial_finale(mode, current_map, last_exit) {
+                                let next_map = wi.next_map;
+                                intermission = None;
+                                finale = Some(Finale::start(current_map, next_map));
+                                if !skipping {
+                                    sound.change_music(stack, sound::MusicId::ReadM, true);
+                                }
+                                gamestate = GameState::Finale;
+                            } else {
+                                gameaction = GameAction::WorldDone;
+                            }
+                        }
+                    }
+                }
+                GameState::Finale => {
+                    if let Some(fin) = finale.as_mut() {
+                        let prev_stage = fin.stage;
+                        if fin.tick(&cmd) {
+                            gameaction = GameAction::WorldDone;
+                        } else if !skipping
+                            && prev_stage == 0
+                            && fin.stage == 1
+                            && mode == GameMode::Doom1
+                            && episode == 3
+                        {
+                            // Vanilla `F_Ticker` (`f_finale.c:246-247`): E3 bunny scroll music
+                            sound.start_music(stack, sound::MusicId::Bunny);
+                        }
+                        if !skipping
+                            && fin.mode == GameMode::Doom1
+                            && fin.episode == 3
+                            && fin.stage == 1
+                            && fin.count >= 1185
+                            && (fin.count - 1180) % 5 == 0
+                            && (fin.count - 1180) / 5 <= 6
+                        {
+                            // Vanilla `F_BunnyScroll` (`f_finale.c:690`): pistol shot on END1..END6
+                            sound.play_global(doom_sim::sound::SfxId::Pistol);
+                        }
+                    }
+                }
+                GameState::DemoScreen => {}
+            }
+        }
+
+        if skipping {
+            wipe_gamestate = Some(gamestate);
+            next_tic = Instant::now();
+            if demo_tic_idx >= skiptic {
+                println!(
+                    "Skipping complete: starting playback at gametic {} ({})",
+                    demo_tic_idx, map_name
+                );
+                match gamestate {
+                    GameState::Level => sound.start_level(stack, mode, episode, current_map),
+                    GameState::Intermission => {
+                        sound.change_music(stack, sound::intermission_music(mode), true)
+                    }
+                    GameState::Finale => {
+                        let mus = if mode == GameMode::Commercial {
+                            sound::MusicId::ReadM
+                        } else if episode == 3 && finale.as_ref().is_some_and(|f| f.stage >= 1) {
+                            sound::MusicId::Bunny
+                        } else {
+                            sound::MusicId::Victor
+                        };
+                        sound.change_music(stack, mus, true);
+                    }
+                    GameState::DemoScreen => {}
+                }
+            }
+            continue;
+        }
+
+        sound.set_sfx_volume(menu.sfx_volume);
+        sound.set_music_volume(menu.music_volume);
+        if let Some(sfx) = menu.take_sound() {
+            sound.play_global(sfx);
+        }
+
+        let need_wipe = wipe_gamestate != Some(gamestate);
+        let start_pixels = if need_wipe {
+            Some(fb.pixels.clone())
+        } else {
+            None
+        };
+
+        match gamestate {
+            GameState::Level => {
+                let screenblocks = menu.screen_size + 3;
+                if screenblocks < 10 {
+                    view_border.draw(
+                        &mut fb,
+                        render::viewport::ViewRect::from_screenblocks(screenblocks),
+                    );
+                }
+                render::viewport::render_viewport(
+                    &mut fb,
+                    &mut vp_renderer,
+                    &body,
+                    &level,
+                    &rmap,
+                    &atlas,
+                    screenblocks,
+                    menu.detail_level,
+                );
+                if screenblocks < 11 {
+                    sbar.draw(&mut fb, &body);
+                }
+                hud.draw(&mut fb);
+                if paused {
+                    if let Some(patch) = pause_patch.as_deref() {
+                        let view = render::viewport::ViewRect::from_screenblocks(screenblocks);
+                        let px = view.x as i32 + (view.width as i32 - 68) / 2;
+                        let py = view.y as i32 + 4;
+                        fb.draw_patch(px, py, patch);
+                    }
+                }
+            }
+            GameState::Intermission => {
+                if let Some(wi) = intermission.as_ref() {
+                    wi_render.draw(&mut fb, wi);
+                }
+            }
+            GameState::Finale => {
+                if let Some(fin) = finale.as_ref() {
+                    fin_render.draw(&mut fb, fin, &atlas);
+                } else {
+                    fb.clear(0);
+                }
+            }
+            GameState::DemoScreen => {
+                menu.draw_title(&mut fb);
+            }
+        }
+        pal.set_gamma(menu.usegamma);
+
+        if let Some(start) = start_pixels {
+            let end = fb.pixels.clone();
+            wipe_gamestate = Some(gamestate);
+            if !run_screen_wipe(
+                &mut window,
+                &pal,
+                &mut rgb,
+                &mut fb,
+                &mut wipe,
+                &start,
+                &end,
+                tic_dur,
+                &mut next_tic,
+                false,
+                Some(&menu),
+            ) {
+                break;
+            }
+        } else {
+            menu.draw(&mut fb);
+            let pal_idx = if gamestate == GameState::Level {
+                body.active_palette()
+            } else {
+                0
+            };
+            fb.to_rgb_buffer_with_palette(&pal, pal_idx, &mut rgb);
+            window.present_argb(&rgb, render::SCREEN_WIDTH, render::SCREEN_HEIGHT);
+            next_tic += tic_dur;
+            let now = Instant::now();
+            if next_tic > now {
+                thread::sleep(next_tic - now);
+            }
+        }
+    }
+
+    // Sync in-game menu settings back to `DoomConfig` and persist (`M_SaveDefaults`).
+    cfg.screenblocks = menu.screen_size as i32 + 3;
+    cfg.detaillevel = menu.detail_level as i32;
+    cfg.sfx_volume = menu.sfx_volume as i32;
+    cfg.music_volume = menu.music_volume as i32;
+    cfg.mouse_sensitivity = menu.mouse_sensitivity as i32;
+    cfg.show_messages = i32::from(menu.show_messages);
+    cfg.usegamma = menu.usegamma as i32;
+    let _ = cfg.save(config_path);
+}
+
+fn main() {
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let mut playdemo_arg: Option<String> = None;
+    let mut skiptic: usize = 0;
+    let mut tel_check = false;
+    let mut tel_demo: Option<String> = None;
+    let mut tel_csv: Option<String> = None;
+    let mut trace_rng: Option<(usize, usize)> = None;
+    let mut trace_sim: Option<(usize, usize)> = None;
+    let mut setup_mode = false;
+    let mut ep_arg: Option<u8> = None;
+    let mut warp_args: Option<Vec<u8>> = None;
+    let mut skill_arg: Option<u8> = None;
+    let mut nomonsters = false;
+    let mut fast = false;
+    let mut respawn = false;
+    let mut deathmatch: u8 = 0;
+    let mut level_timer_mins: Option<i32> = None;
+    let mut compat_level: Option<CompatLevel> = None;
+    let mut config_path = config::DoomConfig::default_path();
+    let mut pwad_files: Vec<String> = Vec::new();
+    let mut args: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < raw_args.len() {
+        match raw_args[i].as_str() {
+            "-cl" => {
+                if i + 1 < raw_args.len() {
+                    let s = raw_args[i + 1].as_str();
+                    match s.parse::<u32>().ok().and_then(CompatLevel::from_cl) {
+                        Some(level) => {
+                            compat_level = Some(level);
+                            i += 1;
+                        }
+                        None => {
+                            eprintln!(
+                                "-cl requires one of 2, 3, 4, 9, 11, 21, 66 (got '{}')",
+                                s
+                            );
+                            usage();
+                        }
+                    }
+                } else {
+                    eprintln!("-cl requires a complevel value");
+                    usage();
+                }
+            }
+            "-ep" => {
+                if i + 1 < raw_args.len() {
+                    if let Some(ep) = parse_two_digit_pos(&raw_args[i + 1]) {
+                        ep_arg = Some(ep);
+                        i += 1;
+                    } else {
+                        eprintln!("-ep requires a 1-2 digit positive integer (got '{}')", raw_args[i + 1]);
+                        usage();
+                    }
+                } else {
+                    eprintln!("-ep requires an episode number");
+                    usage();
+                }
+            }
+            "-warp" => {
+                if i + 1 < raw_args.len() {
+                    if let Some(first) = parse_two_digit_pos(&raw_args[i + 1]) {
+                        let mut vals = vec![first];
+                        i += 1;
+                        if i + 1 < raw_args.len() {
+                            if let Some(second) = parse_two_digit_pos(&raw_args[i + 1]) {
+                                vals.push(second);
+                                i += 1;
+                            }
+                        }
+                        warp_args = Some(vals);
+                    } else {
+                        eprintln!("-warp requires a 1-2 digit positive integer (got '{}')", raw_args[i + 1]);
+                        usage();
+                    }
+                } else {
+                    eprintln!("-warp requires a map number");
+                    usage();
+                }
+            }
+            "-skill" => {
+                if i + 1 < raw_args.len() {
+                    let s = raw_args[i + 1].as_str();
+                    if s.len() == 1 && matches!(s.as_bytes()[0], b'1'..=b'5') {
+                        skill_arg = Some(s.as_bytes()[0] - b'1');
+                        i += 1;
+                    } else {
+                        eprintln!("-skill requires an integer from 1 to 5 (got '{}')", s);
+                        usage();
+                    }
+                } else {
+                    eprintln!("-skill requires a skill level (1-5)");
+                    usage();
+                }
+            }
+            "-playdemo" => {
+                if i + 1 < raw_args.len() {
+                    playdemo_arg = Some(raw_args[i + 1].clone());
+                    i += 1;
+                } else {
+                    eprintln!("-playdemo requires a demo path or lump name");
+                    usage();
+                }
+            }
+            "-skiptic" => {
+                if i + 1 < raw_args.len() {
+                    if let Ok(t) = raw_args[i + 1].parse::<usize>() {
+                        skiptic = t;
+                    }
+                    i += 1;
+                }
+            }
+            "-tel_check" => tel_check = true,
+            "-tel_demo" => {
+                if i + 1 < raw_args.len() {
+                    tel_demo = Some(raw_args[i + 1].clone());
+                    i += 1;
+                } else {
+                    eprintln!("-tel_demo requires a directory or .lmp path");
+                    usage();
+                }
+            }
+            "-tel_csv" => {
+                if i + 1 < raw_args.len() {
+                    tel_csv = Some(raw_args[i + 1].clone());
+                    i += 1;
+                } else {
+                    eprintln!("-tel_csv requires a directory or .csv path");
+                    usage();
+                }
+            }
+            "-trace-rng" => {
+                if i + 1 < raw_args.len() {
+                    let s = &raw_args[i + 1];
+                    if let Some((a, b)) = s.split_once(':') {
+                        if let (Ok(start), Ok(end)) = (a.parse::<usize>(), b.parse::<usize>()) {
+                            trace_rng = Some((start, end));
+                        }
+                    } else if let Ok(t) = s.parse::<usize>() {
+                        trace_rng = Some((t, t));
+                    }
+                    i += 1;
+                }
+            }
+            "-trace-sim" => {
+                if i + 1 < raw_args.len() {
+                    let s = &raw_args[i + 1];
+                    if let Some((a, b)) = s.split_once(':') {
+                        if let (Ok(start), Ok(end)) = (a.parse::<usize>(), b.parse::<usize>()) {
+                            trace_sim = Some((start, end));
+                        }
+                    } else if let Ok(t) = s.parse::<usize>() {
+                        trace_sim = Some((t, t));
+                    }
+                    i += 1;
+                }
+            }
+            "--setup" => setup_mode = true,
+            "-nomonsters" => nomonsters = true,
+            "-fast" => fast = true,
+            "-respawn" => respawn = true,
+            "-deathmatch" => deathmatch = 1,
+            "-altdeath" => deathmatch = 2,
+            "-avg" => level_timer_mins = Some(20),
+            "-timer" => {
+                if i + 1 < raw_args.len() {
+                    if let Ok(m) = raw_args[i + 1].parse::<i32>() {
+                        if m > 0 {
+                            level_timer_mins = Some(m);
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            "-config" => {
+                if i + 1 < raw_args.len() {
+                    config_path = std::path::PathBuf::from(&raw_args[i + 1]);
+                    i += 1;
+                }
+            }
+            // Vanilla `D_DoomMain` (`doom_og/d_main.c:938-946`): consume all following
+            // arguments until end of argv or another `-`-prefixed parameter.
+            "-file" => {
+                while i + 1 < raw_args.len() && !raw_args[i + 1].starts_with('-') {
+                    i += 1;
+                    pwad_files.push(raw_args[i].clone());
+                }
+            }
+            _ => args.push(raw_args[i].clone()),
+        }
+        i += 1;
+    }
+
+    let Some(compat_level) = compat_level else {
+        eprintln!("-cl <complevel> is required (e.g. -cl 3)");
+        usage();
+    };
+    let compat_flags = compat_level.flags();
+
+    if !tel_check && (trace_rng.is_some() || trace_sim.is_some()) {
+        eprintln!("Note: -trace-rng and -trace-sim are only active in -tel_check mode; ignoring.");
+        trace_rng = None;
+        trace_sim = None;
+    }
+
+    let mut cfg = config::DoomConfig::load(&config_path);
+
+    if setup_mode {
+        let outcome = setup::run_setup(&mut cfg, &config_path);
+        if outcome != setup::SetupOutcome::LaunchGame || args.is_empty() {
+            return;
+        }
+    }
+
+    if let Some(demo_name) = playdemo_arg {
+        if args.len() != 1 {
+            usage();
+        }
+        let stack = load_wad_stack(&args[0], &pwad_files);
+        let demo_bytes = load_playdemo_bytes(&stack, &demo_name);
+        let demo = VanillaDemo::parse(&demo_bytes).unwrap_or_else(|| {
+            eprintln!("Failed to parse demo '{}'", demo_name);
+            process::exit(1);
+        });
+        run_interactive_map(
+            &stack,
+            StartParams::default(),
+            nomonsters,
+            fast,
+            respawn,
+            Some(demo),
+            skiptic,
+            &mut cfg,
+            &config_path,
+            compat_flags,
+        );
+        return;
+    }
+
+    if !tel_check {
+        if args.len() != 1 {
+            usage();
+        }
+        let stack = load_wad_stack(&args[0], &pwad_files);
+        let mode = if stack.find_lump("MAP01").is_some() {
+            GameMode::Commercial
+        } else {
+            GameMode::Doom1
+        };
+
+        let autostart = ep_arg.is_some() || warp_args.is_some() || skill_arg.is_some();
+        let skill = skill_arg.unwrap_or(2);
+        let (episode, map) = match mode {
+            GameMode::Commercial => {
+                let m = warp_args.as_deref().and_then(|v| v.first().copied()).unwrap_or(1);
+                (1, m.max(1))
+            }
+            GameMode::Doom1 => {
+                let max_ep = if stack.find_lump("E4M1").is_some() {
+                    4
+                } else if stack.find_lump("E2M1").is_some() || stack.find_lump("E3M1").is_some() {
+                    3
+                } else {
+                    1
+                };
+                let (ep, m) = match warp_args.as_deref() {
+                    Some(&[e, m]) => (e, m),
+                    Some(&[m]) => (ep_arg.unwrap_or(1), m),
+                    _ => (ep_arg.unwrap_or(1), 1),
+                };
+                (ep.clamp(1, max_ep), m.clamp(1, 9))
+            }
+        };
+
+        run_interactive_map(
+            &stack,
+            StartParams {
+                autostart,
+                episode,
+                map,
+                skill,
+                deathmatch,
+                level_timer_mins,
+            },
+            nomonsters,
+            fast,
+            respawn,
+            None,
+            0,
+            &mut cfg,
+            &config_path,
+            compat_flags,
+        );
+        return;
+    }
+
+    if args.len() != 1 {
+        usage();
+    }
+    let Some(demo_target) = tel_demo else {
+        eprintln!("-tel_check requires -tel_demo <dir_or_lmp>");
+        usage();
+    };
+
+    let stack = load_wad_stack(&args[0], &pwad_files);
+
+    let mode = if stack.find_lump("MAP01").is_some() {
+        GameMode::Commercial
+    } else if stack.find_lump("E1M1").is_some() {
+        GameMode::Doom1
+    } else {
+        eprintln!("Neither MAP01 nor E1M1 found in WAD");
+        process::exit(1);
+    };
+
+    let demo_arg = Path::new(&demo_target);
+    if demo_arg.is_dir() {
+        let csv_dir = tel_csv.as_deref().map(Path::new).unwrap_or(demo_arg);
+        run_batch_csv_check(&stack, mode, demo_arg, csv_dir, compat_flags);
+        return;
+    }
+
+    if !demo_arg.is_file() {
+        eprintln!("Telemetry demo path '{}' does not exist", demo_target);
+        process::exit(1);
+    }
+
+    let demo_bytes = fs::read(demo_arg).unwrap_or_else(|e| {
+        eprintln!("Failed to read demo '{}': {}", demo_target, e);
+        process::exit(1);
+    });
+
+    let demo = VanillaDemo::parse(&demo_bytes).unwrap_or_else(|| {
+        eprintln!("Failed to parse demo '{}'", demo_target);
+        process::exit(1);
+    });
+
+    let resolved_csv: Option<PathBuf> = tel_csv.as_deref().map(|csv_str| {
+        let p = Path::new(csv_str);
+        if p.is_dir() {
+            let stem = demo_arg
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("demo");
+            p.join(format!("{}.csv", stem))
+        } else {
+            p.to_path_buf()
+        }
+    });
+
+    let ref_rows = resolved_csv.as_ref().map(|p| {
+        let txt = fs::read_to_string(p).unwrap_or_else(|e| {
+            eprintln!("Failed to read CSV '{}': {}", p.display(), e);
+            process::exit(1);
+        });
+        parse_ref_csv(&txt)
+    });
+
+    let res = run_demo_check(
+        &stack,
+        mode,
+        &demo,
+        ref_rows.as_deref(),
+        trace_rng,
+        trace_sim,
+        compat_flags,
+    );
+
+    println!("Last map: {} | Demo tics: {}", res.last_map, res.demo_tics);
+    if ref_rows.is_some() {
+        println!("Exact tics matched: {}", res.matched);
+        match res.first_mismatch {
+            None => println!("Result: 100% bit-exact match across all compared tics!"),
+            Some((tic, map, r, b, our_prnd)) => {
+                println!("First divergence at gametic {} ({}):", tic, map);
+                println!(
+                    "  DSDA : x={} y={} z={} angle={} momx={} momy={} prnd={:?}",
+                    r.x, r.y, r.z, r.angle, r.momx, r.momy, r.prndindex
+                );
+                println!(
+                    "  Vudu : x={} y={} z={} angle={} momx={} momy={} prnd={}",
+                    b.x.0, b.y.0, b.z.0, b.angle, b.momx.0, b.momy.0, our_prnd
+                );
+                if let Some((pt, pm, dp, vp)) = res.first_prnd_drift {
+                    println!(
+                        "First prnd drift at gametic {} ({}): DSDA={} Vudu={}",
+                        pt, pm, dp, vp
+                    );
+                }
+            }
+        }
+    } else {
+        println!(
+            "Final pos: x={} y={} z={} angle={} momx={} momy={}",
+            res.final_body.x.0,
+            res.final_body.y.0,
+            res.final_body.z.0,
+            res.final_body.angle,
+            res.final_body.momx.0,
+            res.final_body.momy.0
+        );
+    }
+}
+
+struct DemoCheckResult {
+    last_map: String,
+    demo_tics: usize,
+    matched: usize,
+    first_mismatch: Option<(usize, String, RefRow, PlayerBody, u8)>,
+    first_prnd_drift: Option<(usize, String, u8, u8)>,
+    final_body: PlayerBody,
+}
+
+fn run_demo_check(
+    stack: &WadStack,
+    mode: GameMode,
+    demo: &VanillaDemo,
+    ref_rows: Option<&[RefRow]>,
+    trace_rng: Option<(usize, usize)>,
+    trace_sim: Option<(usize, usize)>,
+    compat: CompatFlags,
+) -> DemoCheckResult {
+    let episode = demo.header.episode.max(1);
+    let mut current_map = demo.header.map.max(1);
+    let mut map_name = format_map_name(mode, episode, current_map);
+    let mut rng = DoomRng::new();
+    let (_lumps, mut level, mut body) = load_level_and_player_net(
+        stack,
+        mode,
+        episode,
+        current_map,
+        &map_name,
+        demo.header.skill,
+        demo.header.nomonsters,
+        demo.header.fast,
+        demo.header.respawn,
+        true,
+        true,
+        compat,
+        &mut rng,
+        demo.header.net_config(),
+    );
+
+    let mut gamestate = GameState::Level;
+    let mut gameaction = GameAction::Nothing;
+    let mut intermission: Option<Intermission> = None;
+    let mut finale: Option<Finale> = None;
+    let mut last_exit = ExitKind::Normal;
+    let mut didsecret = false;
+    let mut dofrags_accum: i32 = 0;
+    let mut level_time = 0i32;
+    let mut paused = false;
+
+    let mut matched = 0usize;
+    let mut first_mismatch: Option<(usize, String, RefRow, PlayerBody, u8)> = None;
+    let mut first_prnd_drift: Option<(usize, String, u8, u8)> = None;
+    let mut row_cursor = 0usize;
+
+    let console_p = (demo.header.console_player as usize).min(doom_sim::player::MAXPLAYERS - 1);
+    let num_tics = demo.num_game_tics();
+    for tic_idx in 0..num_tics {
+        let Some(mut cmds) = demo.cmds_for_tic(tic_idx) else {
+            break;
+        };
+        // Vanilla `G_Ticker`: `PST_REBORN` reloads the level in SP, or respawns the player in netgame (`G_DoReborn`).
+        if gamestate == GameState::Level {
+            if !level.netgame {
+                if body.player_state == doom_sim::player::PlayerState::Reborn {
+                    let (_new_lumps, new_level, new_body) = load_level_and_player_net(
+                        stack,
+                        mode,
+                        episode,
+                        current_map,
+                        &map_name,
+                        demo.header.skill,
+                        demo.header.nomonsters,
+                        demo.header.fast,
+                        demo.header.respawn,
+                        true,
+                        true,
+                        compat,
+                        &mut rng,
+                        demo.header.net_config(),
+                    );
+                    level = new_level;
+                    body = new_body;
+                    level_time = 0;
+                }
+            } else {
+                for i in 0..doom_sim::player::MAXPLAYERS {
+                    if !level.playeringame[i] {
+                        continue;
+                    }
+                    let is_reborn = doom_sim::player::pbody(&level, &body, i).player_state
+                        == doom_sim::player::PlayerState::Reborn;
+                    if is_reborn {
+                        let mut players_arr = [body; doom_sim::player::MAXPLAYERS];
+                        for j in 0..doom_sim::player::MAXPLAYERS {
+                            players_arr[j] = *doom_sim::player::pbody(&level, &body, j);
+                        }
+                        level.player_unlink(i);
+                        level.do_reborn(&mut players_arr, i, &mut rng);
+                        if i == console_p {
+                            body = players_arr[i];
+                            level.player_link(&body);
+                        } else {
+                            let pb = players_arr[i];
+                            level.pbodies[i] = Some(pb);
+                            level.player_link(&pb);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Process pending GameAction at start of tic (`G_Ticker`).
+        while gameaction != GameAction::Nothing {
+            match gameaction {
+                GameAction::Completed => {
+                    gameaction = GameAction::Nothing;
+                    let exit = level.exit_requested.take().unwrap();
+                    last_exit = exit;
+                    if mode == GameMode::Doom1 && current_map == 8 {
+                        finale = Some(Finale::start_doom1(
+                            episode,
+                            current_map,
+                            render::finale::doom1_finale_text_len(episode),
+                        ));
+                        gamestate = GameState::Finale;
+                    } else {
+                        if mode == GameMode::Doom1 && current_map == 9 {
+                            didsecret = true;
+                        }
+                        if level.netgame {
+                            let mut players_arr = [body; doom_sim::player::MAXPLAYERS];
+                            for i in 0..doom_sim::player::MAXPLAYERS {
+                                players_arr[i] = *doom_sim::player::pbody(&level, &body, i);
+                            }
+                            intermission = Some(Intermission::start_netgame(
+                                mode,
+                                episode,
+                                current_map,
+                                exit,
+                                didsecret,
+                                level_time,
+                                &players_arr,
+                                level.playeringame,
+                                level.netgame,
+                                level.deathmatch,
+                                level.totalkills.max(1) as i32,
+                                level.totalitems.max(1) as i32,
+                                level.totalsecret.max(1) as i32,
+                                level.compat,
+                                &mut dofrags_accum,
+                            ));
+                        } else {
+                            intermission = Some(Intermission::start(
+                                mode,
+                                episode,
+                                current_map,
+                                exit,
+                                didsecret,
+                                level_time,
+                                level.killcount as i32,
+                                level.totalkills.max(1) as i32,
+                                body.item_count as i32,
+                                level.totalitems.max(1) as i32,
+                                body.secret_count as i32,
+                                level.totalsecret.max(1) as i32,
+                                level.compat,
+                            ));
+                        }
+                        if exit == ExitKind::Secret {
+                            didsecret = true;
+                        }
+                        gamestate = GameState::Intermission;
+                    }
+                }
+                GameAction::WorldDone => {
+                    gameaction = GameAction::Nothing;
+                    if let Some(wi) = intermission.take() {
+                        current_map = wi.next_map;
+                    } else if let Some(fin) = finale.take() {
+                        current_map = fin.next_map;
+                    }
+                    map_name = format_map_name(mode, episode, current_map);
+                    let mut prev_players = [body; doom_sim::player::MAXPLAYERS];
+                    for i in 0..doom_sim::player::MAXPLAYERS {
+                        prev_players[i] = *doom_sim::player::pbody(&level, &body, i);
+                    }
+                    let (_new_lumps, mut new_level, mut new_body) = load_level_and_player_net(
+                        stack,
+                        mode,
+                        episode,
+                        current_map,
+                        &map_name,
+                        demo.header.skill,
+                        demo.header.nomonsters,
+                        demo.header.fast,
+                        demo.header.respawn,
+                        body.usedown,
+                        body.attackdown,
+                        compat,
+                        &mut rng,
+                        demo.header.net_config(),
+                    );
+                    if prev_players[console_p].player_state != doom_sim::player::PlayerState::Dead {
+                        new_body.weapons = prev_players[console_p].weapons;
+                        new_body.weapons.setup_psprites();
+                        new_body.health = prev_players[console_p].health;
+                        new_body.armorpoints = prev_players[console_p].armorpoints;
+                        new_body.armortype = prev_players[console_p].armortype;
+                    }
+                    for i in 0..doom_sim::player::MAXPLAYERS {
+                        if i == console_p {
+                            continue;
+                        }
+                        if let Some(pb) = new_level.pbodies[i].as_mut() {
+                            pb.usedown = prev_players[i].usedown;
+                            pb.attackdown = prev_players[i].attackdown;
+                            if prev_players[i].player_state != doom_sim::player::PlayerState::Dead {
+                                pb.weapons = prev_players[i].weapons;
+                                pb.weapons.setup_psprites();
+                                pb.health = prev_players[i].health;
+                                pb.armorpoints = prev_players[i].armorpoints;
+                                pb.armortype = prev_players[i].armortype;
+                            }
+                        }
+                    }
+                    level = new_level;
+                    body = new_body;
+                    level_time = 0;
+                    gamestate = GameState::Level;
+                }
+                GameAction::Nothing => {}
+            }
+        }
+
+        // Vanilla `G_Ticker` (`doom_og/g_game.c:697-712`,
+        // `chocolate-doom/g_game.c:1018-1040`): handle `BT_SPECIAL | BTS_PAUSE`
+        // for every active player. Coop demos may record the pause command in a
+        // non-console player's ticcmd.
+        for i in 0..doom_sim::player::MAXPLAYERS {
+            if !level.playeringame[i] {
+                continue;
+            }
+            let Some(c) = cmds[i].as_mut() else {
+                continue;
+            };
+            if (c.buttons & 0x80) != 0 {
+                if (c.buttons & 0x03) == 1 {
+                    paused = !paused;
+                }
+                c.buttons = 0;
+            }
+        }
+        let cmd_val = cmds[console_p]
+            .or_else(|| cmds.iter().flatten().copied().next())
+            .unwrap_or_default();
+        let cmd = &cmd_val;
+
+        // Run current gamestate tic.
+        match gamestate {
+            GameState::Level => {
+                if !paused {
+                    let tracing_rng = trace_rng.is_some_and(|(s, e)| tic_idx >= s && tic_idx <= e);
+                    let tracing_sim = trace_sim.is_some_and(|(s, e)| tic_idx >= s && tic_idx <= e);
+                    if tracing_rng || tracing_sim {
+                        eprintln!("[TRACE] gametic={} leveltime={} prnd_before={}", tic_idx, level_time, rng.prnd_index());
+                    }
+
+                    rng.trace = tracing_rng;
+                    rng.trace_sim = tracing_sim;
+                    level.game_time = tic_idx as i32;
+                    if level.playeringame.iter().filter(|p| **p).count() > 1 {
+                        let mut arr = [doom_sim::demo::TicCmd::default(); doom_sim::player::MAXPLAYERS];
+                        for (i, c) in cmds.iter().enumerate() {
+                            arr[i] = c.unwrap_or_default();
+                        }
+                        doom_sim::player::tick_players(&mut body, &arr, &mut level, &mut rng);
+                    } else {
+                        body.tick_movement_in_level(cmd, &mut level, &mut rng);
+                    }
+                    rng.trace = false;
+                    rng.trace_sim = false;
+                    level_time += 1;
+
+                    if level.exit_requested.is_some() {
+                        gameaction = GameAction::Completed;
+                    }
+                }
+
+                if let Some(rows) = ref_rows {
+                    let tic_i32 = tic_idx as i32;
+                    while row_cursor < rows.len() && rows[row_cursor].gametic < tic_i32 {
+                        row_cursor += 1;
+                    }
+                    if let Some(&r) = rows.get(row_cursor).filter(|r| r.gametic == tic_i32) {
+                        if first_prnd_drift.is_none() {
+                            if let Some(ref_prnd) = r.prndindex {
+                                if rng.prnd_index() != ref_prnd {
+                                    first_prnd_drift = Some((
+                                        tic_idx,
+                                        map_name.clone(),
+                                        ref_prnd,
+                                        rng.prnd_index(),
+                                    ));
+                                }
+                            }
+                        }
+                        let exact = body.x.0 == r.x
+                            && body.y.0 == r.y
+                            && body.z.0 == r.z
+                            && body.angle == r.angle
+                            && body.momx.0 == r.momx
+                            && body.momy.0 == r.momy;
+
+                        if exact {
+                            matched += 1;
+                        } else {
+                            first_mismatch = Some((tic_idx, map_name.clone(), r, body, rng.prnd_index()));
+                            break;
+                        }
+                    }
+                }
+            }
+            GameState::Intermission => {
+                if let Some(wi) = intermission.as_mut() {
+                    let done = if level.netgame {
+                        let mut players_arr = [body; doom_sim::player::MAXPLAYERS];
+                        for i in 0..doom_sim::player::MAXPLAYERS {
+                            players_arr[i] = *doom_sim::player::pbody(&level, &body, i);
+                        }
+                        let d = wi.tick_mp(&cmds, &mut players_arr);
+                        body.attackdown = players_arr[console_p].attackdown;
+                        body.usedown = players_arr[console_p].usedown;
+                        for i in 0..doom_sim::player::MAXPLAYERS {
+                            if i != console_p {
+                                if let Some(pb) = level.pbodies[i].as_mut() {
+                                    pb.attackdown = players_arr[i].attackdown;
+                                    pb.usedown = players_arr[i].usedown;
+                                }
+                            }
+                        }
+                        d
+                    } else {
+                        wi.tick(cmd, &mut body.attackdown, &mut body.usedown)
+                    };
+                    if done {
+                        if needs_commercial_finale(mode, current_map, last_exit) {
+                            let next_map = wi.next_map;
+                            intermission = None;
+                            finale = Some(Finale::start(current_map, next_map));
+                            gamestate = GameState::Finale;
+                        } else {
+                            gameaction = GameAction::WorldDone;
+                        }
+                    }
+                }
+            }
+            GameState::Finale => {
+                if let Some(fin) = finale.as_mut() {
+                    let done = if level.netgame {
+                        fin.tick_mp(&cmds)
+                    } else {
+                        fin.tick(cmd)
+                    };
+                    if done {
+                        gameaction = GameAction::WorldDone;
+                    }
+                }
+            }
+            GameState::DemoScreen => {}
+        }
+    }
+
+    DemoCheckResult {
+        last_map: map_name,
+        demo_tics: demo.tics.len(),
+        matched,
+        first_mismatch,
+        first_prnd_drift,
+        final_body: body,
+    }
+}
+
+fn run_batch_csv_check(
+    stack: &WadStack,
+    mode: GameMode,
+    demos_dir: &Path,
+    csvs_dir: &Path,
+    compat: CompatFlags,
+) {
+    let entries = fs::read_dir(demos_dir).unwrap_or_else(|e| {
+        eprintln!("Failed to read demos directory '{}': {}", demos_dir.display(), e);
+        process::exit(1);
+    });
+
+    let mut demo_paths: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|de| de.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("lmp"))
+        })
+        .collect();
+    demo_paths.sort();
+
+    if demo_paths.is_empty() {
+        eprintln!("No .lmp files found in '{}'", demos_dir.display());
+        process::exit(1);
+    }
+
+    let mut passed = 0usize;
+    let mut failed: Vec<(String, usize, String, Option<(usize, String, u8, u8)>)> = Vec::new();
+    let mut skipped: Vec<(String, String)> = Vec::new();
+    let mut errors: Vec<(String, String)> = Vec::new();
+
+    for demo_path in &demo_paths {
+        let file_name = demo_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("<unknown>")
+            .to_string();
+        let stem = match demo_path.file_stem().and_then(|s| s.to_str()) {
+            Some(s) => s,
+            None => {
+                errors.push((file_name, "invalid filename".to_string()));
+                continue;
+            }
+        };
+
+        let csv_path = csvs_dir.join(format!("{}.csv", stem));
+        if !csv_path.is_file() {
+            skipped.push((file_name, format!("missing CSV '{}'", csv_path.display())));
+            continue;
+        }
+
+        let demo_bytes = match fs::read(demo_path) {
+            Ok(b) => b,
+            Err(e) => {
+                errors.push((file_name, format!("failed to read demo: {}", e)));
+                continue;
+            }
+        };
+        let demo = match VanillaDemo::parse(&demo_bytes) {
+            Some(d) => d,
+            None => {
+                errors.push((file_name, "failed to parse demo".to_string()));
+                continue;
+            }
+        };
+        let init_map = format_map_name(mode, demo.header.episode.max(1), demo.header.map.max(1));
+        if MapLumps::load(stack, &init_map).is_none() {
+            errors.push((file_name, format!("missing map {}", init_map)));
+            continue;
+        }
+        let csv_text = match fs::read_to_string(&csv_path) {
+            Ok(t) => t,
+            Err(e) => {
+                errors.push((file_name, format!("failed to read CSV: {}", e)));
+                continue;
+            }
+        };
+        let ref_rows = parse_ref_csv(&csv_text);
+
+        let res = run_demo_check(
+            stack,
+            mode,
+            &demo,
+            Some(&ref_rows),
+            None,
+            None,
+            compat,
+        );
+
+        match res.first_mismatch {
+            None => passed += 1,
+            Some((tic, map, _, _, _)) => {
+                failed.push((file_name, tic, map, res.first_prnd_drift));
+            }
+        }
+    }
+
+    println!(
+        "Batch check complete: {} demos | {} passed | {} failed | {} skipped | {} errors",
+        demo_paths.len(),
+        passed,
+        failed.len(),
+        skipped.len(),
+        errors.len()
+    );
+
+    if failed.is_empty() && errors.is_empty() {
+        if passed > 0 {
+            println!("All checked demos passed 100% bit-exact!");
+        }
+    } else {
+        if !failed.is_empty() {
+            println!("Failed demos:");
+            for (name, tic, map, prnd_drift) in &failed {
+                if let Some((pt, pm, dp, vp)) = prnd_drift {
+                    println!(
+                        "  - {} (div tic {} on {}, prnd drift tic {} on {}: DSDA={} Vudu={})",
+                        name, tic, map, pt, pm, dp, vp
+                    );
+                } else {
+                    println!("  - {} (div tic {} on {})", name, tic, map);
+                }
+            }
+        }
+        if !errors.is_empty() {
+            println!("Errors:");
+            for (name, reason) in &errors {
+                println!("  - {}: {}", name, reason);
+            }
+        }
+    }
+
+    if !skipped.is_empty() {
+        println!("Skipped:");
+        for (name, reason) in &skipped {
+            println!("  - {}: {}", name, reason);
+        }
+    }
+
+    if !failed.is_empty() || !errors.is_empty() {
+        process::exit(1);
+    }
+}

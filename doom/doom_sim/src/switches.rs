@@ -1,0 +1,183 @@
+//! Vanilla wall switch texture toggling (`p_switch.c` and `p_spec.c:1128-1154`).
+
+use crate::level::Level;
+
+/// 1 second in tics (`BUTTONTIME` in `p_spec.h`).
+pub const BUTTONTIME: i32 = 35;
+/// Maximum simultaneous timed buttons (`MAXBUTTONS` in `p_spec.h`).
+pub const MAXBUTTONS: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchWhere {
+    Top,
+    Middle,
+    Bottom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Button {
+    pub line: usize,
+    pub where_tex: SwitchWhere,
+    pub orig_tex: [u8; 8],
+    pub timer: i32,
+}
+
+/// Complete Vanilla `alphSwitchList` (`p_switch.c:48-95`): 40 `SW1*` <-> `SW2*` pairs.
+const SWITCH_PAIRS: &[(&[u8], &[u8])] = &[
+    // Doom shareware episode 1
+    (b"SW1BRCOM", b"SW2BRCOM"),
+    (b"SW1BRN1", b"SW2BRN1"),
+    (b"SW1BRN2", b"SW2BRN2"),
+    (b"SW1BRNGN", b"SW2BRNGN"),
+    (b"SW1BROWN", b"SW2BROWN"),
+    (b"SW1COMM", b"SW2COMM"),
+    (b"SW1COMP", b"SW2COMP"),
+    (b"SW1DIRT", b"SW2DIRT"),
+    (b"SW1EXIT", b"SW2EXIT"),
+    (b"SW1GRAY", b"SW2GRAY"),
+    (b"SW1GRAY1", b"SW2GRAY1"),
+    (b"SW1METAL", b"SW2METAL"),
+    (b"SW1PIPE", b"SW2PIPE"),
+    (b"SW1SLAD", b"SW2SLAD"),
+    (b"SW1STARG", b"SW2STARG"),
+    (b"SW1STON1", b"SW2STON1"),
+    (b"SW1STON2", b"SW2STON2"),
+    (b"SW1STONE", b"SW2STONE"),
+    (b"SW1STRTN", b"SW2STRTN"),
+    // Doom registered episodes 2 & 3
+    (b"SW1BLUE", b"SW2BLUE"),
+    (b"SW1CMT", b"SW2CMT"),
+    (b"SW1GARG", b"SW2GARG"),
+    (b"SW1GSTON", b"SW2GSTON"),
+    (b"SW1HOT", b"SW2HOT"),
+    (b"SW1LION", b"SW2LION"),
+    (b"SW1SATYR", b"SW2SATYR"),
+    (b"SW1SKIN", b"SW2SKIN"),
+    (b"SW1VINE", b"SW2VINE"),
+    (b"SW1WOOD", b"SW2WOOD"),
+    // Doom II
+    (b"SW1PANEL", b"SW2PANEL"),
+    (b"SW1ROCK", b"SW2ROCK"),
+    (b"SW1MET2", b"SW2MET2"),
+    (b"SW1WDMET", b"SW2WDMET"),
+    (b"SW1BRIK", b"SW2BRIK"),
+    (b"SW1MOD1", b"SW2MOD1"),
+    (b"SW1ZIM", b"SW2ZIM"),
+    (b"SW1STON6", b"SW2STON6"),
+    (b"SW1TEK", b"SW2TEK"),
+    (b"SW1MARB", b"SW2MARB"),
+    (b"SW1SKULL", b"SW2SKULL"),
+];
+
+fn to_name8(s: &[u8]) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    for (i, &b) in s.iter().take(8).enumerate() {
+        if b == 0 {
+            break;
+        }
+        out[i] = b.to_ascii_uppercase();
+    }
+    out
+}
+
+/// Vanilla `P_StartButton` (`p_switch.c:155-190`).
+fn start_button(level: &mut Level, line_idx: usize, where_tex: SwitchWhere, orig_tex: [u8; 8]) {
+    if level.buttons.iter().any(|b| b.timer > 0 && b.line == line_idx) {
+        return;
+    }
+    if level.buttons.len() < MAXBUTTONS {
+        level.buttons.push(Button {
+            line: line_idx,
+            where_tex,
+            orig_tex,
+            timer: BUTTONTIME,
+        });
+    }
+}
+
+/// Vanilla `P_ChangeSwitchTexture` (`p_switch.c:201-263`).
+pub fn change_switch_texture(level: &mut Level, line_idx: usize, use_again: bool) {
+    if !use_again {
+        level.lines[line_idx].special = 0;
+    }
+
+    let top = level.lines[line_idx].front_top_tex;
+    let mid = level.lines[line_idx].front_mid_tex;
+    let bot = level.lines[line_idx].front_bot_tex;
+    let norm_top = to_name8(&top);
+    let norm_mid = to_name8(&mid);
+    let norm_bot = to_name8(&bot);
+
+    // Vanilla `P_ChangeSwitchTexture` (`p_switch.c:224-262`): outer loop iterates
+    // `switchlist` in order and checks `top`, `mid`, `bot` inside.
+    let mut changed = false;
+    for &(a, b) in SWITCH_PAIRS {
+        let na = to_name8(a);
+        let nb = to_name8(b);
+        for (src, dst) in [(na, nb), (nb, na)] {
+            if norm_top == src {
+                level.lines[line_idx].front_top_tex = dst;
+                changed = true;
+                if use_again {
+                    start_button(level, line_idx, SwitchWhere::Top, top);
+                }
+                break;
+            } else if norm_mid == src {
+                level.lines[line_idx].front_mid_tex = dst;
+                changed = true;
+                if use_again {
+                    start_button(level, line_idx, SwitchWhere::Middle, mid);
+                }
+                break;
+            } else if norm_bot == src {
+                level.lines[line_idx].front_bot_tex = dst;
+                changed = true;
+                if use_again {
+                    start_button(level, line_idx, SwitchWhere::Bottom, bot);
+                }
+                break;
+            }
+        }
+        if changed {
+            break;
+        }
+    }
+    if changed {
+        let sfx = if level.exit_requested.is_some() {
+            crate::sound::SfxId::Swtchx
+        } else {
+            crate::sound::SfxId::Swtchn
+        };
+        if let Some(sec_idx) = level.lines[line_idx].front_sector {
+            let origin = level.sector_sound_origin(sec_idx);
+            level.emit_sound(sfx, origin);
+        } else {
+            level.emit_sound(sfx, crate::sound::SoundOrigin::Global);
+        }
+    }
+}
+
+/// Vanilla `P_UpdateSpecials` button countdown (`p_spec.c:1128-1154`).
+pub fn tick_buttons(level: &mut Level) {
+    let mut i = 0;
+    while i < level.buttons.len() {
+        level.buttons[i].timer -= 1;
+        if level.buttons[i].timer <= 0 {
+            let btn = level.buttons.swap_remove(i);
+            if let Some(line) = level.lines.get_mut(btn.line) {
+                match btn.where_tex {
+                    SwitchWhere::Top => line.front_top_tex = btn.orig_tex,
+                    SwitchWhere::Middle => line.front_mid_tex = btn.orig_tex,
+                    SwitchWhere::Bottom => line.front_bot_tex = btn.orig_tex,
+                }
+                let front_sec = line.front_sector;
+                let origin = front_sec
+                    .map(|s| level.sector_sound_origin(s))
+                    .unwrap_or(crate::sound::SoundOrigin::Global);
+                level.emit_sound(crate::sound::SfxId::Swtchn, origin);
+            }
+        } else {
+            i += 1;
+        }
+    }
+}

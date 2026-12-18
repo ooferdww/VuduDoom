@@ -1,0 +1,11 @@
+[package]
+name = "doom_app"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+doom_wad = { path = "../doom_wad" }
+doom_sim = { path = "../doom_sim" }
+vudu_core = { path = "../../vudu/vudu_core" }
+vudu_platform = { path = "../../vudu/vudu_platform" }

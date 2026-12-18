@@ -1,0 +1,947 @@
+use crate::compat::CompatFlags;
+use crate::demo::TicCmd;
+use crate::info::{MobjType, StateNum, MOBJINFO, STATES};
+use crate::player::{BT_ATTACK, BT_USE};
+
+pub const TICRATE: i32 = 35;
+pub const SHOWNEXTLOCDELAY: i32 = 4;
+
+/// Doom 1 par times in seconds (`g_game.c`: `pars[4][10]`, indexed `[episode][map]`).
+pub const PARS: [[i32; 10]; 4] = [
+    [0; 10],
+    [0, 30, 75, 120, 90, 165, 180, 180, 30, 165],
+    [0, 90, 90, 90, 120, 90, 360, 240, 30, 170],
+    [0, 90, 45, 90, 150, 90, 90, 165, 30, 135],
+];
+
+/// Doom II par times in seconds (`g_game.c`: `cpars[32]`).
+pub const CPARS: [i32; 32] = [
+    30, 90, 120, 120, 90, 150, 120, 120, 270, 90,
+    210, 150, 150, 150, 210, 150, 420, 150, 210, 150,
+    240, 150, 180, 150, 150, 300, 330, 420, 300, 180,
+    120, 30,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameMode {
+    Doom1,
+    Commercial,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameState {
+    Level,
+    Intermission,
+    Finale,
+    DemoScreen,
+}
+
+/// Vanilla Doom II `G_WorldDone` (`g_game.c`): checks if a text finale screen plays
+/// after the intermission for `current_map`.
+pub fn needs_commercial_finale(mode: GameMode, current_map: u8, exit: ExitKind) -> bool {
+    if mode != GameMode::Commercial {
+        return false;
+    }
+    matches!(
+        (current_map, exit),
+        (6, _) | (11, _) | (20, _) | (30, _) | (15, ExitKind::Secret) | (31, ExitKind::Secret)
+    )
+}
+
+/// Vanilla Doom II `castorder[]` (`doom_og/f_finale.c:356-376`).
+pub const CAST_ORDER: [(&str, MobjType); 17] = [
+    ("ZOMBIEMAN", MobjType::MT_POSSESSED),
+    ("SHOTGUN GUY", MobjType::MT_SHOTGUY),
+    ("HEAVY WEAPON DUDE", MobjType::MT_CHAINGUY),
+    ("IMP", MobjType::MT_TROOP),
+    ("DEMON", MobjType::MT_SERGEANT),
+    ("LOST SOUL", MobjType::MT_SKULL),
+    ("CACODEMON", MobjType::MT_HEAD),
+    ("HELL KNIGHT", MobjType::MT_KNIGHT),
+    ("BARON OF HELL", MobjType::MT_BRUISER),
+    ("ARACHNOTRON", MobjType::MT_BABY),
+    ("PAIN ELEMENTAL", MobjType::MT_PAIN),
+    ("REVENANT", MobjType::MT_UNDEAD),
+    ("MANCUBUS", MobjType::MT_FATSO),
+    ("ARCH-VILE", MobjType::MT_VILE),
+    ("THE SPIDER MASTERMIND", MobjType::MT_SPIDER),
+    ("THE CYBERDEMON", MobjType::MT_CYBORG),
+    ("OUR HERO", MobjType::MT_PLAYER),
+];
+
+/// Deterministic finale state (`f_finale.c`: `F_StartFinale` / `F_Ticker`).
+#[derive(Debug, Clone, Copy)]
+pub struct Finale {
+    pub mode: GameMode,
+    pub episode: u8,
+    /// `0` = text screen (`F_TextWrite`), `1` = Doom 1 end picture / bunny scroll, `2` = Doom II cast call.
+    pub stage: u8,
+    pub count: i32,
+    pub current_map: u8,
+    pub next_map: u8,
+    text_len: usize,
+    // Doom II Cast Call (`f_finale.c:383-485`)
+    pub cast_num: usize,
+    pub cast_state: StateNum,
+    pub cast_tics: i32,
+    pub cast_death: bool,
+    pub cast_frames: i32,
+    pub cast_onmelee: bool,
+    pub cast_attacking: bool,
+}
+
+impl Finale {
+    pub const fn start(current_map: u8, next_map: u8) -> Self {
+        Self {
+            mode: GameMode::Commercial,
+            episode: 1,
+            stage: 0,
+            count: 0,
+            current_map,
+            next_map,
+            text_len: 0,
+            cast_num: 0,
+            cast_state: StateNum::S_NULL,
+            cast_tics: 0,
+            cast_death: false,
+            cast_frames: 0,
+            cast_onmelee: false,
+            cast_attacking: false,
+        }
+    }
+
+    pub const fn start_doom1(episode: u8, current_map: u8, text_len: usize) -> Self {
+        Self {
+            mode: GameMode::Doom1,
+            episode,
+            stage: 0,
+            count: 0,
+            current_map,
+            next_map: current_map,
+            text_len,
+            cast_num: 0,
+            cast_state: StateNum::S_NULL,
+            cast_tics: 0,
+            cast_death: false,
+            cast_frames: 0,
+            cast_onmelee: false,
+            cast_attacking: false,
+        }
+    }
+
+    fn start_cast(&mut self) {
+        self.stage = 2;
+        self.cast_num = 0;
+        let mt = CAST_ORDER[0].1 as usize;
+        self.cast_state = MOBJINFO[mt].seestate;
+        self.cast_tics = STATES[self.cast_state as usize].tics;
+        self.cast_death = false;
+        self.cast_frames = 0;
+        self.cast_onmelee = false;
+        self.cast_attacking = false;
+    }
+
+    fn cast_ticker(&mut self, cmd: &TicCmd) {
+        // Allow player button press to kill current cast member (`F_CastResponder`).
+        if !self.cast_death && cmd.buttons != 0 {
+            self.cast_death = true;
+            let mt = CAST_ORDER[self.cast_num].1 as usize;
+            self.cast_state = MOBJINFO[mt].deathstate;
+            self.cast_tics = STATES[self.cast_state as usize].tics;
+            self.cast_frames = 0;
+            self.cast_attacking = false;
+            return;
+        }
+
+        self.cast_tics -= 1;
+        if self.cast_tics > 0 {
+            return;
+        }
+
+        let cur = &STATES[self.cast_state as usize];
+        if cur.tics == -1 || cur.nextstate == StateNum::S_NULL {
+            // Switch to next cast member.
+            self.cast_num = (self.cast_num + 1) % CAST_ORDER.len();
+            self.cast_death = false;
+            let mt = CAST_ORDER[self.cast_num].1 as usize;
+            self.cast_state = MOBJINFO[mt].seestate;
+            self.cast_frames = 0;
+        } else {
+            if self.cast_state == StateNum::S_PLAY_ATK1 {
+                self.cast_attacking = false;
+                let mt = CAST_ORDER[self.cast_num].1 as usize;
+                self.cast_state = MOBJINFO[mt].seestate;
+                self.cast_frames = 0;
+            } else {
+                self.cast_state = cur.nextstate;
+                self.cast_frames += 1;
+            }
+        }
+
+        if self.cast_frames == 12 && !self.cast_death {
+            // Go into attack frame.
+            self.cast_attacking = true;
+            let mt = CAST_ORDER[self.cast_num].1 as usize;
+            if self.cast_onmelee {
+                self.cast_state = MOBJINFO[mt].meleestate;
+            } else {
+                self.cast_state = MOBJINFO[mt].missilestate;
+            }
+            self.cast_onmelee = !self.cast_onmelee;
+            if self.cast_state == StateNum::S_NULL {
+                self.cast_state = if self.cast_onmelee {
+                    MOBJINFO[mt].meleestate
+                } else {
+                    MOBJINFO[mt].missilestate
+                };
+            }
+            if self.cast_state == StateNum::S_NULL {
+                self.cast_state = MOBJINFO[mt].seestate;
+                self.cast_attacking = false;
+            }
+        }
+
+        if self.cast_attacking {
+            let mt = CAST_ORDER[self.cast_num].1 as usize;
+            if self.cast_frames == 24 || self.cast_state == MOBJINFO[mt].seestate {
+                self.cast_attacking = false;
+                self.cast_frames = 0;
+                self.cast_state = MOBJINFO[mt].seestate;
+            }
+        }
+
+        self.cast_tics = STATES[self.cast_state as usize].tics;
+        if self.cast_tics == -1 {
+            self.cast_tics = 15;
+        }
+    }
+
+    /// Vanilla `F_Ticker` (`f_finale.c:207-249`) for multiplayer: checks any active player's buttons.
+    pub fn tick_mp(&mut self, cmds: &[Option<TicCmd>; crate::player::MAXPLAYERS]) -> bool {
+        let mut merged = TicCmd::default();
+        for c in cmds.iter().flatten() {
+            merged.buttons |= c.buttons;
+        }
+        self.tick(&merged)
+    }
+
+    /// Vanilla `F_Ticker` (`f_finale.c:207-249`): returns `true` when `ga_worlddone` fires.
+    pub fn tick(&mut self, cmd: &TicCmd) -> bool {
+        if self.mode == GameMode::Commercial {
+            if self.stage == 2 {
+                self.cast_ticker(cmd);
+                return false;
+            }
+            let done = self.count > 50 && cmd.buttons != 0;
+            self.count += 1;
+            if done && self.current_map == 30 {
+                self.start_cast();
+                return false;
+            }
+            return done;
+        }
+
+        self.count += 1;
+        // `TEXTSPEED = 3`, `TEXTWAIT = 250` (`f_finale.c:241`)
+        if self.stage == 0 && self.count > (self.text_len as i32) * 3 + 250 {
+            self.count = 0;
+            self.stage = 1;
+        }
+        false
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameAction {
+    Nothing,
+    Completed,
+    WorldDone,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitKind {
+    Normal,
+    Secret,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WiPhase {
+    StatCount,
+    ShowNextLoc,
+    NoState,
+}
+
+/// Deterministic single-player intermission state machine (`wi_stuff.c`).
+#[derive(Debug, Clone, Copy)]
+pub struct Intermission {
+    mode: GameMode,
+    episode: u8,
+    didsecret: bool,
+    phase: WiPhase,
+    sp_state: i32,
+    acceleratestage: bool,
+    cnt: i32,
+    cnt_pause: i32,
+    cnt_kills: i32,
+    cnt_items: i32,
+    cnt_secret: i32,
+    cnt_time: i32,
+    cnt_par: i32,
+    target_kills_pct: i32,
+    target_items_pct: i32,
+    target_secret_pct: i32,
+    target_time_sec: i32,
+    target_par_sec: i32,
+    pub current_map: u8,
+    pub next_map: u8,
+    bcnt: i32,
+    pending_sound: Option<crate::sound::SfxId>,
+    // --- Multiplayer / Netgame intermission state (`wi_stuff.c`) ---
+    pub netgame: bool,
+    pub deathmatch: u8,
+    pub playeringame: [bool; crate::player::MAXPLAYERS],
+    ng_state: i32,
+    dm_state: i32,
+    dofrags: bool,
+    pub ng_kills: [i32; crate::player::MAXPLAYERS],
+    pub ng_items: [i32; crate::player::MAXPLAYERS],
+    pub ng_secret: [i32; crate::player::MAXPLAYERS],
+    pub ng_frags: [i32; crate::player::MAXPLAYERS],
+    target_ng_kills: [i32; crate::player::MAXPLAYERS],
+    target_ng_items: [i32; crate::player::MAXPLAYERS],
+    target_ng_secret: [i32; crate::player::MAXPLAYERS],
+    target_ng_frags: [i32; crate::player::MAXPLAYERS],
+    pub dm_frags: [[i32; crate::player::MAXPLAYERS]; crate::player::MAXPLAYERS],
+    pub dm_totals: [i32; crate::player::MAXPLAYERS],
+    target_dm_frags: [[i32; crate::player::MAXPLAYERS]; crate::player::MAXPLAYERS],
+    target_dm_totals: [i32; crate::player::MAXPLAYERS],
+}
+
+impl Intermission {
+    /// Vanilla `WI_Start` + `WI_initStats` (`wi_stuff.c`).
+    pub fn start(
+        mode: GameMode,
+        episode: u8,
+        current_map: u8,
+        exit: ExitKind,
+        didsecret: bool,
+        level_time_tics: i32,
+        kills: i32,
+        max_kills: i32,
+        items: i32,
+        max_items: i32,
+        secrets: i32,
+        max_secrets: i32,
+        compat: CompatFlags,
+    ) -> Self {
+        let next_map = compute_next_map(mode, episode, current_map, exit, compat);
+        let par_sec = if mode == GameMode::Commercial {
+            CPARS.get((current_map.saturating_sub(1)) as usize).copied().unwrap_or(30)
+        } else if episode == 4
+            && compat.contains(CompatFlags::PARS_OVERFLOW_CL3)
+            && (1..=9).contains(&current_map)
+        {
+            // Vanilla Ultimate Doom bug (`g_game.c:1119`): `pars[4][gamemap]`
+            // overflows out of `pars[4][10]` into `cpars[gamemap - 1]`.
+            CPARS.get((current_map - 1) as usize).copied().unwrap_or(0)
+        } else {
+            PARS.get(episode as usize)
+                .and_then(|ep| ep.get(current_map as usize))
+                .copied()
+                .unwrap_or(0)
+        };
+
+        let mk = max_kills.max(1);
+        let mi = max_items.max(1);
+        let ms = max_secrets.max(1);
+
+        Self {
+            mode,
+            episode,
+            didsecret,
+            phase: WiPhase::StatCount,
+            sp_state: 1,
+            acceleratestage: false,
+            cnt: 0,
+            cnt_pause: TICRATE,
+            cnt_kills: -1,
+            cnt_items: -1,
+            cnt_secret: -1,
+            cnt_time: -1,
+            cnt_par: -1,
+            target_kills_pct: (kills * 100) / mk,
+            target_items_pct: (items * 100) / mi,
+            target_secret_pct: (secrets * 100) / ms,
+            target_time_sec: level_time_tics / TICRATE,
+            target_par_sec: par_sec,
+            current_map,
+            next_map,
+            bcnt: 0,
+            pending_sound: None,
+            netgame: false,
+            deathmatch: 0,
+            playeringame: [true, false, false, false],
+            ng_state: 1,
+            dm_state: 1,
+            dofrags: false,
+            ng_kills: [0; crate::player::MAXPLAYERS],
+            ng_items: [0; crate::player::MAXPLAYERS],
+            ng_secret: [0; crate::player::MAXPLAYERS],
+            ng_frags: [0; crate::player::MAXPLAYERS],
+            target_ng_kills: [0; crate::player::MAXPLAYERS],
+            target_ng_items: [0; crate::player::MAXPLAYERS],
+            target_ng_secret: [0; crate::player::MAXPLAYERS],
+            target_ng_frags: [0; crate::player::MAXPLAYERS],
+            dm_frags: [[0; crate::player::MAXPLAYERS]; crate::player::MAXPLAYERS],
+            dm_totals: [0; crate::player::MAXPLAYERS],
+            target_dm_frags: [[0; crate::player::MAXPLAYERS]; crate::player::MAXPLAYERS],
+            target_dm_totals: [0; crate::player::MAXPLAYERS],
+        }
+    }
+
+    /// Vanilla `WI_Start` for netgame / deathmatch (`wi_stuff.c:1796-1850`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_netgame(
+        mode: GameMode,
+        episode: u8,
+        current_map: u8,
+        exit: ExitKind,
+        didsecret: bool,
+        level_time_tics: i32,
+        players: &[crate::player::PlayerBody; crate::player::MAXPLAYERS],
+        playeringame: [bool; crate::player::MAXPLAYERS],
+        netgame: bool,
+        deathmatch: u8,
+        max_kills: i32,
+        max_items: i32,
+        max_secrets: i32,
+        compat: CompatFlags,
+        dofrags_accum: &mut i32,
+    ) -> Self {
+        let mk = max_kills.max(1);
+        let mi = max_items.max(1);
+        let ms = max_secrets.max(1);
+        let mut wi = Self::start(
+            mode,
+            episode,
+            current_map,
+            exit,
+            didsecret,
+            level_time_tics,
+            players[0].kill_count as i32,
+            mk,
+            players[0].item_count as i32,
+            mi,
+            players[0].secret_count as i32,
+            ms,
+            compat,
+        );
+        wi.netgame = netgame;
+        wi.deathmatch = deathmatch;
+        wi.playeringame = playeringame;
+        // Vanilla `wi_stuff.c` (`chocolate-doom/wi_stuff.c:1087,1108-1111`;
+        // `prboom2/src/wi_stuff.c:1477,1518-1520`): `dofrags` is a file-static
+        // int accumulated across intermissions (`dofrags += WI_fragSum(i)`) and
+        // only normalized to 0/1, never reset. Once any coop map produces a
+        // nonzero player frag sum, later maps keep showing counting frags even
+        // after `G_DoLoadLevel` clears each player's `frags` array.
+        if netgame && deathmatch == 0 {
+            for i in 0..crate::player::MAXPLAYERS {
+                if !playeringame[i] {
+                    continue;
+                }
+                let mut sum = 0i32;
+                for j in 0..crate::player::MAXPLAYERS {
+                    if playeringame[j] {
+                        if i != j {
+                            sum += players[i].frags[j];
+                        } else {
+                            sum -= players[i].frags[j];
+                        }
+                    }
+                }
+                *dofrags_accum += sum;
+            }
+            *dofrags_accum = i32::from(*dofrags_accum != 0);
+        }
+        for i in 0..crate::player::MAXPLAYERS {
+            if !playeringame[i] {
+                continue;
+            }
+            wi.target_ng_kills[i] = (players[i].kill_count as i32 * 100) / mk;
+            wi.target_ng_items[i] = (players[i].item_count as i32 * 100) / mi;
+            wi.target_ng_secret[i] = (players[i].secret_count as i32 * 100) / ms;
+            let mut sum = 0i32;
+            for j in 0..crate::player::MAXPLAYERS {
+                if playeringame[j] {
+                    wi.target_dm_frags[i][j] = players[i].frags[j];
+                    if i != j {
+                        sum += players[i].frags[j];
+                    } else {
+                        sum -= players[i].frags[j];
+                    }
+                }
+            }
+            wi.target_ng_frags[i] = sum;
+            wi.target_dm_totals[i] = sum;
+        }
+        wi.dofrags = *dofrags_accum != 0;
+        wi
+    }
+
+    pub fn take_sound(&mut self) -> Option<crate::sound::SfxId> {
+        self.pending_sound.take()
+    }
+
+    pub fn mode(&self) -> GameMode {
+        self.mode
+    }
+
+    pub fn episode(&self) -> u8 {
+        self.episode
+    }
+
+    pub fn didsecret(&self) -> bool {
+        self.didsecret
+    }
+
+    pub fn bcnt(&self) -> i32 {
+        self.bcnt
+    }
+
+    /// Vanilla `snl_pointeron` (`wi_stuff.c:768, 814`): blinks during `ShowNextLoc`, solid in `NoState`.
+    pub fn snl_pointeron(&self) -> bool {
+        match self.phase {
+            WiPhase::ShowNextLoc => (self.cnt & 31) < 20,
+            WiPhase::NoState => true,
+            WiPhase::StatCount => false,
+        }
+    }
+
+    pub fn phase(&self) -> WiPhase {
+        self.phase
+    }
+
+    pub fn cnt_kills(&self) -> i32 {
+        self.cnt_kills
+    }
+
+    pub fn cnt_items(&self) -> i32 {
+        self.cnt_items
+    }
+
+    pub fn cnt_secret(&self) -> i32 {
+        self.cnt_secret
+    }
+
+    pub fn cnt_time(&self) -> i32 {
+        self.cnt_time
+    }
+
+    pub fn cnt_par(&self) -> i32 {
+        self.cnt_par
+    }
+
+    /// Vanilla `WI_Ticker` (`wi_stuff.c`) for multiplayer: checks `BT_ATTACK`/`BT_USE` across
+    /// all active players and dispatches to `update_deathmatch_stats` / `update_netgame_stats` / `update_stats`.
+    pub fn tick_mp(
+        &mut self,
+        cmds: &[Option<TicCmd>; crate::player::MAXPLAYERS],
+        players: &mut [crate::player::PlayerBody; crate::player::MAXPLAYERS],
+    ) -> bool {
+        self.bcnt += 1;
+        // Vanilla `WI_checkForAccelerate` (`wi_stuff.c:1476-1497`)
+        for i in 0..crate::player::MAXPLAYERS {
+            if !self.playeringame[i] {
+                continue;
+            }
+            let Some(cmd) = cmds[i] else {
+                continue;
+            };
+            if (cmd.buttons & BT_ATTACK) != 0 {
+                if !players[i].attackdown {
+                    self.acceleratestage = true;
+                }
+                players[i].attackdown = true;
+            } else {
+                players[i].attackdown = false;
+            }
+            if (cmd.buttons & BT_USE) != 0 {
+                if !players[i].usedown {
+                    self.acceleratestage = true;
+                }
+                players[i].usedown = true;
+            } else {
+                players[i].usedown = false;
+            }
+        }
+
+        match self.phase {
+            WiPhase::StatCount => {
+                if self.deathmatch != 0 {
+                    self.update_deathmatch_stats();
+                } else if self.netgame {
+                    self.update_netgame_stats();
+                } else {
+                    self.update_stats();
+                }
+                false
+            }
+            WiPhase::ShowNextLoc => {
+                self.cnt -= 1;
+                if self.cnt == 0 || self.acceleratestage {
+                    self.init_no_state();
+                }
+                false
+            }
+            WiPhase::NoState => {
+                self.cnt -= 1;
+                self.cnt == 0
+            }
+        }
+    }
+
+    /// Vanilla `WI_updateNetgameStats` (`wi_stuff.c:1078-1235`).
+    fn update_netgame_stats(&mut self) {
+        if self.acceleratestage && self.ng_state != 10 {
+            self.acceleratestage = false;
+            for i in 0..crate::player::MAXPLAYERS {
+                if !self.playeringame[i] {
+                    continue;
+                }
+                self.ng_kills[i] = self.target_ng_kills[i];
+                self.ng_items[i] = self.target_ng_items[i];
+                self.ng_secret[i] = self.target_ng_secret[i];
+                if self.dofrags {
+                    self.ng_frags[i] = self.target_ng_frags[i];
+                }
+            }
+            self.pending_sound = Some(crate::sound::SfxId::Barexp);
+            self.ng_state = 10;
+        }
+
+        if self.ng_state == 2 {
+            if (self.bcnt & 3) == 0 {
+                self.pending_sound = Some(crate::sound::SfxId::Pistol);
+            }
+            let mut stillticking = false;
+            for i in 0..crate::player::MAXPLAYERS {
+                if !self.playeringame[i] {
+                    continue;
+                }
+                self.ng_kills[i] += 2;
+                if self.ng_kills[i] >= self.target_ng_kills[i] {
+                    self.ng_kills[i] = self.target_ng_kills[i];
+                } else {
+                    stillticking = true;
+                }
+            }
+            if !stillticking {
+                self.pending_sound = Some(crate::sound::SfxId::Barexp);
+                self.ng_state += 1;
+            }
+        } else if self.ng_state == 4 {
+            if (self.bcnt & 3) == 0 {
+                self.pending_sound = Some(crate::sound::SfxId::Pistol);
+            }
+            let mut stillticking = false;
+            for i in 0..crate::player::MAXPLAYERS {
+                if !self.playeringame[i] {
+                    continue;
+                }
+                self.ng_items[i] += 2;
+                if self.ng_items[i] >= self.target_ng_items[i] {
+                    self.ng_items[i] = self.target_ng_items[i];
+                } else {
+                    stillticking = true;
+                }
+            }
+            if !stillticking {
+                self.pending_sound = Some(crate::sound::SfxId::Barexp);
+                self.ng_state += 1;
+            }
+        } else if self.ng_state == 6 {
+            if (self.bcnt & 3) == 0 {
+                self.pending_sound = Some(crate::sound::SfxId::Pistol);
+            }
+            let mut stillticking = false;
+            for i in 0..crate::player::MAXPLAYERS {
+                if !self.playeringame[i] {
+                    continue;
+                }
+                self.ng_secret[i] += 2;
+                if self.ng_secret[i] >= self.target_ng_secret[i] {
+                    self.ng_secret[i] = self.target_ng_secret[i];
+                } else {
+                    stillticking = true;
+                }
+            }
+            if !stillticking {
+                self.pending_sound = Some(crate::sound::SfxId::Barexp);
+                self.ng_state += 1 + if self.dofrags { 0 } else { 2 };
+            }
+        } else if self.ng_state == 8 {
+            if (self.bcnt & 3) == 0 {
+                self.pending_sound = Some(crate::sound::SfxId::Pistol);
+            }
+            let mut stillticking = false;
+            for i in 0..crate::player::MAXPLAYERS {
+                if !self.playeringame[i] {
+                    continue;
+                }
+                self.ng_frags[i] += 1;
+                if self.ng_frags[i] >= self.target_ng_frags[i] {
+                    self.ng_frags[i] = self.target_ng_frags[i];
+                } else {
+                    stillticking = true;
+                }
+            }
+            if !stillticking {
+                self.pending_sound = Some(crate::sound::SfxId::Pldeth);
+                self.ng_state += 1;
+            }
+        } else if self.ng_state == 10 {
+            if self.acceleratestage {
+                self.pending_sound = Some(crate::sound::SfxId::Sgcock);
+                if self.mode == GameMode::Commercial {
+                    self.init_no_state();
+                } else {
+                    self.init_show_next_loc();
+                }
+            }
+        } else if (self.ng_state & 1) != 0 {
+            self.cnt_pause -= 1;
+            if self.cnt_pause == 0 {
+                self.ng_state += 1;
+                self.cnt_pause = TICRATE;
+            }
+        }
+    }
+
+    /// Vanilla `WI_updateDeathmatchStats` (`wi_stuff.c:893-982`).
+    fn update_deathmatch_stats(&mut self) {
+        if self.acceleratestage && self.dm_state != 4 {
+            self.acceleratestage = false;
+            for i in 0..crate::player::MAXPLAYERS {
+                if !self.playeringame[i] {
+                    continue;
+                }
+                for j in 0..crate::player::MAXPLAYERS {
+                    if self.playeringame[j] {
+                        self.dm_frags[i][j] = self.target_dm_frags[i][j];
+                    }
+                }
+                self.dm_totals[i] = self.target_dm_totals[i];
+            }
+            self.pending_sound = Some(crate::sound::SfxId::Barexp);
+            self.dm_state = 4;
+        }
+
+        if self.dm_state == 2 {
+            if (self.bcnt & 3) == 0 {
+                self.pending_sound = Some(crate::sound::SfxId::Pistol);
+            }
+            let mut stillticking = false;
+            for i in 0..crate::player::MAXPLAYERS {
+                if !self.playeringame[i] {
+                    continue;
+                }
+                for j in 0..crate::player::MAXPLAYERS {
+                    if self.playeringame[j] && self.dm_frags[i][j] != self.target_dm_frags[i][j] {
+                        if self.target_dm_frags[i][j] < 0 {
+                            self.dm_frags[i][j] -= 1;
+                        } else {
+                            self.dm_frags[i][j] += 1;
+                        }
+                        self.dm_frags[i][j] = self.dm_frags[i][j].clamp(-99, 99);
+                        stillticking = true;
+                    }
+                }
+                self.dm_totals[i] = self.target_dm_totals[i].clamp(-99, 99);
+            }
+            if !stillticking {
+                self.pending_sound = Some(crate::sound::SfxId::Barexp);
+                self.dm_state += 1;
+            }
+        } else if self.dm_state == 4 {
+            if self.acceleratestage {
+                self.pending_sound = Some(crate::sound::SfxId::Slop);
+                if self.mode == GameMode::Commercial {
+                    self.init_no_state();
+                } else {
+                    self.init_show_next_loc();
+                }
+            }
+        } else if (self.dm_state & 1) != 0 {
+            self.cnt_pause -= 1;
+            if self.cnt_pause == 0 {
+                self.dm_state += 1;
+                self.cnt_pause = TICRATE;
+            }
+        }
+    }
+
+    /// Vanilla `WI_Ticker` (`wi_stuff.c`). Returns `true` when `G_WorldDone` fires.
+    pub fn tick(&mut self, cmd: &TicCmd, attackdown: &mut bool, usedown: &mut bool) -> bool {
+        self.bcnt += 1;
+        // WI_checkForAccelerate
+        if (cmd.buttons & BT_ATTACK) != 0 {
+            if !*attackdown {
+                self.acceleratestage = true;
+            }
+            *attackdown = true;
+        } else {
+            *attackdown = false;
+        }
+
+        if (cmd.buttons & BT_USE) != 0 {
+            if !*usedown {
+                self.acceleratestage = true;
+            }
+            *usedown = true;
+        } else {
+            *usedown = false;
+        }
+
+        match self.phase {
+            WiPhase::StatCount => {
+                self.update_stats();
+                false
+            }
+            WiPhase::ShowNextLoc => {
+                self.cnt -= 1;
+                if self.cnt == 0 || self.acceleratestage {
+                    self.init_no_state();
+                }
+                false
+            }
+            WiPhase::NoState => {
+                self.cnt -= 1;
+                self.cnt == 0
+            }
+        }
+    }
+
+    fn init_no_state(&mut self) {
+        self.phase = WiPhase::NoState;
+        self.acceleratestage = false;
+        self.cnt = 10;
+    }
+
+    fn init_show_next_loc(&mut self) {
+        self.phase = WiPhase::ShowNextLoc;
+        self.acceleratestage = false;
+        self.cnt = SHOWNEXTLOCDELAY * TICRATE;
+    }
+
+    /// Vanilla `WI_updateStats` (`wi_stuff.c`).
+    fn update_stats(&mut self) {
+        if self.acceleratestage && self.sp_state != 10 {
+            self.acceleratestage = false;
+            self.cnt_kills = self.target_kills_pct;
+            self.cnt_items = self.target_items_pct;
+            self.cnt_secret = self.target_secret_pct;
+            self.cnt_time = self.target_time_sec;
+            self.cnt_par = self.target_par_sec;
+            self.pending_sound = Some(crate::sound::SfxId::Barexp);
+            self.sp_state = 10;
+        }
+
+        if self.sp_state == 2 {
+            self.cnt_kills += 2;
+            if (self.bcnt & 3) == 0 {
+                self.pending_sound = Some(crate::sound::SfxId::Pistol);
+            }
+            if self.cnt_kills >= self.target_kills_pct {
+                self.cnt_kills = self.target_kills_pct;
+                self.pending_sound = Some(crate::sound::SfxId::Barexp);
+                self.sp_state += 1;
+            }
+        } else if self.sp_state == 4 {
+            self.cnt_items += 2;
+            if (self.bcnt & 3) == 0 {
+                self.pending_sound = Some(crate::sound::SfxId::Pistol);
+            }
+            if self.cnt_items >= self.target_items_pct {
+                self.cnt_items = self.target_items_pct;
+                self.pending_sound = Some(crate::sound::SfxId::Barexp);
+                self.sp_state += 1;
+            }
+        } else if self.sp_state == 6 {
+            self.cnt_secret += 2;
+            if (self.bcnt & 3) == 0 {
+                self.pending_sound = Some(crate::sound::SfxId::Pistol);
+            }
+            if self.cnt_secret >= self.target_secret_pct {
+                self.cnt_secret = self.target_secret_pct;
+                self.pending_sound = Some(crate::sound::SfxId::Barexp);
+                self.sp_state += 1;
+            }
+        } else if self.sp_state == 8 {
+            if (self.bcnt & 3) == 0 {
+                self.pending_sound = Some(crate::sound::SfxId::Pistol);
+            }
+            self.cnt_time += 3;
+            if self.cnt_time >= self.target_time_sec {
+                self.cnt_time = self.target_time_sec;
+            }
+            self.cnt_par += 3;
+            if self.cnt_par >= self.target_par_sec {
+                self.cnt_par = self.target_par_sec;
+                if self.cnt_time >= self.target_time_sec {
+                    self.pending_sound = Some(crate::sound::SfxId::Barexp);
+                    self.sp_state += 1;
+                }
+            }
+        } else if self.sp_state == 10 {
+            if self.acceleratestage {
+                self.pending_sound = Some(crate::sound::SfxId::Sgcock);
+                if self.mode == GameMode::Commercial {
+                    self.init_no_state();
+                } else {
+                    self.init_show_next_loc();
+                }
+            }
+        } else if (self.sp_state & 1) != 0 {
+            self.cnt_pause -= 1;
+            if self.cnt_pause == 0 {
+                self.sp_state += 1;
+                self.cnt_pause = TICRATE;
+            }
+        }
+    }
+}
+
+/// Vanilla `G_DoCompleted` next-map calculation (`g_game.c`), returning 1-based map number.
+pub fn compute_next_map(
+    mode: GameMode,
+    episode: u8,
+    current_map: u8,
+    exit: ExitKind,
+    compat: CompatFlags,
+) -> u8 {
+    match mode {
+        GameMode::Commercial => match exit {
+            ExitKind::Secret => match current_map {
+                15 => 31,
+                31 => 32,
+                _ => current_map.saturating_add(1),
+            },
+            ExitKind::Normal => match current_map {
+                31 | 32 => 16,
+                _ => current_map.saturating_add(1),
+            },
+        },
+        GameMode::Doom1 => match exit {
+            ExitKind::Secret => 9,
+            ExitKind::Normal if current_map == 9 => match episode {
+                1 => 4,
+                2 => 6,
+                3 => 7,
+                4 if compat.contains(CompatFlags::E4_MAPS) => 3,
+                _ => 4,
+            },
+            ExitKind::Normal => current_map.saturating_add(1),
+        },
+    }
+}

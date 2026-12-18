@@ -1,0 +1,13 @@
+/*
+
+# items
+!/doom/
+!/vudu/
+!/Cargo.toml
+!/Cargo.lock
+!/README.md
+!/.gitignore
+
+# exclude build artifacts
+**/target/
+**/*.rs.bk
