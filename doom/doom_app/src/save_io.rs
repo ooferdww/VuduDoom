@@ -14,7 +14,7 @@ use doom_sim::rng::DoomRng;
 use doom_sim::savegame::{
     self, SaveError, VanillaHeader, VanillaWadTables, MAX_NATIVE_SAVE_SIZE,
 };
-use doom_wad::map::MapLumps;
+use doom_wad::map::{MapLumps, ML_MAPPED};
 use doom_wad::stack::WadStack;
 
 use crate::config::DoomConfig;
@@ -158,6 +158,7 @@ pub fn save_slot(
     level: &Level,
     body: &PlayerBody,
     rng: &DoomRng,
+    mapped_lines: &[bool],
     slot: u8,
     description: &str,
     didsecret: bool,
@@ -173,6 +174,7 @@ pub fn save_slot(
         level,
         body,
         rng,
+        mapped_lines,
         slot,
         &path,
         description,
@@ -186,6 +188,7 @@ fn save_slot_to_path(
     level: &Level,
     body: &PlayerBody,
     rng: &DoomRng,
+    mapped_lines: &[bool],
     slot: u8,
     path: &std::path::Path,
     description: &str,
@@ -207,8 +210,18 @@ fn save_slot_to_path(
 
     let wad_tables = VanillaWadTables::from_stack(stack)
         .map_err(|e| SaveFailure::new(format!("Could not inspect WAD tables: {}", e)))?;
+    // Vanilla `P_ArchiveWorld` persists each linedef's flags, including
+    // `ML_MAPPED`. Apply the presentation-side seen bitset to a serialization
+    // copy so the live `doom_sim` line flags stay untouched; on load,
+    // `ViewportRenderer::reset_mapped` consumes the bits back out.
+    let mut save_level = level.clone();
+    for (i, &seen) in mapped_lines.iter().enumerate().take(save_level.lines.len()) {
+        if seen {
+            save_level.lines[i].flags |= ML_MAPPED;
+        }
+    }
     let data = savegame::encode_native_save(
-        level,
+        &save_level,
         body,
         rng,
         &wad_tables,
@@ -668,6 +681,8 @@ mod tests {
         body.weapons.ps_state = PspriteState::Pistol2;
         body.weapons.ps_tics = 4;
         let rng_before = (rng.rnd_index(), rng.prnd_index());
+        let mut mapped = vec![false; level.lines.len()];
+        mapped[0] = true;
 
         let dir = TempDir::new("roundtrip");
         let path = dir.path("doomsav0.dsg");
@@ -676,6 +691,7 @@ mod tests {
             &level,
             &body,
             &rng,
+            &mapped,
             0,
             &path,
             "PHASE 7 SAVE",
@@ -719,6 +735,7 @@ mod tests {
             (loaded.rng.rnd_index(), loaded.rng.prnd_index()),
             rng_before
         );
+        assert_ne!(loaded.level.lines[0].flags & ML_MAPPED, 0);
         let reencoded = savegame::encode_native_save(
             &loaded.level,
             &loaded.body,
@@ -738,6 +755,7 @@ mod tests {
             &level,
             &body,
             &rng,
+            &mapped,
             1,
             &bad_target,
             "BAD\nDESC",
@@ -749,7 +767,7 @@ mod tests {
         assert!(!dir.path("doomsav1.dsg.tmp").exists());
 
         // Public slot API enforces fixed slot bounds before touching files.
-        let invalid = save_slot(&stack, &level, &body, &rng, 6, "BAD SLOT", false)
+        let invalid = save_slot(&stack, &level, &body, &rng, &mapped, 6, "BAD SLOT", false)
             .unwrap_err();
         assert!(invalid.message.contains("Invalid save slot 6"));
         let invalid_load = load_slot(&stack, mode, 6, compat, false, false, false)

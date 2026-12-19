@@ -293,6 +293,7 @@ fn run_screen_wipe(
 #[allow(clippy::too_many_arguments)]
 fn run_interactive_map(
     stack: &WadStack,
+    iwad_path: &str,
     start: StartParams,
     cli_nomonsters: bool,
     cli_fast: bool,
@@ -307,6 +308,22 @@ fn run_interactive_map(
         GameMode::Commercial
     } else {
         GameMode::Doom1
+    };
+    let map_mission = if mode == GameMode::Commercial {
+        // Chocolate `D_FindIWAD` identifies commercial mission packs by IWAD name.
+        let iwad_name = std::path::Path::new(iwad_path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        if iwad_name.eq_ignore_ascii_case("plutonia.wad") {
+            render::hud::Mission::Plutonia
+        } else if iwad_name.eq_ignore_ascii_case("tnt.wad") {
+            render::hud::Mission::Tnt
+        } else {
+            render::hud::Mission::Doom2
+        }
+    } else {
+        render::hud::Mission::Doom
     };
     let mut demo_playback = playdemo.is_some();
     let mut singledemo = playdemo.is_some();
@@ -388,6 +405,7 @@ fn run_interactive_map(
     let mut sbar = render::statusbar::StatusBar::load(|name| stack.lump_data_by_name(name));
     sbar.start(&body);
     let mut hud = render::hud::HudMessenger::load(stack);
+    hud.start(map_mission, episode, current_map);
     let mut menu = render::menu::Menu::load(stack, mode);
     menu.screen_size = (cfg.screenblocks.clamp(3, 11) - 3) as u8;
     menu.detail_level = if cfg.detaillevel != 0 { 1 } else { 0 };
@@ -415,6 +433,8 @@ fn run_interactive_map(
     );
     let mut fb = render::Framebuffer::new();
     let mut vp_renderer = render::viewport::ViewportRenderer::new();
+    vp_renderer.reset_mapped(&mut level);
+    let mut automap = render::am_map::Automap::load(stack);
     let mut rgb = vec![0u32; render::SCREEN_WIDTH * render::SCREEN_HEIGHT];
     let sf_path = if cfg.soundfont.is_empty() {
         None
@@ -499,7 +519,9 @@ fn run_interactive_map(
             wipe_gamestate = None;
             menu.clear_menus();
             sbar.start(&body);
-            hud.start();
+            hud.start(map_mission, episode, current_map);
+            vp_renderer.reset_mapped(&mut level);
+            automap.stop();
             sound.start_level(stack, mode, episode, current_map);
             mouse_turn_accum = 0.0;
             mouse_fwd_accum = 0.0;
@@ -557,6 +579,21 @@ fn run_interactive_map(
         }
         app_tic = app_tic.wrapping_add(1);
 
+        // Vanilla AM_Responder clears pan/zoom state on key-up events; emulate that
+        // from the platform's live key state (no key-up event queue is exposed).
+        // Poll before routing key-down events so a quick one-frame tap still gets
+        // one tic of pan/zoom before the following frame's poll clears it.
+        if automap.is_active() {
+            automap.update_key_state(
+                window.is_key_down(Key::Right),
+                window.is_key_down(Key::Left),
+                window.is_key_down(Key::Up),
+                window.is_key_down(Key::Down),
+                window.is_key_down(Key::Equals),
+                window.is_key_down(Key::Minus),
+            );
+        }
+
         // Route discrete key-down events to the Vanilla menu (`M_Responder`).
         let mut quit_requested = false;
         for key in window.take_key_events() {
@@ -570,14 +607,49 @@ fn run_interactive_map(
             let was_menu_active = menu.is_active();
             let netgame = level.netgame || level.deathmatch != 0;
             let can_play = usergame && !demo_playback;
-            if let Some(cmd) = menu.handle_key(
-                key,
-                can_play,
-                gamestate == GameState::Level,
-                netgame,
-                app_tic,
-            ) {
-                match cmd {
+            let mut automap_handled = false;
+            if !was_menu_active && gamestate == GameState::Level {
+                // Vanilla M_Responder handles Escape/F-keys (and `-`/`=` screen size only
+                // when the automap is not active); otherwise G_Responder routes to AM_Responder.
+                let menu_takes_precedence = matches!(
+                    key,
+                    Key::Escape
+                        | Key::F1
+                        | Key::F2
+                        | Key::F3
+                        | Key::F4
+                        | Key::F5
+                        | Key::F6
+                        | Key::F7
+                        | Key::F8
+                        | Key::F9
+                        | Key::F10
+                        | Key::F11
+                        | Key::F12
+                ) || (matches!(key, Key::Minus | Key::Equals) && !automap.is_active());
+                if !menu_takes_precedence {
+                    automap_handled = automap.handle_keydown(
+                        key,
+                        episode,
+                        current_map,
+                        &level,
+                        &body,
+                        level.deathmatch != 0,
+                    );
+                    if let Some(msg) = automap.take_message() {
+                        hud.push_message(msg, false);
+                    }
+                }
+            }
+            if !automap_handled {
+                if let Some(cmd) = menu.handle_key(
+                    key,
+                    can_play,
+                    gamestate == GameState::Level,
+                    netgame,
+                    app_tic,
+                ) {
+                    match cmd {
                     render::menu::MenuCommand::NewGame { skill, episode: ep, map } => {
                         // Vanilla `G_CheckDemoStatus`: reset demo flags when leaving demo playback.
                         demo_playback = false;
@@ -617,7 +689,9 @@ fn run_interactive_map(
                         level = new_level;
                         body = new_body;
                         sbar.start(&body);
-                        hud.start();
+                        hud.start(map_mission, episode, current_map);
+                        vp_renderer.reset_mapped(&mut level);
+                        automap.stop();
                         sound.start_level(stack, mode, episode, current_map);
                         intermission = None;
                         finale = None;
@@ -647,6 +721,7 @@ fn run_interactive_map(
                                 &level,
                                 &body,
                                 &rng,
+                                vp_renderer.mapped_lines(),
                                 slot,
                                 &description,
                                 didsecret,
@@ -710,6 +785,7 @@ fn run_interactive_map(
                         respawn = cli_respawn;
                         intermission = None;
                         finale = None;
+                        automap.stop();
                         usergame = false;
                         gamestate = GameState::DemoScreen;
                         sound.start_music(stack, sound::title_music(mode));
@@ -721,8 +797,13 @@ fn run_interactive_map(
                         break;
                     }
                 }
-            } else if !was_menu_active && !menu.is_active() && gamestate == GameState::Level && key == Key::Enter {
-                hud.on_key_enter();
+                } else if !was_menu_active
+                    && !menu.is_active()
+                    && gamestate == GameState::Level
+                    && key == Key::Enter
+                {
+                    hud.on_key_enter();
+                }
             }
             if menu.take_slot_refresh_request() {
                 menu.set_slot_summaries(save_io::read_slot_summaries());
@@ -774,7 +855,9 @@ fn run_interactive_map(
             level = new_level;
             body = new_body;
             sbar.start(&body);
-            hud.start();
+            hud.start(map_mission, episode, current_map);
+            vp_renderer.reset_mapped(&mut level);
+            automap.stop();
             if !skipping {
                 sound.start_level(stack, mode, episode, current_map);
                 wipe_gamestate = None;
@@ -787,6 +870,7 @@ fn run_interactive_map(
             match gameaction {
                 GameAction::Completed => {
                     gameaction = GameAction::Nothing;
+                    automap.stop();
                     let exit = level.exit_requested.take().unwrap_or(ExitKind::Normal);
                     last_exit = exit;
                     if mode == GameMode::Doom1 && current_map == 8 {
@@ -897,7 +981,9 @@ fn run_interactive_map(
                     level = new_level;
                     body = new_body;
                     sbar.start(&body);
-                    hud.start();
+                    hud.start(map_mission, episode, current_map);
+                    vp_renderer.reset_mapped(&mut level);
+                    automap.stop();
                     if !skipping {
                         sound.start_level(stack, mode, episode, current_map);
                         // Vanilla `P_SetupPsprites` -> `P_BringUpWeapon` (`p_pspr.c:145-146`):
@@ -950,7 +1036,17 @@ fn run_interactive_map(
         const MAXPLMOVE: i32 = 50;
 
         let key_down = |code: i32| {
-            config::doom_code_to_platform_key(code).is_some_and(|k| window.is_key_down(k))
+            config::doom_code_to_platform_key(code).is_some_and(|k| {
+                // When the automap consumes pan arrows (`!followplayer`), Vanilla
+                // AM_Responder eats their key-down events so they don't turn/move.
+                if automap.consumes_arrow_keys()
+                    && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right)
+                {
+                    false
+                } else {
+                    window.is_key_down(k)
+                }
+            })
         };
         let speed = usize::from(key_down(cfg.key_speed));
         let strafe = key_down(cfg.key_strafe) || mouse_btn_down(cfg.mouseb_strafe);
@@ -1072,6 +1168,13 @@ fn run_interactive_map(
                 GameState::Level => {
                     if !paused {
                         body.tick_movement_in_level(&cmd, &mut level, &mut rng);
+                        if body.player_state == doom_sim::player::PlayerState::Dead
+                            && automap.is_active()
+                        {
+                            // Vanilla `P_DamageMobj` (`p_inter.c:707-712`):
+                            // don't die in automap; switch view prior to dying.
+                            automap.stop();
+                        }
                         sbar.tick(&body);
                         hud.tick(&mut body.message, menu.show_messages);
                         level_time += 1;
@@ -1097,7 +1200,9 @@ fn run_interactive_map(
                             level = new_level;
                             body = new_body;
                             sbar.start(&body);
-                            hud.start();
+                            hud.start(map_mission, episode, current_map);
+                            vp_renderer.reset_mapped(&mut level);
+                            automap.stop();
                             sound.start_level(stack, mode, episode, current_map);
                             rmap = render::viewport::RenderMap::build(
                                 &new_lumps,
@@ -1125,6 +1230,7 @@ fn run_interactive_map(
                             gameaction = GameAction::Completed;
                         }
                     }
+                    automap.tick(&body);
                 }
                 GameState::Intermission => {
                     if let Some(wi) = intermission.as_mut() {
@@ -1227,32 +1333,51 @@ fn run_interactive_map(
         match gamestate {
             GameState::Level => {
                 let screenblocks = menu.screen_size + 3;
-                if screenblocks < 10 {
-                    view_border.draw(
+                if automap.is_active() {
+                    // Vanilla `D_Display`: automap replaces the 3D viewport, the
+                    // status bar is forced on (`ST_Drawer` with `automapactive`),
+                    // and the pause pic sits at y = 4 on top of the automap.
+                    automap.draw(
                         &mut fb,
-                        render::viewport::ViewRect::from_screenblocks(screenblocks),
+                        &level,
+                        &body,
+                        vp_renderer.mapped_lines(),
                     );
-                }
-                render::viewport::render_viewport(
-                    &mut fb,
-                    &mut vp_renderer,
-                    &body,
-                    &level,
-                    &rmap,
-                    &atlas,
-                    screenblocks,
-                    menu.detail_level,
-                );
-                if screenblocks < 11 {
                     sbar.draw(&mut fb, &body);
-                }
-                hud.draw(&mut fb);
-                if paused {
-                    if let Some(patch) = pause_patch.as_deref() {
-                        let view = render::viewport::ViewRect::from_screenblocks(screenblocks);
-                        let px = view.x as i32 + (view.width as i32 - 68) / 2;
-                        let py = view.y as i32 + 4;
-                        fb.draw_patch(px, py, patch);
+                    hud.draw(&mut fb, true);
+                    if paused {
+                        if let Some(patch) = pause_patch.as_deref() {
+                            fb.draw_patch(126, 4, patch);
+                        }
+                    }
+                } else {
+                    if screenblocks < 10 {
+                        view_border.draw(
+                            &mut fb,
+                            render::viewport::ViewRect::from_screenblocks(screenblocks),
+                        );
+                    }
+                    render::viewport::render_viewport(
+                        &mut fb,
+                        &mut vp_renderer,
+                        &body,
+                        &level,
+                        &rmap,
+                        &atlas,
+                        screenblocks,
+                        menu.detail_level,
+                    );
+                    if screenblocks < 11 {
+                        sbar.draw(&mut fb, &body);
+                    }
+                    hud.draw(&mut fb, false);
+                    if paused {
+                        if let Some(patch) = pause_patch.as_deref() {
+                            let view = render::viewport::ViewRect::from_screenblocks(screenblocks);
+                            let px = view.x as i32 + (view.width as i32 - 68) / 2;
+                            let py = view.y as i32 + 4;
+                            fb.draw_patch(px, py, patch);
+                        }
                     }
                 }
             }
@@ -1567,6 +1692,7 @@ fn main() {
         });
         run_interactive_map(
             &stack,
+            &args[0],
             StartParams::default(),
             nomonsters,
             fast,
@@ -1617,6 +1743,7 @@ fn main() {
 
         run_interactive_map(
             &stack,
+            &args[0],
             StartParams {
                 autostart,
                 episode,

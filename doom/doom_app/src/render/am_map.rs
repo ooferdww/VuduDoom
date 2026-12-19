@@ -1,0 +1,1461 @@
+//! Vanilla Doom automap (`doom_og/am_map.c`).
+//!
+//! Presentation-side state only: this module never mutates `doom_sim` state or RNG.
+//! `ML_MAPPED` line visibility is tracked render-side in `ViewportRenderer` and passed in
+//! as a read-only seen bitset when drawing.
+
+use doom_sim::fixed::{Fixed, FRACBITS, FRACUNIT};
+use doom_sim::level::Level;
+use doom_sim::player::{pbody, PlayerBody, MAXPLAYERS};
+use doom_sim::tables::{fine_cosine, fine_sine};
+use doom_wad::map::{ML_DONTDRAW, ML_MAPPED, ML_SECRET};
+use doom_wad::stack::WadStack;
+use vudu_platform::Key;
+
+use super::{Framebuffer, SCREEN_HEIGHT, SCREEN_WIDTH};
+
+// Vanilla automap color table (`am_map.c:52-85`). Colors are palette indices.
+const REDS: i32 = 256 - 5 * 16;
+const GREENS: i32 = 7 * 16;
+const GRAYS: i32 = 6 * 16;
+const BROWNS: i32 = 4 * 16;
+const YELLOWS: i32 = 256 - 32 + 7;
+const BLACK: i32 = 0;
+const WHITE: i32 = 256 - 47;
+
+const WALLRANGE: i32 = 16;
+const TSWALLCOLORS: i32 = GRAYS;
+const FDWALLCOLORS: i32 = BROWNS;
+const CDWALLCOLORS: i32 = YELLOWS;
+const THINGCOLORS: i32 = GREENS;
+const WALLCOLORS: i32 = REDS;
+const YOURCOLORS: i32 = WHITE;
+const SECRETWALLCOLORS: i32 = WALLCOLORS;
+const GRIDCOLORS: i32 = GRAYS + 8;
+const XHAIRCOLORS: i32 = GRAYS;
+const BACKGROUND: i32 = BLACK;
+
+const AM_NUMMARKPOINTS: usize = 10;
+
+// Scale/zoom/pan constants (`am_map.c:104-123`).
+const INITSCALEMTOF: Fixed = Fixed(13107); // (int)(.2 * FRACUNIT)
+const F_PANINC: i32 = 4;
+const M_ZOOMIN: Fixed = Fixed(66846); // (int)(1.02 * FRACUNIT)
+const M_ZOOMOUT: Fixed = Fixed(64250); // (int)(FRACUNIT / 1.02)
+const LEVEL_INIT_SCALE_DIV: Fixed = Fixed(45875); // (int)(0.7 * FRACUNIT)
+
+const FINIT_WIDTH: i32 = SCREEN_WIDTH as i32;
+const FINIT_HEIGHT: i32 = (SCREEN_HEIGHT as i32) - 32;
+
+const PLAYERRADIUS: i32 = 16 * FRACUNIT;
+const MAPBLOCKUNITS: i32 = 128;
+const MAPBLOCKSIZE: Fixed = Fixed(MAPBLOCKUNITS << FRACBITS);
+const MAXINT: i32 = i32::MAX;
+
+// Vanilla key codes (`doomdef.h`).
+const KEY_TAB: u8 = 9;
+const KEY_LEFTARROW: u8 = 0xac;
+const KEY_UPARROW: u8 = 0xad;
+const KEY_RIGHTARROW: u8 = 0xae;
+const KEY_DOWNARROW: u8 = 0xaf;
+
+const AMSTR_FOLLOWON: &str = "Follow Mode ON";
+const AMSTR_FOLLOWOFF: &str = "Follow Mode OFF";
+const AMSTR_GRIDON: &str = "Grid ON";
+const AMSTR_GRIDOFF: &str = "Grid OFF";
+const AMSTR_MARKSCLEARED: &str = "All Marks Cleared";
+const MARKED_MESSAGES: [&str; AM_NUMMARKPOINTS] = [
+    "Marked Spot 0",
+    "Marked Spot 1",
+    "Marked Spot 2",
+    "Marked Spot 3",
+    "Marked Spot 4",
+    "Marked Spot 5",
+    "Marked Spot 6",
+    "Marked Spot 7",
+    "Marked Spot 8",
+    "Marked Spot 9",
+];
+
+// Cheat sequence `iddt` (`am_map.c:287`: scrambled bytes).
+const CHEAT_AMAP_SEQ: [u8; 5] = [0xb2, 0x26, 0x26, 0x2e, 0xff];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FPoint {
+    x: i32,
+    y: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FLine {
+    a: FPoint,
+    b: FPoint,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MPoint {
+    x: Fixed,
+    y: Fixed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MLine {
+    a: MPoint,
+    b: MPoint,
+}
+
+const fn mp(x: i32, y: i32) -> MPoint {
+    MPoint {
+        x: Fixed(x),
+        y: Fixed(y),
+    }
+}
+
+const fn ml(ax: i32, ay: i32, bx: i32, by: i32) -> MLine {
+    MLine {
+        a: mp(ax, ay),
+        b: mp(bx, by),
+    }
+}
+
+const ARROW_R: i32 = (8 * PLAYERRADIUS) / 7;
+
+/// `player_arrow[]` (`am_map.c:160-171`), fixed-point vertices with C integer truncation.
+const PLAYER_ARROW: [MLine; 7] = [
+    ml(-ARROW_R + ARROW_R / 8, 0, ARROW_R, 0),
+    ml(ARROW_R, 0, ARROW_R - ARROW_R / 2, ARROW_R / 4),
+    ml(ARROW_R, 0, ARROW_R - ARROW_R / 2, -ARROW_R / 4),
+    ml(-ARROW_R + ARROW_R / 8, 0, -ARROW_R - ARROW_R / 8, ARROW_R / 4),
+    ml(-ARROW_R + ARROW_R / 8, 0, -ARROW_R - ARROW_R / 8, -ARROW_R / 4),
+    ml(-ARROW_R + 3 * ARROW_R / 8, 0, -ARROW_R + ARROW_R / 8, ARROW_R / 4),
+    ml(-ARROW_R + 3 * ARROW_R / 8, 0, -ARROW_R + ARROW_R / 8, -ARROW_R / 4),
+];
+
+/// `cheat_player_arrow[]` (`am_map.c:174-191`).
+const CHEAT_PLAYER_ARROW: [MLine; 16] = [
+    ml(-ARROW_R + ARROW_R / 8, 0, ARROW_R, 0),
+    ml(ARROW_R, 0, ARROW_R - ARROW_R / 2, ARROW_R / 6),
+    ml(ARROW_R, 0, ARROW_R - ARROW_R / 2, -ARROW_R / 6),
+    ml(-ARROW_R + ARROW_R / 8, 0, -ARROW_R - ARROW_R / 8, ARROW_R / 6),
+    ml(-ARROW_R + ARROW_R / 8, 0, -ARROW_R - ARROW_R / 8, -ARROW_R / 6),
+    ml(-ARROW_R + 3 * ARROW_R / 8, 0, -ARROW_R + ARROW_R / 8, ARROW_R / 6),
+    ml(-ARROW_R + 3 * ARROW_R / 8, 0, -ARROW_R + ARROW_R / 8, -ARROW_R / 6),
+    ml(-ARROW_R / 2, 0, -ARROW_R / 2, -ARROW_R / 6),
+    ml(-ARROW_R / 2, -ARROW_R / 6, -ARROW_R / 2 + ARROW_R / 6, -ARROW_R / 6),
+    ml(-ARROW_R / 2 + ARROW_R / 6, -ARROW_R / 6, -ARROW_R / 2 + ARROW_R / 6, ARROW_R / 4),
+    ml(-ARROW_R / 6, 0, -ARROW_R / 6, -ARROW_R / 6),
+    ml(-ARROW_R / 6, -ARROW_R / 6, 0, -ARROW_R / 6),
+    ml(0, -ARROW_R / 6, 0, ARROW_R / 4),
+    ml(ARROW_R / 6, ARROW_R / 4, ARROW_R / 6, -ARROW_R / 7),
+    ml(ARROW_R / 6, -ARROW_R / 7, ARROW_R / 6 + ARROW_R / 32, -ARROW_R / 7 - ARROW_R / 32),
+    ml(
+        ARROW_R / 6 + ARROW_R / 32,
+        -ARROW_R / 7 - ARROW_R / 32,
+        ARROW_R / 6 + ARROW_R / 10,
+        -ARROW_R / 7,
+    ),
+];
+
+/// `thintriangle_guy[]` (`am_map.c:205-209`): fixed-point `-.5`, `-.7`, etc.
+const THIN_TRIANGLE: [MLine; 3] = [
+    ml(-32768, -45875, 65536, 0),
+    ml(65536, 0, -32768, 45875),
+    ml(-32768, 45875, -32768, -45875),
+];
+
+#[inline]
+fn half(v: Fixed) -> Fixed {
+    Fixed(v.0 / 2)
+}
+
+#[inline]
+fn scramble(a: u8) -> u8 {
+    (((a & 1) << 7)
+        + ((a & 2) << 5)
+        + (a & 4)
+        + ((a & 8) << 1)
+        + ((a & 16) >> 1)
+        + (a & 32)
+        + ((a & 64) >> 5)
+        + ((a & 128) >> 7)) as u8
+}
+
+#[inline]
+fn key_to_doom_byte(key: Key) -> Option<u8> {
+    match key {
+        Key::Escape => Some(27),
+        Key::Enter => Some(13),
+        Key::Tab => Some(KEY_TAB),
+        Key::Backspace => Some(127),
+        Key::Space => Some(b' '),
+        Key::Up => Some(KEY_UPARROW),
+        Key::Down => Some(KEY_DOWNARROW),
+        Key::Left => Some(KEY_LEFTARROW),
+        Key::Right => Some(KEY_RIGHTARROW),
+        Key::Minus => Some(b'-'),
+        Key::Equals => Some(b'='),
+        Key::Char(ch) if ch.is_ascii() => {
+            let b = ch as u8;
+            Some(if b.is_ascii_uppercase() {
+                b.to_ascii_lowercase()
+            } else {
+                b
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Vanilla automap state and drawing (`am_map.c`).
+pub struct Automap {
+    active: bool,
+
+    // Window rectangle on screen (`f_x/f_y/f_w/f_h`).
+    f_x: i32,
+    f_y: i32,
+    f_w: i32,
+    f_h: i32,
+
+    lightlev: i32,
+    amclock: i32,
+
+    m_paninc: MPoint,
+    mtof_zoommul: Fixed,
+    ftom_zoommul: Fixed,
+
+    m_x: Fixed,
+    m_y: Fixed,
+    m_x2: Fixed,
+    m_y2: Fixed,
+
+    m_w: Fixed,
+    m_h: Fixed,
+
+    min_x: Fixed,
+    min_y: Fixed,
+    max_x: Fixed,
+    max_y: Fixed,
+
+    max_w: Fixed,
+    max_h: Fixed,
+    min_w: Fixed,
+    min_h: Fixed,
+
+    min_scale_mtof: Fixed,
+    max_scale_mtof: Fixed,
+
+    old_m_w: Fixed,
+    old_m_h: Fixed,
+    old_m_x: Fixed,
+    old_m_y: Fixed,
+
+    f_oldloc_x: Fixed,
+    f_oldloc_y: Fixed,
+
+    scale_mtof: Fixed,
+    scale_ftom: Fixed,
+
+    marknums: [Option<Vec<u8>>; AM_NUMMARKPOINTS],
+    markpoints: [MPoint; AM_NUMMARKPOINTS],
+    markpointnum: usize,
+
+    followplayer: bool,
+    grid: bool,
+    cheating: i32,
+
+    // Vanilla `AM_Responder` statics.
+    bigstate: bool,
+    last_level: i32,
+    last_episode: i32,
+    cheat_pos: usize,
+
+    pending_message: Option<&'static str>,
+
+    // Key-up emulation from polling the platform's live key state.
+    held_right: bool,
+    held_left: bool,
+    held_up: bool,
+    held_down: bool,
+    held_zoom_in: bool,
+    held_zoom_out: bool,
+}
+
+impl Automap {
+    pub fn new() -> Self {
+        Self {
+            active: false,
+            f_x: 0,
+            f_y: 0,
+            f_w: FINIT_WIDTH,
+            f_h: FINIT_HEIGHT,
+            lightlev: 0,
+            amclock: 0,
+            m_paninc: mp(0, 0),
+            mtof_zoommul: Fixed::ONE,
+            ftom_zoommul: Fixed::ONE,
+            m_x: Fixed::ZERO,
+            m_y: Fixed::ZERO,
+            m_x2: Fixed::ZERO,
+            m_y2: Fixed::ZERO,
+            m_w: Fixed::ZERO,
+            m_h: Fixed::ZERO,
+            min_x: Fixed::ZERO,
+            min_y: Fixed::ZERO,
+            max_x: Fixed::ZERO,
+            max_y: Fixed::ZERO,
+            max_w: Fixed::ZERO,
+            max_h: Fixed::ZERO,
+            min_w: Fixed::ZERO,
+            min_h: Fixed::ZERO,
+            min_scale_mtof: Fixed::ZERO,
+            max_scale_mtof: Fixed::ZERO,
+            old_m_w: Fixed::ZERO,
+            old_m_h: Fixed::ZERO,
+            old_m_x: Fixed::ZERO,
+            old_m_y: Fixed::ZERO,
+            f_oldloc_x: Fixed(MAXINT),
+            f_oldloc_y: Fixed::ZERO,
+            scale_mtof: INITSCALEMTOF,
+            scale_ftom: Fixed::ZERO,
+            marknums: std::array::from_fn(|_| None),
+            markpoints: [mp(-1, 0); AM_NUMMARKPOINTS],
+            markpointnum: 0,
+            followplayer: true,
+            grid: false,
+            cheating: 0,
+            bigstate: false,
+            last_level: -1,
+            last_episode: -1,
+            cheat_pos: 0,
+            pending_message: None,
+            held_right: false,
+            held_left: false,
+            held_up: false,
+            held_down: false,
+            held_zoom_in: false,
+            held_zoom_out: false,
+        }
+    }
+
+    pub fn load(stack: &WadStack) -> Self {
+        let mut am = Self::new();
+        for i in 0..AM_NUMMARKPOINTS {
+            let name = format!("AMMNUM{}", i);
+            am.marknums[i] = stack.lump_data_by_name(&name).map(|b| b.to_vec());
+        }
+        am
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// `true` when arrow keys are being consumed to pan the automap (`!followplayer`).
+    #[inline]
+    pub fn consumes_arrow_keys(&self) -> bool {
+        self.active && !self.followplayer
+    }
+
+    pub fn take_message(&mut self) -> Option<&'static str> {
+        self.pending_message.take()
+    }
+
+    /// Vanilla `AM_Stop`.
+    pub fn stop(&mut self) {
+        self.active = false;
+        // Vanilla `AM_Stop` does not touch `AM_Responder`'s `bigstate` static;
+        // only the Tab (`AM_ENDKEY`) path clears it before stopping. Keep that
+        // static-like persistence faithfully across death/level/save-load stops.
+    }
+
+    // -----------------------------------------------------------------------
+    // Coordinate transforms (`am_map.c:118-123`)
+    // -----------------------------------------------------------------------
+
+    #[inline]
+    fn ftom(&self, x: i32) -> Fixed {
+        Fixed(x.wrapping_shl(FRACBITS as u32)).mul(self.scale_ftom)
+    }
+
+    #[inline]
+    fn mtof(&self, x: Fixed) -> i32 {
+        x.mul(self.scale_mtof).0 >> FRACBITS
+    }
+
+    #[inline]
+    fn cxmtof(&self, x: Fixed) -> i32 {
+        self.f_x.wrapping_add(self.mtof(x - self.m_x))
+    }
+
+    #[inline]
+    fn cymtof(&self, y: Fixed) -> i32 {
+        self.f_y
+            .wrapping_add(self.f_h.wrapping_sub(self.mtof(y - self.m_y)))
+    }
+
+    // -----------------------------------------------------------------------
+    // State transitions / geometry setup
+    // -----------------------------------------------------------------------
+
+    fn clear_marks(&mut self) {
+        for p in &mut self.markpoints {
+            p.x = Fixed(-1);
+        }
+        self.markpointnum = 0;
+    }
+
+    fn add_mark(&mut self) {
+        let p = &mut self.markpoints[self.markpointnum];
+        p.x = self.m_x + half(self.m_w);
+        p.y = self.m_y + half(self.m_h);
+        self.markpointnum = (self.markpointnum + 1) % AM_NUMMARKPOINTS;
+    }
+
+    fn find_min_max_boundaries(&mut self, level: &Level) {
+        let mut min_x = Fixed(MAXINT);
+        let mut min_y = Fixed(MAXINT);
+        let mut max_x = Fixed(-MAXINT);
+        let mut max_y = Fixed(-MAXINT);
+
+        // Exact Vanilla loop, including the `else if` structure.
+        for v in &level.vertexes {
+            if v.x < min_x {
+                min_x = v.x;
+            } else if v.x > max_x {
+                max_x = v.x;
+            }
+            if v.y < min_y {
+                min_y = v.y;
+            } else if v.y > max_y {
+                max_y = v.y;
+            }
+        }
+
+        // Degenerate-map safety (never occurs on normal IWAD maps).
+        if max_x < min_x || max_x.0 == -MAXINT {
+            max_x = min_x;
+        }
+        if max_y < min_y || max_y.0 == -MAXINT {
+            max_y = min_y;
+        }
+
+        let mut max_w = max_x - min_x;
+        let mut max_h = max_y - min_y;
+        if max_w.0 <= 0 {
+            max_w = Fixed(FRACUNIT);
+        }
+        if max_h.0 <= 0 {
+            max_h = Fixed(FRACUNIT);
+        }
+
+        self.min_x = min_x;
+        self.min_y = min_y;
+        self.max_x = max_x;
+        self.max_y = max_y;
+        self.max_w = max_w;
+        self.max_h = max_h;
+        self.min_w = Fixed(2 * PLAYERRADIUS);
+        self.min_h = Fixed(2 * PLAYERRADIUS);
+
+        let a = Fixed(self.f_w.wrapping_shl(FRACBITS as u32)).div(max_w);
+        let b = Fixed(self.f_h.wrapping_shl(FRACBITS as u32)).div(max_h);
+        self.min_scale_mtof = if a < b { a } else { b };
+        self.max_scale_mtof = Fixed(self.f_h.wrapping_shl(FRACBITS as u32))
+            .div(Fixed(2 * PLAYERRADIUS));
+    }
+
+    /// Vanilla `AM_LevelInit`.
+    fn level_init(&mut self, level: &Level) {
+        self.f_x = 0;
+        self.f_y = 0;
+        self.f_w = FINIT_WIDTH;
+        self.f_h = FINIT_HEIGHT;
+
+        self.clear_marks();
+        self.find_min_max_boundaries(level);
+
+        self.scale_mtof = self.min_scale_mtof.div(LEVEL_INIT_SCALE_DIV);
+        if self.scale_mtof > self.max_scale_mtof {
+            self.scale_mtof = self.min_scale_mtof;
+        }
+        self.scale_ftom = Fixed::ONE.div(self.scale_mtof);
+    }
+
+    fn change_window_loc(&mut self) {
+        if self.m_paninc.x.0 != 0 || self.m_paninc.y.0 != 0 {
+            self.followplayer = false;
+            self.f_oldloc_x = Fixed(MAXINT);
+        }
+
+        self.m_x = self.m_x + self.m_paninc.x;
+        self.m_y = self.m_y + self.m_paninc.y;
+
+        let center_x = self.m_x + half(self.m_w);
+        if center_x > self.max_x {
+            self.m_x = self.max_x - half(self.m_w);
+        } else if center_x < self.min_x {
+            self.m_x = self.min_x - half(self.m_w);
+        }
+
+        let center_y = self.m_y + half(self.m_h);
+        if center_y > self.max_y {
+            self.m_y = self.max_y - half(self.m_h);
+        } else if center_y < self.min_y {
+            self.m_y = self.min_y - half(self.m_h);
+        }
+
+        self.m_x2 = self.m_x + self.m_w;
+        self.m_y2 = self.m_y + self.m_h;
+    }
+
+    /// Vanilla `AM_initVariables`.
+    fn init_variables(&mut self, body: &PlayerBody) {
+        self.active = true;
+        self.f_oldloc_x = Fixed(MAXINT);
+        self.amclock = 0;
+        self.lightlev = 0;
+
+        self.m_paninc = mp(0, 0);
+        self.ftom_zoommul = Fixed::ONE;
+        self.mtof_zoommul = Fixed::ONE;
+        self.held_right = false;
+        self.held_left = false;
+        self.held_up = false;
+        self.held_down = false;
+        self.held_zoom_in = false;
+        self.held_zoom_out = false;
+
+        self.m_w = self.ftom(self.f_w);
+        self.m_h = self.ftom(self.f_h);
+
+        self.m_x = body.x - half(self.m_w);
+        self.m_y = body.y - half(self.m_h);
+        self.change_window_loc();
+
+        self.old_m_x = self.m_x;
+        self.old_m_y = self.m_y;
+        self.old_m_w = self.m_w;
+        self.old_m_h = self.m_h;
+    }
+
+    /// Vanilla `AM_Start`.
+    pub fn start(&mut self, episode: u8, map: u8, level: &Level, body: &PlayerBody) {
+        if self.active {
+            self.stop();
+        }
+        if self.last_level != map as i32 || self.last_episode != episode as i32 {
+            self.level_init(level);
+            self.last_level = map as i32;
+            self.last_episode = episode as i32;
+        }
+        self.init_variables(body);
+    }
+
+    fn save_scale_and_loc(&mut self) {
+        self.old_m_x = self.m_x;
+        self.old_m_y = self.m_y;
+        self.old_m_w = self.m_w;
+        self.old_m_h = self.m_h;
+    }
+
+    fn restore_scale_and_loc(&mut self, body: &PlayerBody) {
+        self.m_w = self.old_m_w;
+        self.m_h = self.old_m_h;
+        if !self.followplayer {
+            self.m_x = self.old_m_x;
+            self.m_y = self.old_m_y;
+        } else {
+            self.m_x = body.x - half(self.m_w);
+            self.m_y = body.y - half(self.m_h);
+        }
+        self.m_x2 = self.m_x + self.m_w;
+        self.m_y2 = self.m_y + self.m_h;
+
+        self.scale_mtof = Fixed(self.f_w.wrapping_shl(FRACBITS as u32)).div(self.m_w);
+        self.scale_ftom = Fixed::ONE.div(self.scale_mtof);
+    }
+
+    fn activate_new_scale(&mut self) {
+        self.m_x = self.m_x + half(self.m_w);
+        self.m_y = self.m_y + half(self.m_h);
+        self.m_w = self.ftom(self.f_w);
+        self.m_h = self.ftom(self.f_h);
+        self.m_x = self.m_x - half(self.m_w);
+        self.m_y = self.m_y - half(self.m_h);
+        self.m_x2 = self.m_x + self.m_w;
+        self.m_y2 = self.m_y + self.m_h;
+    }
+
+    fn min_out_window_scale(&mut self) {
+        self.scale_mtof = self.min_scale_mtof;
+        self.scale_ftom = Fixed::ONE.div(self.scale_mtof);
+        self.activate_new_scale();
+    }
+
+    fn max_out_window_scale(&mut self) {
+        self.scale_mtof = self.max_scale_mtof;
+        self.scale_ftom = Fixed::ONE.div(self.scale_mtof);
+        self.activate_new_scale();
+    }
+
+    fn change_window_scale(&mut self) {
+        self.scale_mtof = self.scale_mtof.mul(self.mtof_zoommul);
+        self.scale_ftom = Fixed::ONE.div(self.scale_mtof);
+
+        if self.scale_mtof < self.min_scale_mtof {
+            self.min_out_window_scale();
+        } else if self.scale_mtof > self.max_scale_mtof {
+            self.max_out_window_scale();
+        } else {
+            self.activate_new_scale();
+        }
+    }
+
+    fn do_follow_player(&mut self, body: &PlayerBody) {
+        if self.f_oldloc_x != body.x || self.f_oldloc_y != body.y {
+            let fb_x = self.mtof(body.x);
+            let fb_y = self.mtof(body.y);
+            self.m_x = self.ftom(fb_x) - half(self.m_w);
+            self.m_y = self.ftom(fb_y) - half(self.m_h);
+            self.m_x2 = self.m_x + self.m_w;
+            self.m_y2 = self.m_y + self.m_h;
+            self.f_oldloc_x = body.x;
+            self.f_oldloc_y = body.y;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Input (`AM_Responder`)
+    // -----------------------------------------------------------------------
+
+    fn check_cheat(&mut self, key: u8) -> bool {
+        let xkey = scramble(key);
+        let cur = CHEAT_AMAP_SEQ
+            .get(self.cheat_pos)
+            .copied()
+            .unwrap_or(0xff);
+        if cur == 0 {
+            self.cheat_pos += 1;
+        } else if cur != 0xff && xkey == cur {
+            self.cheat_pos += 1;
+        } else {
+            self.cheat_pos = 0;
+        }
+
+        match CHEAT_AMAP_SEQ
+            .get(self.cheat_pos)
+            .copied()
+            .unwrap_or(0xff)
+        {
+            1 => {
+                self.cheat_pos += 1;
+                false
+            }
+            0xff => {
+                self.cheat_pos = 0;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Active-automap portion of Vanilla `AM_Responder` (keydown).
+    fn handle_active_keydown(&mut self, byte: u8, body: &PlayerBody, deathmatch: bool) -> bool {
+        let mut rc = true;
+        match byte {
+            KEY_RIGHTARROW => {
+                self.held_right = true;
+                if !self.followplayer {
+                    self.m_paninc.x = self.ftom(F_PANINC);
+                } else {
+                    rc = false;
+                }
+            }
+            KEY_LEFTARROW => {
+                self.held_left = true;
+                if !self.followplayer {
+                    self.m_paninc.x = -self.ftom(F_PANINC);
+                } else {
+                    rc = false;
+                }
+            }
+            KEY_UPARROW => {
+                self.held_up = true;
+                if !self.followplayer {
+                    self.m_paninc.y = self.ftom(F_PANINC);
+                } else {
+                    rc = false;
+                }
+            }
+            KEY_DOWNARROW => {
+                self.held_down = true;
+                if !self.followplayer {
+                    self.m_paninc.y = -self.ftom(F_PANINC);
+                } else {
+                    rc = false;
+                }
+            }
+            b'-' => {
+                self.held_zoom_out = true;
+                self.mtof_zoommul = M_ZOOMOUT;
+                self.ftom_zoommul = M_ZOOMIN;
+            }
+            b'=' => {
+                self.held_zoom_in = true;
+                self.mtof_zoommul = M_ZOOMIN;
+                self.ftom_zoommul = M_ZOOMOUT;
+            }
+            KEY_TAB => {
+                self.bigstate = false;
+                self.stop();
+            }
+            b'0' => {
+                self.bigstate = !self.bigstate;
+                if self.bigstate {
+                    self.save_scale_and_loc();
+                    self.min_out_window_scale();
+                } else {
+                    self.restore_scale_and_loc(body);
+                }
+            }
+            b'f' => {
+                self.followplayer = !self.followplayer;
+                self.f_oldloc_x = Fixed(MAXINT);
+                self.pending_message = Some(if self.followplayer {
+                    AMSTR_FOLLOWON
+                } else {
+                    AMSTR_FOLLOWOFF
+                });
+            }
+            b'g' => {
+                self.grid = !self.grid;
+                self.pending_message = Some(if self.grid {
+                    AMSTR_GRIDON
+                } else {
+                    AMSTR_GRIDOFF
+                });
+            }
+            b'm' => {
+                let num = self.markpointnum;
+                self.pending_message = Some(MARKED_MESSAGES[num]);
+                self.add_mark();
+            }
+            b'c' => {
+                self.clear_marks();
+                self.pending_message = Some(AMSTR_MARKSCLEARED);
+            }
+            _ => {
+                rc = false;
+            }
+        }
+
+        if !deathmatch && self.check_cheat(byte) {
+            rc = false;
+            self.cheating = (self.cheating + 1) % 3;
+        }
+
+        rc
+    }
+
+    /// Vanilla `AM_Responder` for a key-down event.
+    ///
+    /// Returns `true` if the automap consumed the key (preventing game/menu handling).
+    pub fn handle_keydown(
+        &mut self,
+        key: Key,
+        episode: u8,
+        map: u8,
+        level: &Level,
+        body: &PlayerBody,
+        deathmatch: bool,
+    ) -> bool {
+        let Some(byte) = key_to_doom_byte(key) else {
+            return false;
+        };
+
+        if !self.active {
+            if byte == KEY_TAB {
+                self.start(episode, map, level, body);
+                true
+            } else {
+                false
+            }
+        } else {
+            self.handle_active_keydown(byte, body, deathmatch)
+        }
+    }
+
+    /// Emulate Vanilla key-up handling for pan and zoom using the platform's live key state.
+    pub fn update_key_state(
+        &mut self,
+        right: bool,
+        left: bool,
+        up: bool,
+        down: bool,
+        zoom_in: bool,
+        zoom_out: bool,
+    ) {
+        if self.held_right && !right && !self.followplayer {
+            self.m_paninc.x = Fixed::ZERO;
+        }
+        if self.held_left && !left && !self.followplayer {
+            self.m_paninc.x = Fixed::ZERO;
+        }
+        if self.held_up && !up && !self.followplayer {
+            self.m_paninc.y = Fixed::ZERO;
+        }
+        if self.held_down && !down && !self.followplayer {
+            self.m_paninc.y = Fixed::ZERO;
+        }
+        if (self.held_zoom_in && !zoom_in) || (self.held_zoom_out && !zoom_out) {
+            self.mtof_zoommul = Fixed::ONE;
+            self.ftom_zoommul = Fixed::ONE;
+        }
+        self.held_right = right;
+        self.held_left = left;
+        self.held_up = up;
+        self.held_down = down;
+        self.held_zoom_in = zoom_in;
+        self.held_zoom_out = zoom_out;
+    }
+
+    /// Vanilla `AM_Ticker`.
+    pub fn tick(&mut self, body: &PlayerBody) {
+        if !self.active {
+            return;
+        }
+
+        self.amclock = self.amclock.wrapping_add(1);
+
+        if self.followplayer {
+            self.do_follow_player(body);
+        }
+
+        if self.ftom_zoommul != Fixed::ONE {
+            self.change_window_scale();
+        }
+
+        if self.m_paninc.x.0 != 0 || self.m_paninc.y.0 != 0 {
+            self.change_window_loc();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Vector clipping and drawing (`am_map.c:846-1064`)
+    // -----------------------------------------------------------------------
+
+    fn outcode(&self, x: i32, y: i32) -> i32 {
+        const LEFT: i32 = 1;
+        const RIGHT: i32 = 2;
+        const BOTTOM: i32 = 4;
+        const TOP: i32 = 8;
+        let mut oc = 0;
+        if y < 0 {
+            oc |= TOP;
+        } else if y >= self.f_h {
+            oc |= BOTTOM;
+        }
+        if x < 0 {
+            oc |= LEFT;
+        } else if x >= self.f_w {
+            oc |= RIGHT;
+        }
+        oc
+    }
+
+    /// Vanilla `AM_clipMline`: Cohen-Sutherland clipping in map then frame-buffer space.
+    fn clip_mline(&self, ml: &MLine) -> Option<FLine> {
+        const LEFT: i32 = 1;
+        const RIGHT: i32 = 2;
+        const BOTTOM: i32 = 4;
+        const TOP: i32 = 8;
+
+        let mut outcode1 = 0;
+        let mut outcode2 = 0;
+
+        if ml.a.y > self.m_y2 {
+            outcode1 = TOP;
+        } else if ml.a.y < self.m_y {
+            outcode1 = BOTTOM;
+        }
+        if ml.b.y > self.m_y2 {
+            outcode2 = TOP;
+        } else if ml.b.y < self.m_y {
+            outcode2 = BOTTOM;
+        }
+        if (outcode1 & outcode2) != 0 {
+            return None;
+        }
+
+        if ml.a.x < self.m_x {
+            outcode1 |= LEFT;
+        } else if ml.a.x > self.m_x2 {
+            outcode1 |= RIGHT;
+        }
+        if ml.b.x < self.m_x {
+            outcode2 |= LEFT;
+        } else if ml.b.x > self.m_x2 {
+            outcode2 |= RIGHT;
+        }
+        if (outcode1 & outcode2) != 0 {
+            return None;
+        }
+
+        let mut fl = FLine {
+            a: FPoint {
+                x: self.cxmtof(ml.a.x),
+                y: self.cymtof(ml.a.y),
+            },
+            b: FPoint {
+                x: self.cxmtof(ml.b.x),
+                y: self.cymtof(ml.b.y),
+            },
+        };
+
+        outcode1 = self.outcode(fl.a.x, fl.a.y);
+        outcode2 = self.outcode(fl.b.x, fl.b.y);
+        if (outcode1 & outcode2) != 0 {
+            return None;
+        }
+
+        while (outcode1 | outcode2) != 0 {
+            let outside = if outcode1 != 0 { outcode1 } else { outcode2 };
+            let tmp;
+
+            if (outside & TOP) != 0 {
+                let dy = fl.a.y.wrapping_sub(fl.b.y);
+                let dx = fl.b.x.wrapping_sub(fl.a.x);
+                if dy == 0 {
+                    return None;
+                }
+                tmp = FPoint {
+                    x: fl.a.x.wrapping_add(dx.wrapping_mul(fl.a.y) / dy),
+                    y: 0,
+                };
+            } else if (outside & BOTTOM) != 0 {
+                let dy = fl.a.y.wrapping_sub(fl.b.y);
+                let dx = fl.b.x.wrapping_sub(fl.a.x);
+                if dy == 0 {
+                    return None;
+                }
+                tmp = FPoint {
+                    x: fl.a.x
+                        .wrapping_add(dx.wrapping_mul(fl.a.y.wrapping_sub(self.f_h)) / dy),
+                    y: self.f_h - 1,
+                };
+            } else if (outside & RIGHT) != 0 {
+                let dy = fl.b.y.wrapping_sub(fl.a.y);
+                let dx = fl.b.x.wrapping_sub(fl.a.x);
+                if dx == 0 {
+                    return None;
+                }
+                tmp = FPoint {
+                    y: fl.a.y
+                        .wrapping_add(dy.wrapping_mul(self.f_w.wrapping_sub(1).wrapping_sub(fl.a.x)) / dx),
+                    x: self.f_w - 1,
+                };
+            } else if (outside & LEFT) != 0 {
+                let dy = fl.b.y.wrapping_sub(fl.a.y);
+                let dx = fl.b.x.wrapping_sub(fl.a.x);
+                if dx == 0 {
+                    return None;
+                }
+                tmp = FPoint {
+                    y: fl.a.y.wrapping_add(dy.wrapping_mul(-fl.a.x) / dx),
+                    x: 0,
+                };
+            } else {
+                return None;
+            }
+
+            if outside == outcode1 {
+                fl.a = tmp;
+                outcode1 = self.outcode(fl.a.x, fl.a.y);
+            } else {
+                fl.b = tmp;
+                outcode2 = self.outcode(fl.b.x, fl.b.y);
+            }
+
+            if (outcode1 & outcode2) != 0 {
+                return None;
+            }
+        }
+
+        Some(fl)
+    }
+
+    #[inline]
+    fn put_fb(fb: &mut Framebuffer, f_x: i32, f_y: i32, x: i32, y: i32, color: u8) {
+        let sx = f_x + x;
+        let sy = f_y + y;
+        if sx >= 0
+            && sy >= 0
+            && (sx as usize) < fb.width
+            && (sy as usize) < fb.height
+        {
+            fb.pixels[(sy as usize) * fb.width + (sx as usize)] = color;
+        }
+    }
+
+    /// Vanilla `AM_drawFline`: classic Bresenham.
+    fn draw_fline(&self, fb: &mut Framebuffer, fl: &FLine, color: u8) {
+        if fl.a.x < 0
+            || fl.a.x >= self.f_w
+            || fl.a.y < 0
+            || fl.a.y >= self.f_h
+            || fl.b.x < 0
+            || fl.b.x >= self.f_w
+            || fl.b.y < 0
+            || fl.b.y >= self.f_h
+        {
+            return;
+        }
+
+        let dx = fl.b.x - fl.a.x;
+        let ax = 2 * dx.abs();
+        let sx = if dx < 0 { -1 } else { 1 };
+
+        let dy = fl.b.y - fl.a.y;
+        let ay = 2 * dy.abs();
+        let sy = if dy < 0 { -1 } else { 1 };
+
+        let mut x = fl.a.x;
+        let mut y = fl.a.y;
+
+        if ax > ay {
+            let mut d = ay - ax / 2;
+            loop {
+                Self::put_fb(fb, self.f_x, self.f_y, x, y, color);
+                if x == fl.b.x {
+                    return;
+                }
+                if d >= 0 {
+                    y += sy;
+                    d -= ax;
+                }
+                x += sx;
+                d += ay;
+            }
+        } else {
+            let mut d = ax - ay / 2;
+            loop {
+                Self::put_fb(fb, self.f_x, self.f_y, x, y, color);
+                if y == fl.b.y {
+                    return;
+                }
+                if d >= 0 {
+                    x += sx;
+                    d -= ay;
+                }
+                y += sy;
+                d += ax;
+            }
+        }
+    }
+
+    fn draw_mline(&self, fb: &mut Framebuffer, ml: &MLine, color: i32) {
+        if let Some(fl) = self.clip_mline(ml) {
+            self.draw_fline(fb, &fl, color as u8);
+        }
+    }
+
+    fn clear_fb(&self, fb: &mut Framebuffer, color: u8) {
+        for row in 0..self.f_h {
+            let y = self.f_y + row;
+            if y < 0 || (y as usize) >= fb.height {
+                continue;
+            }
+            for col in 0..self.f_w {
+                let x = self.f_x + col;
+                if x < 0 || (x as usize) >= fb.width {
+                    continue;
+                }
+                fb.pixels[(y as usize) * fb.width + (x as usize)] = color;
+            }
+        }
+    }
+
+    fn draw_grid(&self, fb: &mut Framebuffer, level: &Level, color: i32) {
+        let bmaporgx = level.blockmap.orgx;
+        let bmaporgy = level.blockmap.orgy;
+
+        // Vertical grid lines. Keep C's truncating signed `%` here: Vanilla
+        // `AM_drawGrid` adds `BLOCK - negative_remainder`, which skips the
+        // nearest grid line when the window starts before the blockmap origin.
+        let mut start = self.m_x;
+        let rel = start - bmaporgx;
+        let rem = rel.0 % MAPBLOCKSIZE.0;
+        if rem != 0 {
+            start = start + MAPBLOCKSIZE - Fixed(rem);
+        }
+        let end = self.m_x + self.m_w;
+        let mut ml = MLine {
+            a: mp(0, 0),
+            b: mp(0, 0),
+        };
+        ml.a.y = self.m_y;
+        ml.b.y = self.m_y + self.m_h;
+        let mut x = start;
+        let mut guard = 0usize;
+        while x < end && guard < 1_000_000 {
+            ml.a.x = x;
+            ml.b.x = x;
+            self.draw_mline(fb, &ml, color);
+            x = x + MAPBLOCKSIZE;
+            guard += 1;
+        }
+
+        // Horizontal grid lines (same signed-remainder quirk as vertical).
+        let mut start = self.m_y;
+        let rel = start - bmaporgy;
+        let rem = rel.0 % MAPBLOCKSIZE.0;
+        if rem != 0 {
+            start = start + MAPBLOCKSIZE - Fixed(rem);
+        }
+        let end = self.m_y + self.m_h;
+        ml.a.x = self.m_x;
+        ml.b.x = self.m_x + self.m_w;
+        let mut y = start;
+        let mut guard = 0usize;
+        while y < end && guard < 1_000_000 {
+            ml.a.y = y;
+            ml.b.y = y;
+            self.draw_mline(fb, &ml, color);
+            y = y + MAPBLOCKSIZE;
+            guard += 1;
+        }
+    }
+
+    fn draw_walls(&self, fb: &mut Framebuffer, level: &Level, body: &PlayerBody, mapped: &[bool]) {
+        for (i, line) in level.lines.iter().enumerate() {
+            let ml = MLine {
+                a: MPoint {
+                    x: line.v1.x,
+                    y: line.v1.y,
+                },
+                b: MPoint {
+                    x: line.v2.x,
+                    y: line.v2.y,
+                },
+            };
+            let seen = mapped.get(i).copied().unwrap_or(false)
+                || (line.flags & ML_MAPPED) != 0;
+
+            if self.cheating != 0 || seen {
+                if (line.flags & ML_DONTDRAW) != 0 && self.cheating == 0 {
+                    continue;
+                }
+                if line.back_sector.is_none() {
+                    self.draw_mline(fb, &ml, WALLCOLORS + self.lightlev);
+                } else if line.special == 39 {
+                    // Teleporters.
+                    self.draw_mline(fb, &ml, WALLCOLORS + WALLRANGE / 2);
+                } else if (line.flags & ML_SECRET) != 0 {
+                    // Secret door.
+                    if self.cheating != 0 {
+                        self.draw_mline(fb, &ml, SECRETWALLCOLORS + self.lightlev);
+                    } else {
+                        self.draw_mline(fb, &ml, WALLCOLORS + self.lightlev);
+                    }
+                } else {
+                    let (Some(front), Some(back)) = (line.front_sector, line.back_sector)
+                    else {
+                        self.draw_mline(fb, &ml, WALLCOLORS + self.lightlev);
+                        continue;
+                    };
+                    let (Some(fs), Some(bs)) =
+                        (level.sectors.get(front), level.sectors.get(back))
+                    else {
+                        self.draw_mline(fb, &ml, WALLCOLORS + self.lightlev);
+                        continue;
+                    };
+                    if bs.floor_height != fs.floor_height {
+                        self.draw_mline(fb, &ml, FDWALLCOLORS + self.lightlev);
+                    } else if bs.ceiling_height != fs.ceiling_height {
+                        self.draw_mline(fb, &ml, CDWALLCOLORS + self.lightlev);
+                    } else if self.cheating != 0 {
+                        self.draw_mline(fb, &ml, TSWALLCOLORS + self.lightlev);
+                    }
+                }
+            } else if body.allmap_tics != 0 {
+                if (line.flags & ML_DONTDRAW) == 0 {
+                    self.draw_mline(fb, &ml, GRAYS + 3);
+                }
+            }
+        }
+    }
+
+    fn rotate(x: Fixed, y: Fixed, angle: u32) -> (Fixed, Fixed) {
+        let cos = fine_cosine(angle);
+        let sin = fine_sine(angle);
+        let tmpx = x.mul(cos) - y.mul(sin);
+        let newy = x.mul(sin) + y.mul(cos);
+        (tmpx, newy)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_line_character(
+        &self,
+        fb: &mut Framebuffer,
+        lineguy: &[MLine],
+        scale: Fixed,
+        angle: u32,
+        color: i32,
+        x: Fixed,
+        y: Fixed,
+    ) {
+        for line in lineguy {
+            let mut a = line.a;
+            let mut b = line.b;
+
+            if scale != Fixed::ZERO {
+                a.x = scale.mul(a.x);
+                a.y = scale.mul(a.y);
+                b.x = scale.mul(b.x);
+                b.y = scale.mul(b.y);
+            }
+
+            if angle != 0 {
+                let (ax, ay) = Self::rotate(a.x, a.y, angle);
+                a.x = ax;
+                a.y = ay;
+                let (bx, by) = Self::rotate(b.x, b.y, angle);
+                b.x = bx;
+                b.y = by;
+            }
+
+            a.x = a.x + x;
+            a.y = a.y + y;
+            b.x = b.x + x;
+            b.y = b.y + y;
+
+            self.draw_mline(fb, &MLine { a, b }, color);
+        }
+    }
+
+    fn draw_players(&self, fb: &mut Framebuffer, level: &Level, body: &PlayerBody) {
+        if !level.netgame {
+            if self.cheating != 0 {
+                self.draw_line_character(
+                    fb,
+                    &CHEAT_PLAYER_ARROW,
+                    Fixed::ZERO,
+                    body.angle,
+                    YOURCOLORS,
+                    body.x,
+                    body.y,
+                );
+            } else {
+                self.draw_line_character(
+                    fb,
+                    &PLAYER_ARROW,
+                    Fixed::ZERO,
+                    body.angle,
+                    YOURCOLORS,
+                    body.x,
+                    body.y,
+                );
+            }
+            return;
+        }
+
+        let their_colors = [GREENS, GRAYS, BROWNS, REDS];
+        for i in 0..MAXPLAYERS {
+            if !level.playeringame.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            // Vanilla skips other players in deathmatch (unless singledemo).
+            if level.deathmatch != 0 && i != body.player_index {
+                continue;
+            }
+            let p = pbody(level, body, i);
+            let color = if p.invisibility_tics > 0 {
+                246
+            } else {
+                their_colors[i.min(3)]
+            };
+            self.draw_line_character(
+                fb,
+                &PLAYER_ARROW,
+                Fixed::ZERO,
+                p.angle,
+                color,
+                p.x,
+                p.y,
+            );
+        }
+    }
+
+    fn draw_things(&self, fb: &mut Framebuffer, level: &Level, color: i32) {
+        for sector in &level.sectors {
+            let mut t = sector.thinglist;
+            let mut guard = 0usize;
+            while let Some(idx) = t {
+                guard += 1;
+                if guard > level.things.len() + 1 {
+                    break;
+                }
+                let Some(mobj) = level.things.get(idx) else {
+                    break;
+                };
+                self.draw_line_character(
+                    fb,
+                    &THIN_TRIANGLE,
+                    Fixed(16 << FRACBITS),
+                    mobj.angle,
+                    color + self.lightlev,
+                    mobj.x,
+                    mobj.y,
+                );
+                t = mobj.snext;
+            }
+        }
+    }
+
+    fn draw_marks(&self, fb: &mut Framebuffer) {
+        for i in 0..AM_NUMMARKPOINTS {
+            if self.markpoints[i].x != Fixed(-1) {
+                let w = 5;
+                let h = 6;
+                let fx = self.cxmtof(self.markpoints[i].x);
+                let fy = self.cymtof(self.markpoints[i].y);
+                if fx >= self.f_x
+                    && fx <= self.f_w - w
+                    && fy >= self.f_y
+                    && fy <= self.f_h - h
+                {
+                    if let Some(patch) = &self.marknums[i] {
+                        fb.draw_patch(fx, fy, patch);
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_crosshair(&self, fb: &mut Framebuffer, color: i32) {
+        let idx = self.f_w * (self.f_h + 1) / 2;
+        let x = idx % self.f_w;
+        let y = idx / self.f_w;
+        Self::put_fb(fb, self.f_x, self.f_y, x, y, color as u8);
+    }
+
+    /// Vanilla `AM_Drawer`.
+    pub fn draw(
+        &self,
+        fb: &mut Framebuffer,
+        level: &Level,
+        body: &PlayerBody,
+        mapped_lines: &[bool],
+    ) {
+        if !self.active {
+            return;
+        }
+
+        self.clear_fb(fb, BACKGROUND as u8);
+        if self.grid {
+            self.draw_grid(fb, level, GRIDCOLORS);
+        }
+        self.draw_walls(fb, level, body, mapped_lines);
+        self.draw_players(fb, level, body);
+        if self.cheating == 2 {
+            self.draw_things(fb, level, THINGCOLORS);
+        }
+        self.draw_crosshair(fb, XHAIRCOLORS);
+        self.draw_marks(fb);
+    }
+}
+
+impl Default for Automap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_body() -> PlayerBody {
+        PlayerBody::spawn(
+            Fixed::from_int(0),
+            Fixed::from_int(0),
+            Fixed::from_int(0),
+            Fixed::from_int(128),
+            0,
+        )
+    }
+
+    #[test]
+    fn iddt_cycles_cheating_states() {
+        let body = test_body();
+        let mut am = Automap::new();
+        am.active = true;
+
+        for expected in [1, 2, 0] {
+            for byte in [b'i', b'd', b'd', b't'] {
+                let _ = am.handle_active_keydown(byte, &body, false);
+            }
+            assert_eq!(am.cheating, expected);
+        }
+    }
+
+    #[test]
+    fn active_keys_toggle_follow_grid_and_marks() {
+        let body = test_body();
+        let mut am = Automap::new();
+        am.active = true;
+        am.f_w = 320;
+        am.f_h = 168;
+        am.m_x = Fixed::from_int(-100);
+        am.m_y = Fixed::from_int(-100);
+        am.m_w = Fixed::from_int(200);
+        am.m_h = Fixed::from_int(200);
+
+        let _ = am.handle_active_keydown(b'f', &body, false);
+        assert!(!am.followplayer);
+        assert_eq!(am.take_message(), Some("Follow Mode OFF"));
+
+        let _ = am.handle_active_keydown(b'g', &body, false);
+        assert!(am.grid);
+        assert_eq!(am.take_message(), Some("Grid ON"));
+
+        let _ = am.handle_active_keydown(b'm', &body, false);
+        assert_eq!(am.take_message(), Some("Marked Spot 0"));
+        assert_eq!(am.markpointnum, 1);
+        assert_eq!(am.markpoints[0].x, Fixed::from_int(0));
+        assert_eq!(am.markpoints[0].y, Fixed::from_int(0));
+
+        let _ = am.handle_active_keydown(b'c', &body, false);
+        assert_eq!(am.take_message(), Some("All Marks Cleared"));
+        assert_eq!(am.markpointnum, 0);
+        assert_eq!(am.markpoints[0].x, Fixed(-1));
+    }
+
+    #[test]
+    fn clip_rejects_far_line_and_accepts_inside_line() {
+        let mut am = Automap::new();
+        am.f_w = 320;
+        am.f_h = 168;
+        am.m_x = Fixed::from_int(0);
+        am.m_y = Fixed::from_int(0);
+        am.m_w = Fixed::from_int(320);
+        am.m_h = Fixed::from_int(168);
+        am.m_x2 = am.m_x + am.m_w;
+        am.m_y2 = am.m_y + am.m_h;
+        am.scale_mtof = Fixed::ONE;
+        am.scale_ftom = Fixed::ONE;
+
+        let inside = MLine {
+            a: mp(10 << FRACBITS, 10 << FRACBITS),
+            b: mp(100 << FRACBITS, 100 << FRACBITS),
+        };
+        assert!(am.clip_mline(&inside).is_some());
+
+        let far = MLine {
+            a: mp(1000 << FRACBITS, 10 << FRACBITS),
+            b: mp(2000 << FRACBITS, 10 << FRACBITS),
+        };
+        assert!(am.clip_mline(&far).is_none());
+    }
+}

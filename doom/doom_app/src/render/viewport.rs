@@ -4,7 +4,9 @@
 use doom_sim::intermission::GameMode;
 use doom_sim::level::Level;
 use doom_sim::player::PlayerBody;
-use doom_wad::map::{MapLumps, MapNode, ML_DONTPEGBOTTOM, ML_DONTPEGTOP, NF_SUBSECTOR};
+use doom_wad::map::{
+    MapLumps, MapNode, ML_DONTPEGBOTTOM, ML_DONTPEGTOP, ML_MAPPED, NF_SUBSECTOR,
+};
 use doom_wad::stack::WadStack;
 
 use crate::render::textures::{TextureAtlas, WallTexture};
@@ -191,6 +193,8 @@ pub struct ViewportRenderer {
     drawsegs: Vec<DrawSeg>,
     visited_sectors: Vec<bool>,
     fuzzpos: usize,
+    /// Render-side `ML_MAPPED` equivalent: lines that have been visibly rendered.
+    mapped_lines: Vec<bool>,
 }
 
 impl ViewportRenderer {
@@ -200,7 +204,27 @@ impl ViewportRenderer {
             drawsegs: Vec::with_capacity(256),
             visited_sectors: Vec::new(),
             fuzzpos: 0,
+            mapped_lines: Vec::new(),
         }
+    }
+
+    /// Reset the render-side seen-line bitset for a newly loaded level and
+    /// consume any Vanilla `ML_MAPPED` flags present in the level data (e.g.
+    /// restored from a save), leaving `doom_sim` line flags free of
+    /// presentation-only state.
+    pub fn reset_mapped(&mut self, level: &mut Level) {
+        self.mapped_lines.clear();
+        self.mapped_lines.resize(level.lines.len(), false);
+        for (i, line) in level.lines.iter_mut().enumerate() {
+            if (line.flags & ML_MAPPED) != 0 {
+                self.mapped_lines[i] = true;
+                line.flags &= !ML_MAPPED;
+            }
+        }
+    }
+
+    pub fn mapped_lines(&self) -> &[bool] {
+        &self.mapped_lines
     }
 }
 
@@ -366,6 +390,7 @@ struct RenderCtx<'a> {
     drawsegs: &'a mut Vec<DrawSeg>,
     visited_sectors: &'a mut Vec<bool>,
     fuzzpos: &'a mut usize,
+    mapped_lines: &'a mut Vec<bool>,
 }
 
 impl<'a> RenderCtx<'a> {
@@ -1074,6 +1099,15 @@ impl<'a> RenderCtx<'a> {
                         }
                     }
                 }
+            }
+        }
+
+        // Vanilla `R_StoreWallRange` marks `linedef->flags |= ML_MAPPED` once the
+        // segment has a visible (non-occluded) screen range. Track the same fact in
+        // render-side presentation state without mutating `doom_sim`.
+        if ds_any_drawn {
+            if let Some(seen) = self.mapped_lines.get_mut(seg.linedef) {
+                *seen = true;
             }
         }
 
@@ -1872,6 +1906,7 @@ pub fn render_viewport(
         drawsegs: &mut renderer.drawsegs,
         visited_sectors: &mut renderer.visited_sectors,
         fuzzpos: &mut renderer.fuzzpos,
+        mapped_lines: &mut renderer.mapped_lines,
     };
 
     if let Some(root) = rmap.nodes.len().checked_sub(1) {

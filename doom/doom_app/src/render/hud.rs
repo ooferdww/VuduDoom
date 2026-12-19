@@ -3,7 +3,8 @@
 //! Renders the top-left status message line (`HU_MSGX = 0`, `HU_MSGY = 0`) using
 //! the WAD's `STCFN033`..`STCFN095` font patches with a 4-second (`140`-tic) timeout,
 //! `Enter` message repeat (`HU_MSGREFRESH`), and `showMessages` / `message_dontfuckwithme`
-//! priority semantics.
+//! priority semantics. It also renders the level name (`w_title`) at the Vanilla
+//! bottom-left automap position while the automap is active.
 
 use doom_wad::stack::WadStack;
 
@@ -12,10 +13,210 @@ use super::{Framebuffer, SCREEN_WIDTH};
 const HU_FONTSTART: u8 = b'!'; // 33
 const HU_FONTEND: u8 = b'_'; // 95
 const HU_FONTSIZE: usize = (HU_FONTEND - HU_FONTSTART + 1) as usize; // 63
+const HU_MAXLINELENGTH: usize = 80;
 const HU_MSGX: i32 = 0;
 const HU_MSGY: i32 = 0;
 const HU_MSGWIDTH: usize = 64;
 const HU_MSGTIMEOUT: i32 = 4 * 35; // 4 * TICRATE = 140 tics
+const HU_TITLEX: i32 = 0;
+// Vanilla `HU_TITLEY` is `167 - SHORT(hu_font[0]->height)`.
+const HU_TITLEY_BASE: i32 = 167;
+
+/// Logical IWAD mission for the built-in `HU_TITLE*` map-name tables
+/// (`doom_og/hu_stuff.c`, `chocolate-doom/hu_stuff.c`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mission {
+    Doom,
+    Doom2,
+    Plutonia,
+    Tnt,
+}
+
+// `mapnames[]` (`doom_og/d_englsh.h:142-190`, `hu_stuff.c:116-169`).
+const DOOM1_NAMES: [&str; 45] = [
+    "E1M1: Hangar",
+    "E1M2: Nuclear Plant",
+    "E1M3: Toxin Refinery",
+    "E1M4: Command Control",
+    "E1M5: Phobos Lab",
+    "E1M6: Central Processing",
+    "E1M7: Computer Station",
+    "E1M8: Phobos Anomaly",
+    "E1M9: Military Base",
+    "E2M1: Deimos Anomaly",
+    "E2M2: Containment Area",
+    "E2M3: Refinery",
+    "E2M4: Deimos Lab",
+    "E2M5: Command Center",
+    "E2M6: Halls of the Damned",
+    "E2M7: Spawning Vats",
+    "E2M8: Tower of Babel",
+    "E2M9: Fortress of Mystery",
+    "E3M1: Hell Keep",
+    "E3M2: Slough of Despair",
+    "E3M3: Pandemonium",
+    "E3M4: House of Pain",
+    "E3M5: Unholy Cathedral",
+    "E3M6: Mt. Erebus",
+    "E3M7: Limbo",
+    "E3M8: Dis",
+    "E3M9: Warrens",
+    "E4M1: Hell Beneath",
+    "E4M2: Perfect Hatred",
+    "E4M3: Sever The Wicked",
+    "E4M4: Unruly Evil",
+    "E4M5: They Will Repent",
+    "E4M6: Against Thee Wickedly",
+    "E4M7: And Hell Followed",
+    "E4M8: Unto The Cruel",
+    "E4M9: Fear",
+    "NEWLEVEL",
+    "NEWLEVEL",
+    "NEWLEVEL",
+    "NEWLEVEL",
+    "NEWLEVEL",
+    "NEWLEVEL",
+    "NEWLEVEL",
+    "NEWLEVEL",
+    "NEWLEVEL",
+];
+
+// `mapnames2[]` / `mapnames_commercial[0..32]`.
+const DOOM2_NAMES: [&str; 32] = [
+    "level 1: entryway",
+    "level 2: underhalls",
+    "level 3: the gantlet",
+    "level 4: the focus",
+    "level 5: the waste tunnels",
+    "level 6: the crusher",
+    "level 7: dead simple",
+    "level 8: tricks and traps",
+    "level 9: the pit",
+    "level 10: refueling base",
+    "level 11: 'o' of destruction!",
+    "level 12: the factory",
+    "level 13: downtown",
+    "level 14: the inmost dens",
+    "level 15: industrial zone",
+    "level 16: suburbs",
+    "level 17: tenements",
+    "level 18: the courtyard",
+    "level 19: the citadel",
+    "level 20: gotcha!",
+    "level 21: nirvana",
+    "level 22: the catacombs",
+    "level 23: barrels o' fun",
+    "level 24: the chasm",
+    "level 25: bloodfalls",
+    "level 26: the abandoned mines",
+    "level 27: monster condo",
+    "level 28: the spirit world",
+    "level 29: the living end",
+    "level 30: icon of sin",
+    "level 31: wolfenstein",
+    "level 32: grosse",
+];
+
+// `mapnames_commercial[32..64]` (Plutonia).
+const PLUTONIA_NAMES: [&str; 32] = [
+    "level 1: congo",
+    "level 2: well of souls",
+    "level 3: aztec",
+    "level 4: caged",
+    "level 5: ghost town",
+    "level 6: baron's lair",
+    "level 7: caughtyard",
+    "level 8: realm",
+    "level 9: abattoire",
+    "level 10: onslaught",
+    "level 11: hunted",
+    "level 12: speed",
+    "level 13: the crypt",
+    "level 14: genesis",
+    "level 15: the twilight",
+    "level 16: the omen",
+    "level 17: compound",
+    "level 18: neurosphere",
+    "level 19: nme",
+    "level 20: the death domain",
+    "level 21: slayer",
+    "level 22: impossible mission",
+    "level 23: tombstone",
+    "level 24: the final frontier",
+    "level 25: the temple of darkness",
+    "level 26: bunker",
+    "level 27: anti-christ",
+    "level 28: the sewers",
+    "level 29: odyssey of noises",
+    "level 30: the gateway of hell",
+    "level 31: cyberden",
+    "level 32: go 2 it",
+];
+
+// `mapnames_commercial[64..96]` (TNT).
+const TNT_NAMES: [&str; 32] = [
+    "level 1: system control",
+    "level 2: human bbq",
+    "level 3: power control",
+    "level 4: wormhole",
+    "level 5: hanger",
+    "level 6: open season",
+    "level 7: prison",
+    "level 8: metal",
+    "level 9: stronghold",
+    "level 10: redemption",
+    "level 11: storage facility",
+    "level 12: crater",
+    "level 13: nukage processing",
+    "level 14: steel works",
+    "level 15: dead zone",
+    "level 16: deepest reaches",
+    "level 17: processing area",
+    "level 18: mill",
+    "level 19: shipping/respawning",
+    "level 20: central processing",
+    "level 21: administration center",
+    "level 22: habitat",
+    "level 23: lunar mining project",
+    "level 24: quarry",
+    "level 25: baron's den",
+    "level 26: ballistyx",
+    "level 27: mount pain",
+    "level 28: heck",
+    "level 29: river styx",
+    "level 30: last call",
+    "level 31: pharaoh",
+    "level 32: caribbean",
+];
+
+/// Resolve the Vanilla map-title string for `(mission, episode, map)`.
+/// Mirrors the `HU_Start` switch (`hu_stuff.c:419-466` / Chocolate `hu_stuff.c:358-405`).
+fn map_title(mission: Mission, episode: u8, map: u8) -> &'static str {
+    match mission {
+        Mission::Doom => {
+            let idx = (episode.max(1) as usize - 1) * 9 + (map.max(1) as usize - 1);
+            DOOM1_NAMES.get(idx).copied().unwrap_or("")
+        }
+        Mission::Doom2 => {
+            if map < 1 {
+                return "";
+            }
+            DOOM2_NAMES.get((map - 1) as usize).copied().unwrap_or("")
+        }
+        Mission::Plutonia => {
+            if map < 1 {
+                return "";
+            }
+            PLUTONIA_NAMES.get((map - 1) as usize).copied().unwrap_or("")
+        }
+        Mission::Tnt => {
+            if map < 1 {
+                return "";
+            }
+            TNT_NAMES.get((map - 1) as usize).copied().unwrap_or("")
+        }
+    }
+}
 
 pub struct HudMessenger {
     font: [Option<Vec<u8>>; HU_FONTSIZE],
@@ -25,6 +226,7 @@ pub struct HudMessenger {
     message_dontfuckwithme: bool,
     message_nottobefuckedwith: bool,
     pending_system: Option<&'static str>,
+    title: String,
 }
 
 impl HudMessenger {
@@ -46,16 +248,24 @@ impl HudMessenger {
             message_dontfuckwithme: false,
             message_nottobefuckedwith: false,
             pending_system: None,
+            title: String::new(),
         }
     }
 
-    /// Reset active message state on level start (`HU_Start` in `hu_stuff.c:419-433`).
-    pub fn start(&mut self) {
+    /// Reset active message state and rebuild the map title on level start
+    /// (`HU_Start` in `hu_stuff.c:419-466`).
+    pub fn start(&mut self, mission: Mission, episode: u8, map: u8) {
         self.message_on = false;
         self.message_dontfuckwithme = false;
         self.message_nottobefuckedwith = false;
         self.message_counter = 0;
         self.pending_system = None;
+        self.title.clear();
+        self.title.extend(
+            map_title(mission, episode, map)
+                .chars()
+                .take(HU_MAXLINELENGTH),
+        );
     }
 
     /// Queue a menu/system message (e.g. `MSGOFF`, `MSGON`, `DETAILHI`, `DETAILLO`).
@@ -100,14 +310,20 @@ impl HudMessenger {
         }
     }
 
-    /// Draw the active message at `(HU_MSGX, HU_MSGY)` (`HU_Drawer` / `HUlib_drawTextLine`).
-    pub fn draw(&self, fb: &mut Framebuffer) {
-        if !self.message_on || self.message.is_empty() {
-            return;
+    /// Font glyph height (`SHORT(hu_font[0]->height)`), defaulting to 8 if `STCFN033` is absent.
+    fn font_height(&self) -> i32 {
+        if let Some(patch) = &self.font[0] {
+            if patch.len() >= 4 {
+                return i16::from_le_bytes([patch[2], patch[3]]) as i32;
+            }
         }
-        let mut x = HU_MSGX;
-        let y = HU_MSGY;
-        for ch in self.message.bytes() {
+        8
+    }
+
+    /// `HUlib_drawTextLine`: uppercase each character, draw `!`..`_` patches, advance 4px
+    /// for spaces/other characters, and clip at `SCREEN_WIDTH`.
+    fn draw_text_line(&self, fb: &mut Framebuffer, mut x: i32, y: i32, text: &str) {
+        for ch in text.bytes() {
             let c = ch.to_ascii_uppercase();
             if c != b' ' && (HU_FONTSTART..=HU_FONTEND).contains(&c) {
                 let idx = (c - HU_FONTSTART) as usize;
@@ -127,6 +343,18 @@ impl HudMessenger {
             if x >= SCREEN_WIDTH as i32 {
                 break;
             }
+        }
+    }
+
+    /// Draw the active message at `(HU_MSGX, HU_MSGY)` and, while the automap is
+    /// active, the map title at `(HU_TITLEX, HU_TITLEY)` (`HU_Drawer` / `HUlib_drawTextLine`).
+    pub fn draw(&self, fb: &mut Framebuffer, automap_active: bool) {
+        if self.message_on && !self.message.is_empty() {
+            self.draw_text_line(fb, HU_MSGX, HU_MSGY, &self.message);
+        }
+        if automap_active && !self.title.is_empty() {
+            let y = HU_TITLEY_BASE - self.font_height();
+            self.draw_text_line(fb, HU_TITLEX, y, &self.title);
         }
     }
 }

@@ -1,3 +1,4 @@
+pub mod am_map;
 pub mod finale;
 pub mod hud;
 pub mod intermission;
