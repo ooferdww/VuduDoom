@@ -202,7 +202,7 @@ impl PlayerBody {
         if damage <= 0 || self.player_state == PlayerState::Dead || self.health <= 0 {
             return;
         }
-        if damage < 1000 && self.invulnerability_tics > 0 {
+        if crate::cheats::player_immune_to_damage(self, damage) {
             return;
         }
         if self.armortype != 0 {
@@ -528,6 +528,14 @@ impl PlayerBody {
     /// Vanilla `P_PlayerThink` (`p_user.c`): per-player pre-world step. Returns the effective
     /// command (chainsaw override) and whether the player is dead (`P_DeathThink` path).
     pub fn player_think(&mut self, cmd: &TicCmd, level: &mut Level, rng: &mut DoomRng) -> (TicCmd, bool) {
+        // Vanilla `P_PlayerThink` (`p_user.c:241-245`): mirror `CF_NOCLIP` into `mo->flags`.
+        if let Some(mi) = level.player_mobj.get(self.player_index).copied().flatten() {
+            if crate::cheats::player_noclip(self) {
+                level.things[mi].flags |= crate::things::MF_NOCLIP;
+            } else {
+                level.things[mi].flags &= !crate::things::MF_NOCLIP;
+            }
+        }
         // Vanilla `P_PlayerThink` (`p_user.c:248-255`): chainsaw run forward (`MF_JUSTATTACKED`).
         let mut local_cmd = *cmd;
         if self.just_attacked {

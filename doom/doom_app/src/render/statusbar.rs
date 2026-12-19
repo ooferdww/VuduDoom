@@ -223,8 +223,8 @@ impl StatusBar {
         }
 
         if self.priority < 5 {
-            // invulnerability / god mode
-            if body.invulnerability_tics > 0 {
+            // invulnerability / god mode (`doom_og/st_stuff.c:897-909`)
+            if (body.cheats & doom_sim::cheats::CF_GODMODE) != 0 || body.invulnerability_tics > 0 {
                 self.priority = 4;
                 self.face_index = ST_GODFACE;
                 self.face_count = 1;
@@ -321,5 +321,41 @@ impl StatusBar {
         if neg && tall && !self.tallminus.is_empty() {
             fb.draw_patch(x - 8, y, &self.tallminus);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use doom_sim::cheats::{CF_GODMODE, INVULNTICS};
+    use doom_sim::fixed::Fixed;
+
+    fn test_body() -> PlayerBody {
+        PlayerBody::spawn(Fixed::ZERO, Fixed::ZERO, Fixed::ZERO, Fixed::from_int(128), 0)
+    }
+
+    #[test]
+    fn god_mode_and_invulnerability_show_god_face() {
+        let mut sbar = StatusBar::load(|_| None);
+
+        let mut body = test_body();
+        body.cheats |= CF_GODMODE;
+        sbar.tick(&body);
+        assert_eq!(sbar.face_index, ST_GODFACE);
+
+        // Clearing god mode returns to normal face animation once the
+        // one-tic god face countdown expires.
+        sbar.priority = 0;
+        sbar.face_count = 0;
+        body.cheats &= !CF_GODMODE;
+        sbar.tick(&body);
+        assert_ne!(sbar.face_index, ST_GODFACE);
+
+        // Invulnerability power keeps the same Vanilla god face behavior.
+        sbar.priority = 0;
+        sbar.face_count = 0;
+        body.invulnerability_tics = INVULNTICS;
+        sbar.tick(&body);
+        assert_eq!(sbar.face_index, ST_GODFACE);
     }
 }

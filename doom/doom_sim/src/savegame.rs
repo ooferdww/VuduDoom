@@ -3545,6 +3545,19 @@ const NATIVE_MESSAGES: &[&str] = &[
     "You need a blue key to activate this object",
     "You need a red key to activate this object",
     "You need a yellow key to activate this object",
+    // Vanilla cheat messages (`doom_og/d_englsh.h:339-354`).
+    "Music Change",
+    "IMPOSSIBLE SELECTION",
+    "Degreelessness Mode On",
+    "Degreelessness Mode Off",
+    "Ammo (no keys) Added",
+    "Very Happy Ammo Added",
+    "No Clipping Mode ON",
+    "No Clipping Mode OFF",
+    "inVuln, Str, Inviso, Rad, Allmap, or Lite-amp",
+    "Power-up Toggled",
+    "... doesn't suck - GM",
+    "Changing Level...",
 ];
 
 fn message_to_wire(msg: Option<&'static str>) -> SaveResult<u16> {
@@ -8393,6 +8406,27 @@ mod tests {
         b[48] = 0x02;
         b[49] = 0x03; // leveltime = 0x010203
         b
+    }
+
+    #[test]
+    fn cheat_messages_roundtrip_through_wire_table() {
+        for msg in [
+            "Music Change",
+            "IMPOSSIBLE SELECTION",
+            "Degreelessness Mode On",
+            "Degreelessness Mode Off",
+            "Ammo (no keys) Added",
+            "Very Happy Ammo Added",
+            "No Clipping Mode ON",
+            "No Clipping Mode OFF",
+            "inVuln, Str, Inviso, Rad, Allmap, or Lite-amp",
+            "Power-up Toggled",
+            "... doesn't suck - GM",
+            "Changing Level...",
+        ] {
+            let id = message_to_wire(Some(msg)).expect("cheat message must be whitelisted");
+            assert_eq!(message_from_wire(id).unwrap(), Some(msg));
+        }
     }
 
     #[test]

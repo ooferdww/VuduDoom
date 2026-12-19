@@ -1443,15 +1443,18 @@ fn explode_missile(
         }
         if dist < 128 && body.player_state != crate::player::PlayerState::Dead && body.health > 0 {
             let damage = 128 - dist;
-            if body.invulnerability_tics == 0 {
+            if !crate::cheats::player_immune_to_damage(body, damage) {
                 let _ = rng.p_random(); // `P_DamageMobj` (`p_inter.c:894`): `P_Random() < target->info->painchance`
                 body.damage_player(damage);
             }
-            // `P_DamageMobj` (`p_inter.c`): player mass = 100, so `thrust = damage * (FRACUNIT >> 3)`
-            let ang = point_to_angle(m.x, m.y, body.x, body.y);
-            let thrust = Fixed(damage * (FRACUNIT >> 3));
-            body.momx += thrust.mul(fine_cosine(ang));
-            body.momy += thrust.mul(fine_sine(ang));
+            // `P_DamageMobj` (`p_inter.c`): player mass = 100, so
+            // `thrust = damage * (FRACUNIT >> 3)`; skipped while `MF_NOCLIP` is set.
+            if !crate::cheats::player_noclip(body) {
+                let ang = point_to_angle(m.x, m.y, body.x, body.y);
+                let thrust = Fixed(damage * (FRACUNIT >> 3));
+                body.momx += thrust.mul(fine_cosine(ang));
+                body.momy += thrust.mul(fine_sine(ang));
+            }
         }
     }
 

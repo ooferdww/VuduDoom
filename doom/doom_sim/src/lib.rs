@@ -1,3 +1,4 @@
+pub mod cheats;
 pub mod collision;
 pub mod compat;
 pub mod demo;

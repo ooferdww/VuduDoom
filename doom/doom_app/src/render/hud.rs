@@ -225,7 +225,7 @@ pub struct HudMessenger {
     message_counter: i32,
     message_dontfuckwithme: bool,
     message_nottobefuckedwith: bool,
-    pending_system: Option<&'static str>,
+    pending_system: Option<String>,
     title: String,
 }
 
@@ -271,6 +271,15 @@ impl HudMessenger {
     /// Queue a menu/system message (e.g. `MSGOFF`, `MSGON`, `DETAILHI`, `DETAILLO`).
     /// Setting `force = true` matches Vanilla `message_dontfuckwithme = true`.
     pub fn push_message(&mut self, msg: &'static str, force: bool) {
+        self.pending_system = Some(msg.to_owned());
+        if force {
+            self.message_dontfuckwithme = true;
+        }
+    }
+
+    /// Queue a dynamically formatted message (e.g. `idmypos`) without placing
+    /// it in `PlayerBody::message` (which is reserved for static save-safe strings).
+    pub fn push_owned_message(&mut self, msg: String, force: bool) {
         self.pending_system = Some(msg);
         if force {
             self.message_dontfuckwithme = true;
@@ -295,7 +304,10 @@ impl HudMessenger {
             }
         }
 
-        let incoming = self.pending_system.take().or_else(|| player_msg.take());
+        let incoming = self
+            .pending_system
+            .take()
+            .or_else(|| player_msg.take().map(str::to_owned));
         if show_messages || self.message_dontfuckwithme {
             if let Some(msg) = incoming {
                 if !self.message_nottobefuckedwith || self.message_dontfuckwithme {

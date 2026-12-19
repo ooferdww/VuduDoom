@@ -88,6 +88,41 @@ pub struct Finale {
     pub cast_frames: i32,
     pub cast_onmelee: bool,
     pub cast_attacking: bool,
+    /// Pending global `S_StartSound(NULL, ...)` from the cast call.
+    pending_sound: Option<crate::sound::SfxId>,
+}
+
+/// Vanilla `F_CastTicker` sound hacks (`doom_og/f_finale.c:427-449`).
+fn cast_state_sound(state: StateNum) -> Option<crate::sound::SfxId> {
+    use crate::sound::SfxId;
+    match state {
+        StateNum::S_PLAY_ATK1 => Some(SfxId::Dshtgn),
+        StateNum::S_POSS_ATK2 => Some(SfxId::Pistol),
+        StateNum::S_SPOS_ATK2 => Some(SfxId::Shotgn),
+        StateNum::S_VILE_ATK2 => Some(SfxId::Vilatk),
+        StateNum::S_SKEL_FIST2 => Some(SfxId::Skeswg),
+        StateNum::S_SKEL_FIST4 => Some(SfxId::Skepch),
+        StateNum::S_SKEL_MISS2 => Some(SfxId::Skeatk),
+        StateNum::S_FATT_ATK8 | StateNum::S_FATT_ATK5 | StateNum::S_FATT_ATK2 => {
+            Some(SfxId::Firsht)
+        }
+        StateNum::S_CPOS_ATK2 | StateNum::S_CPOS_ATK3 | StateNum::S_CPOS_ATK4 => {
+            Some(SfxId::Shotgn)
+        }
+        StateNum::S_TROO_ATK3 => Some(SfxId::Claw),
+        StateNum::S_SARG_ATK2 => Some(SfxId::Sgtatk),
+        StateNum::S_BOSS_ATK2 | StateNum::S_BOS2_ATK2 | StateNum::S_HEAD_ATK2 => {
+            Some(SfxId::Firsht)
+        }
+        StateNum::S_SKULL_ATK2 => Some(SfxId::Sklatk),
+        StateNum::S_SPID_ATK2 | StateNum::S_SPID_ATK3 => Some(SfxId::Shotgn),
+        StateNum::S_BSPI_ATK2 => Some(SfxId::Plasma),
+        StateNum::S_CYBER_ATK2 | StateNum::S_CYBER_ATK4 | StateNum::S_CYBER_ATK6 => {
+            Some(SfxId::Rlaunc)
+        }
+        StateNum::S_PAIN_ATK3 => Some(SfxId::Sklatk),
+        _ => None,
+    }
 }
 
 impl Finale {
@@ -107,6 +142,7 @@ impl Finale {
             cast_frames: 0,
             cast_onmelee: false,
             cast_attacking: false,
+            pending_sound: None,
         }
     }
 
@@ -126,6 +162,7 @@ impl Finale {
             cast_frames: 0,
             cast_onmelee: false,
             cast_attacking: false,
+            pending_sound: None,
         }
     }
 
@@ -150,6 +187,10 @@ impl Finale {
             self.cast_tics = STATES[self.cast_state as usize].tics;
             self.cast_frames = 0;
             self.cast_attacking = false;
+            let deathsound = MOBJINFO[mt].deathsound;
+            if deathsound != crate::sound::SfxId::None {
+                self.pending_sound = Some(deathsound);
+            }
             return;
         }
 
@@ -158,23 +199,30 @@ impl Finale {
             return;
         }
 
-        let cur = &STATES[self.cast_state as usize];
-        if cur.tics == -1 || cur.nextstate == StateNum::S_NULL {
+        let cur_tics = STATES[self.cast_state as usize].tics;
+        let cur_next = STATES[self.cast_state as usize].nextstate;
+        if cur_tics == -1 || cur_next == StateNum::S_NULL {
             // Switch to next cast member.
             self.cast_num = (self.cast_num + 1) % CAST_ORDER.len();
             self.cast_death = false;
             let mt = CAST_ORDER[self.cast_num].1 as usize;
+            let seesound = MOBJINFO[mt].seesound;
+            if seesound != crate::sound::SfxId::None {
+                self.pending_sound = Some(seesound);
+            }
+            self.cast_state = MOBJINFO[mt].seestate;
+            self.cast_frames = 0;
+        } else if self.cast_state == StateNum::S_PLAY_ATK1 {
+            self.cast_attacking = false;
+            let mt = CAST_ORDER[self.cast_num].1 as usize;
             self.cast_state = MOBJINFO[mt].seestate;
             self.cast_frames = 0;
         } else {
-            if self.cast_state == StateNum::S_PLAY_ATK1 {
-                self.cast_attacking = false;
-                let mt = CAST_ORDER[self.cast_num].1 as usize;
-                self.cast_state = MOBJINFO[mt].seestate;
-                self.cast_frames = 0;
-            } else {
-                self.cast_state = cur.nextstate;
-                self.cast_frames += 1;
+            let st = cur_next;
+            self.cast_state = st;
+            self.cast_frames += 1;
+            if let Some(sfx) = cast_state_sound(st) {
+                self.pending_sound = Some(sfx);
             }
         }
 
@@ -214,6 +262,11 @@ impl Finale {
         if self.cast_tics == -1 {
             self.cast_tics = 15;
         }
+    }
+
+    /// Pending global `S_StartSound(NULL, ...)` emitted by the cast call.
+    pub fn take_sound(&mut self) -> Option<crate::sound::SfxId> {
+        self.pending_sound.take()
     }
 
     /// Vanilla `F_Ticker` (`f_finale.c:207-249`) for multiplayer: checks any active player's buttons.
@@ -943,5 +996,89 @@ pub fn compute_next_map(
             },
             ExitKind::Normal => current_map.saturating_add(1),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sound::SfxId;
+
+    #[test]
+    fn cast_state_sound_hacks_match_vanilla() {
+        assert_eq!(cast_state_sound(StateNum::S_PLAY_ATK1), Some(SfxId::Dshtgn));
+        assert_eq!(cast_state_sound(StateNum::S_POSS_ATK2), Some(SfxId::Pistol));
+        assert_eq!(cast_state_sound(StateNum::S_SPOS_ATK2), Some(SfxId::Shotgn));
+        assert_eq!(cast_state_sound(StateNum::S_VILE_ATK2), Some(SfxId::Vilatk));
+        assert_eq!(cast_state_sound(StateNum::S_SKEL_FIST2), Some(SfxId::Skeswg));
+        assert_eq!(cast_state_sound(StateNum::S_SKEL_FIST4), Some(SfxId::Skepch));
+        assert_eq!(cast_state_sound(StateNum::S_SKEL_MISS2), Some(SfxId::Skeatk));
+        for st in [StateNum::S_FATT_ATK2, StateNum::S_FATT_ATK5, StateNum::S_FATT_ATK8] {
+            assert_eq!(cast_state_sound(st), Some(SfxId::Firsht));
+        }
+        for st in [StateNum::S_CPOS_ATK2, StateNum::S_CPOS_ATK3, StateNum::S_CPOS_ATK4] {
+            assert_eq!(cast_state_sound(st), Some(SfxId::Shotgn));
+        }
+        assert_eq!(cast_state_sound(StateNum::S_TROO_ATK3), Some(SfxId::Claw));
+        assert_eq!(cast_state_sound(StateNum::S_SARG_ATK2), Some(SfxId::Sgtatk));
+        for st in [StateNum::S_BOSS_ATK2, StateNum::S_BOS2_ATK2, StateNum::S_HEAD_ATK2] {
+            assert_eq!(cast_state_sound(st), Some(SfxId::Firsht));
+        }
+        assert_eq!(cast_state_sound(StateNum::S_SKULL_ATK2), Some(SfxId::Sklatk));
+        for st in [StateNum::S_SPID_ATK2, StateNum::S_SPID_ATK3] {
+            assert_eq!(cast_state_sound(st), Some(SfxId::Shotgn));
+        }
+        assert_eq!(cast_state_sound(StateNum::S_BSPI_ATK2), Some(SfxId::Plasma));
+        for st in [StateNum::S_CYBER_ATK2, StateNum::S_CYBER_ATK4, StateNum::S_CYBER_ATK6] {
+            assert_eq!(cast_state_sound(st), Some(SfxId::Rlaunc));
+        }
+        assert_eq!(cast_state_sound(StateNum::S_PAIN_ATK3), Some(SfxId::Sklatk));
+        assert_eq!(cast_state_sound(StateNum::S_POSS_RUN1), None);
+    }
+
+    #[test]
+    fn cast_attack_death_and_switch_emit_vanilla_sounds() {
+        let mut fin = Finale::start(30, 31);
+        let mut press = TicCmd::default();
+        press.buttons = BT_ATTACK;
+
+        // Skip the MAP30 text screen into the cast call.
+        fin.count = 51;
+        assert!(!fin.tick(&press));
+        assert_eq!(fin.stage, 2);
+        assert_eq!(fin.cast_num, 0);
+        // F_StartCast changes music, but starts no SFX itself.
+        assert_eq!(fin.take_sound(), None);
+
+        // Idle through the Zombieman attack; S_POSS_ATK2 plays the pistol.
+        let idle = TicCmd::default();
+        let mut attack_sound = None;
+        for _ in 0..200 {
+            assert!(!fin.tick(&idle));
+            if let Some(sfx) = fin.take_sound() {
+                attack_sound = Some(sfx);
+                break;
+            }
+        }
+        assert_eq!(attack_sound, Some(SfxId::Pistol));
+
+        // A button press kills the current cast member with its deathsound.
+        assert!(!fin.tick(&press));
+        assert!(fin.cast_death);
+        assert_eq!(fin.take_sound(), Some(SfxId::Podth1));
+
+        // Finishing the death animation switches to the Shotgun Guy and plays
+        // his seesound.
+        let mut switch_sound = None;
+        for _ in 0..64 {
+            assert!(!fin.tick(&idle));
+            if fin.cast_num == 1 {
+                switch_sound = fin.take_sound();
+                break;
+            }
+            assert_eq!(fin.take_sound(), None);
+        }
+        assert_eq!(fin.cast_num, 1);
+        assert_eq!(switch_sound, Some(SfxId::Posit2));
     }
 }

@@ -1,3 +1,4 @@
+mod cheats;
 mod config;
 mod render;
 mod save_io;
@@ -453,7 +454,10 @@ fn run_interactive_map(
         sound.start_music(stack, sound::title_music(mode));
         GameState::DemoScreen
     };
-    let mut wipe_gamestate = Some(gamestate);
+    // Vanilla initializes `wipegamestate = GS_DEMOSCREEN` (`d_main.c:188`).
+    // Starting directly into a map (`-warp` / `-playdemo`) therefore wipes
+    // from the initial screen, while the normal title screen does not.
+    let mut wipe_gamestate = Some(GameState::DemoScreen);
     let mut usergame = start.autostart && !demo_playback;
     let mut gameaction = GameAction::Nothing;
     let mut intermission: Option<Intermission> = None;
@@ -464,6 +468,73 @@ fn run_interactive_map(
     let mut level_time = 0i32;
     let mut paused = false;
     let mut app_tic = 0i32;
+    let mut cheat_system = cheats::CheatSystem::new();
+    let mut deferred_warp: Option<(u8, u8, u8)> = None;
+
+    // Vanilla `G_DoNewGame` + `G_InitNew` (`doom_og/g_game.c:1345-1483`):
+    // fresh single-player game state, level/player reload, and tic-boundary swap.
+    macro_rules! start_new_game {
+        ($new_skill:expr, $new_episode:expr, $new_map:expr) => {{
+            let new_skill = $new_skill;
+            let new_episode = $new_episode;
+            let new_map = $new_map;
+            demo_playback = false;
+            singledemo = false;
+            paused = false;
+            // `G_DoNewGame` clears these flags.
+            nomonsters = false;
+            fast = false;
+            respawn = false;
+            current_skill = new_skill;
+            episode = new_episode;
+            current_map = new_map;
+            map_name = format_map_name(mode, episode, current_map);
+            rng = DoomRng::new();
+            let (new_lumps, new_level, new_body) = load_level_and_player(
+                stack,
+                mode,
+                episode,
+                current_map,
+                &map_name,
+                current_skill,
+                nomonsters,
+                fast,
+                respawn,
+                false,
+                false,
+                compat,
+                &mut rng,
+            );
+            rmap = render::viewport::RenderMap::build(
+                &new_lumps,
+                stack,
+                &mut atlas,
+                mode,
+                episode,
+                current_map,
+            );
+            level = new_level;
+            body = new_body;
+            sbar.start(&body);
+            hud.start(map_mission, episode, current_map);
+            vp_renderer.reset_mapped(&mut level);
+            automap.stop();
+            sound.start_level(stack, mode, episode, current_map);
+            intermission = None;
+            finale = None;
+            level_time = 0;
+            didsecret = false;
+            last_exit = ExitKind::Normal;
+            dofrags_accum = 0;
+            usergame = true;
+            gamestate = GameState::Level;
+            wipe_gamestate = None;
+            gameaction = GameAction::Nothing;
+            deferred_warp = None;
+            mouse_turn_accum = 0.0;
+            mouse_fwd_accum = 0.0;
+        }};
+    }
 
     // Atomic commit of a fully validated staging load. All fallible load work
     // happened in `save_io::load_slot`; this point only builds the render map
@@ -628,6 +699,44 @@ fn run_interactive_map(
                         | Key::F12
                 ) || (matches!(key, Key::Minus | Key::Equals) && !automap.is_active());
                 if !menu_takes_precedence {
+                    let cheat_ctx = cheats::CheatContext {
+                        mode,
+                        skill: current_skill,
+                        deathmatch: level.deathmatch != 0,
+                        coop: level.netgame && level.deathmatch == 0,
+                        netgame: level.netgame || level.deathmatch != 0,
+                        menu_active: false,
+                        demo: demo_playback,
+                        deh_active: false,
+                        nightmare: current_skill == 4,
+                    };
+                    // Vanilla `G_Responder` calls `ST_Responder` before `AM_Responder`
+                    // for `GS_LEVEL` key events; cheats are app-side and gated off in
+                    // demos / network / menu-excluded modes by their masks.
+                    if can_play {
+                        if let Some(byte) = cheats::key_to_doom_byte(key) {
+                            if let Some(outcome) =
+                                cheat_system.handle_key(byte, &cheat_ctx, &mut body)
+                            {
+                                match outcome {
+                                    cheats::CheatOutcome::ChangeMusic { id } => {
+                                        sound.change_music(stack, id, true);
+                                    }
+                                    cheats::CheatOutcome::Warp {
+                                        skill,
+                                        episode: ep,
+                                        map,
+                                    } => {
+                                        deferred_warp = Some((skill, ep, map));
+                                    }
+                                    cheats::CheatOutcome::DynamicMessage(msg) => {
+                                        hud.push_owned_message(msg, false);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let iddt_allowed = can_play && cheat_ctx.allows(cheats::IDDT_MASK);
                     automap_handled = automap.handle_keydown(
                         key,
                         episode,
@@ -635,6 +744,7 @@ fn run_interactive_map(
                         &level,
                         &body,
                         level.deathmatch != 0,
+                        iddt_allowed,
                     );
                     if let Some(msg) = automap.take_message() {
                         hud.push_message(msg, false);
@@ -816,6 +926,13 @@ fn run_interactive_map(
             break;
         }
 
+        // Deferred `idclev` warp (`G_DeferedInitNew` -> `ga_newgame` ->
+        // `G_DoNewGame`): swap in the fresh level before this tic's sim/action
+        // processing, mirroring the interactive NewGame menu path.
+        if let Some((warp_skill, warp_episode, warp_map)) = deferred_warp.take() {
+            start_new_game!(warp_skill, warp_episode, warp_map);
+        }
+
         let skipping = demo_playback && demo_tic_idx < skiptic;
 
         // Always animate the menu skull (`M_Ticker`).
@@ -930,6 +1047,9 @@ fn run_interactive_map(
                             didsecret = true;
                         }
                         if !skipping {
+                            // Vanilla `WI_Ticker` (`wi_stuff.c:1503-1515`) starts
+                            // intermission music on the same transition tick as
+                            // `WI_Start`, independent of the screen wipe.
                             sound.change_music(stack, sound::intermission_music(mode), true);
                         }
                         gamestate = GameState::Intermission;
@@ -948,7 +1068,18 @@ fn run_interactive_map(
                     let prev_health = body.health;
                     let prev_armorpoints = body.armorpoints;
                     let prev_armortype = body.armortype;
-                    let (new_lumps, new_level, mut new_body) = load_level_and_player(
+                    // Vanilla `G_PlayerFinishLevel` clears powers/cards but keeps
+                    // `player_t.cheats` (iddqd/idclip persist across map exits).
+                    let prev_cheats = body.cheats;
+                    // Preserve multiplayer mode across level transitions so
+                    // netgame/deathmatch cheat exclusions stay active.
+                    let net = NetGameConfig {
+                        netgame: level.netgame,
+                        deathmatch: level.deathmatch,
+                        playeringame: level.playeringame,
+                        consoleplayer: level.consoleplayer,
+                    };
+                    let (new_lumps, new_level, mut new_body) = load_level_and_player_net(
                         stack,
                         mode,
                         episode,
@@ -962,6 +1093,7 @@ fn run_interactive_map(
                         body.attackdown,
                         compat,
                         &mut rng,
+                        net,
                     );
                     rmap = render::viewport::RenderMap::build(
                         &new_lumps,
@@ -977,6 +1109,7 @@ fn run_interactive_map(
                         new_body.health = prev_health;
                         new_body.armorpoints = prev_armorpoints;
                         new_body.armortype = prev_armortype;
+                        new_body.cheats = prev_cheats;
                     }
                     level = new_level;
                     body = new_body;
@@ -1182,7 +1315,13 @@ fn run_interactive_map(
                             && body.player_state == doom_sim::player::PlayerState::Reborn
                         {
                             rng = DoomRng::new();
-                            let (new_lumps, new_level, new_body) = load_level_and_player(
+                            let net = NetGameConfig {
+                                netgame: level.netgame,
+                                deathmatch: level.deathmatch,
+                                playeringame: level.playeringame,
+                                consoleplayer: level.consoleplayer,
+                            };
+                            let (new_lumps, new_level, new_body) = load_level_and_player_net(
                                 stack,
                                 mode,
                                 episode,
@@ -1196,6 +1335,7 @@ fn run_interactive_map(
                                 false,
                                 compat,
                                 &mut rng,
+                                net,
                             );
                             level = new_level;
                             body = new_body;
@@ -1262,14 +1402,34 @@ fn run_interactive_map(
                         let prev_stage = fin.stage;
                         if fin.tick(&cmd) {
                             gameaction = GameAction::WorldDone;
-                        } else if !skipping
-                            && prev_stage == 0
-                            && fin.stage == 1
-                            && mode == GameMode::Doom1
-                            && episode == 3
-                        {
-                            // Vanilla `F_Ticker` (`f_finale.c:246-247`): E3 bunny scroll music
-                            sound.start_music(stack, sound::MusicId::Bunny);
+                        } else {
+                            if !skipping && prev_stage != fin.stage {
+                                // Vanilla `F_Ticker` (`f_finale.c:245`) and
+                                // `F_StartCast` (`f_finale.c:379`) force a melt
+                                // when the finale advances to its next stage.
+                                wipe_gamestate = None;
+                            }
+                            if !skipping
+                                && prev_stage == 0
+                                && fin.stage == 1
+                                && mode == GameMode::Doom1
+                                && episode == 3
+                            {
+                                // Vanilla `F_Ticker` (`f_finale.c:246-247`): E3 bunny scroll music
+                                sound.start_music(stack, sound::MusicId::Bunny);
+                            }
+                            if !skipping && prev_stage != 2 && fin.stage == 2 {
+                                // Vanilla `F_StartCast` (`f_finale.c:377-389`):
+                                // the Doom II cast call changes to `mus_evil`.
+                                sound.change_music(stack, sound::MusicId::Evil, true);
+                            }
+                        }
+                        if !skipping {
+                            if let Some(sfx) = fin.take_sound() {
+                                sound.play_global(sfx);
+                            }
+                        } else {
+                            let _ = fin.take_sound();
                         }
                         if !skipping
                             && fin.mode == GameMode::Doom1
@@ -1303,7 +1463,11 @@ fn run_interactive_map(
                     }
                     GameState::Finale => {
                         let mus = if mode == GameMode::Commercial {
-                            sound::MusicId::ReadM
+                            if finale.as_ref().is_some_and(|f| f.stage == 2) {
+                                sound::MusicId::Evil
+                            } else {
+                                sound::MusicId::ReadM
+                            }
                         } else if episode == 3 && finale.as_ref().is_some_and(|f| f.stage >= 1) {
                             sound::MusicId::Bunny
                         } else {
@@ -1432,6 +1596,7 @@ fn run_interactive_map(
                 thread::sleep(next_tic - now);
             }
         }
+
     }
 
     // Sync in-game menu settings back to `DoomConfig` and persist (`M_SaveDefaults`).

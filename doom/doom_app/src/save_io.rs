@@ -446,6 +446,12 @@ fn load_slot_from_path(
         message: e.to_string(),
     })?;
 
+    // Vanilla `P_UnArchivePlayers` (`doom_og/p_saveg.c:96`) sets
+    // `players[i].message = NULL` after restoring a save; never replay a stale
+    // HUD/cheat message from the saved state. (The native extension validates
+    // the saved message before we clear it here.)
+    staging_body.message = None;
+
     Ok(LoadedGame {
         header: info.header,
         lumps,
@@ -866,6 +872,58 @@ mod tests {
         .expect("oversized save must be rejected");
         assert!(!failure.silent);
         assert!(failure.message.contains("maximum save size"));
+    }
+
+    #[test]
+    fn cheat_state_saves_and_loads_with_message_reset() {
+        let stack = load_stack("doom2.wad");
+        let mode = GameMode::Commercial;
+        let compat = CompatLevel::Doom2.flags();
+        let (level, mut body, rng) = make_state(&stack, mode, 1, 1, 2, compat);
+        let combined = doom_sim::cheats::CF_GODMODE | doom_sim::cheats::CF_NOCLIP;
+        body.cheats = combined;
+        body.message = Some("Degreelessness Mode On");
+        body.invulnerability_tics = 123;
+        body.allmap_tics = 1;
+        body.armorpoints = 200;
+        body.armortype = 2;
+
+        let dir = TempDir::new("cheat-roundtrip");
+        let path = dir.path("doomsav0.dsg");
+        let mapped = vec![false; level.lines.len()];
+        save_slot_to_path(
+            &stack,
+            &level,
+            &body,
+            &rng,
+            &mapped,
+            0,
+            &path,
+            "CHEAT SAVE",
+            false,
+        )
+        .expect("save with active cheat state and static cheat message");
+        let loaded = load_slot_from_path(
+            &stack,
+            mode,
+            0,
+            &path,
+            compat,
+            false,
+            false,
+            false,
+        )
+        .expect("load cheat save");
+
+        assert_eq!(loaded.body.cheats, combined);
+        assert!(doom_sim::cheats::player_immune_to_damage(&loaded.body, 50));
+        assert!(doom_sim::cheats::player_noclip(&loaded.body));
+        assert_eq!(loaded.body.invulnerability_tics, 123);
+        assert_eq!(loaded.body.allmap_tics, 1);
+        assert_eq!(loaded.body.armorpoints, 200);
+        assert_eq!(loaded.body.armortype, 2);
+        // Vanilla `P_UnArchivePlayers` clears message on load.
+        assert_eq!(loaded.body.message, None);
     }
 
     #[test]

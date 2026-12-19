@@ -283,7 +283,7 @@ fn damage_mobj_inner(
             // Thrust calculation (`p_inter.c:806-832`)
             if let Some(inf) = inflictor {
                 let is_player_chainsaw = source_is_chainsaw_player(level, body, source);
-                if !is_player_chainsaw {
+                if !crate::cheats::player_noclip(body) && !is_player_chainsaw {
                     let (inf_x, inf_y, inf_z) = target_pos(level, body, inf);
                     let mut ang = point_to_angle(inf_x, inf_y, body.x, body.y);
                     // Player mass = 100 -> `damage * (FRACUNIT >> 3) * 100 / 100`
@@ -314,8 +314,8 @@ fn damage_mobj_inner(
                 }
             }
 
-            // Ignore damage < 1000 with invulnerability
-            if damage < 1000 && body.invulnerability_tics > 0 {
+            // Ignore damage < 1000 with god mode or invulnerability
+            if crate::cheats::player_immune_to_damage(body, damage) {
                 return;
             }
 
@@ -407,9 +407,6 @@ fn damage_mobj_inner(
 
             if voodoo {
                 // Vanilla `P_DamageMobj` player-specific block for `target->player`.
-                if damage < 1000 && body.invulnerability_tics > 0 {
-                    return;
-                }
                 if level.compat.contains(CompatFlags::E1M8_HELL_HACK) {
                     let ss = level.point_in_subsector(level.things[idx].x, level.things[idx].y);
                     if let Some(sub) = level.subsectors.get(ss) {
@@ -419,6 +416,9 @@ fn damage_mobj_inner(
                             damage = level.things[idx].health - 1;
                         }
                     }
+                }
+                if crate::cheats::player_immune_to_damage(body, damage) {
+                    return;
                 }
                 if body.armortype != 0 {
                     let mut saved = if body.armortype == 1 {

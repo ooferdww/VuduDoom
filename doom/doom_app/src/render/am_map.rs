@@ -12,6 +12,8 @@ use doom_wad::map::{ML_DONTDRAW, ML_MAPPED, ML_SECRET};
 use doom_wad::stack::WadStack;
 use vudu_platform::Key;
 
+use crate::cheats::{key_to_doom_byte, CheatSeq};
+
 use super::{Framebuffer, SCREEN_HEIGHT, SCREEN_WIDTH};
 
 // Vanilla automap color table (`am_map.c:52-85`). Colors are palette indices.
@@ -78,7 +80,7 @@ const MARKED_MESSAGES: [&str; AM_NUMMARKPOINTS] = [
 ];
 
 // Cheat sequence `iddt` (`am_map.c:287`: scrambled bytes).
-const CHEAT_AMAP_SEQ: [u8; 5] = [0xb2, 0x26, 0x26, 0x2e, 0xff];
+const CHEAT_AMAP_SEQ: &[u8] = &[0xb2, 0x26, 0x26, 0x2e, 0xff];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FPoint {
@@ -168,44 +170,6 @@ fn half(v: Fixed) -> Fixed {
     Fixed(v.0 / 2)
 }
 
-#[inline]
-fn scramble(a: u8) -> u8 {
-    (((a & 1) << 7)
-        + ((a & 2) << 5)
-        + (a & 4)
-        + ((a & 8) << 1)
-        + ((a & 16) >> 1)
-        + (a & 32)
-        + ((a & 64) >> 5)
-        + ((a & 128) >> 7)) as u8
-}
-
-#[inline]
-fn key_to_doom_byte(key: Key) -> Option<u8> {
-    match key {
-        Key::Escape => Some(27),
-        Key::Enter => Some(13),
-        Key::Tab => Some(KEY_TAB),
-        Key::Backspace => Some(127),
-        Key::Space => Some(b' '),
-        Key::Up => Some(KEY_UPARROW),
-        Key::Down => Some(KEY_DOWNARROW),
-        Key::Left => Some(KEY_LEFTARROW),
-        Key::Right => Some(KEY_RIGHTARROW),
-        Key::Minus => Some(b'-'),
-        Key::Equals => Some(b'='),
-        Key::Char(ch) if ch.is_ascii() => {
-            let b = ch as u8;
-            Some(if b.is_ascii_uppercase() {
-                b.to_ascii_lowercase()
-            } else {
-                b
-            })
-        }
-        _ => None,
-    }
-}
-
 /// Vanilla automap state and drawing (`am_map.c`).
 pub struct Automap {
     active: bool,
@@ -267,7 +231,7 @@ pub struct Automap {
     bigstate: bool,
     last_level: i32,
     last_episode: i32,
-    cheat_pos: usize,
+    cheat_amap: CheatSeq,
 
     pending_message: Option<&'static str>,
 
@@ -326,7 +290,7 @@ impl Automap {
             bigstate: false,
             last_level: -1,
             last_episode: -1,
-            cheat_pos: 0,
+            cheat_amap: CheatSeq::new(CHEAT_AMAP_SEQ),
             pending_message: None,
             held_right: false,
             held_left: false,
@@ -629,39 +593,14 @@ impl Automap {
     // Input (`AM_Responder`)
     // -----------------------------------------------------------------------
 
-    fn check_cheat(&mut self, key: u8) -> bool {
-        let xkey = scramble(key);
-        let cur = CHEAT_AMAP_SEQ
-            .get(self.cheat_pos)
-            .copied()
-            .unwrap_or(0xff);
-        if cur == 0 {
-            self.cheat_pos += 1;
-        } else if cur != 0xff && xkey == cur {
-            self.cheat_pos += 1;
-        } else {
-            self.cheat_pos = 0;
-        }
-
-        match CHEAT_AMAP_SEQ
-            .get(self.cheat_pos)
-            .copied()
-            .unwrap_or(0xff)
-        {
-            1 => {
-                self.cheat_pos += 1;
-                false
-            }
-            0xff => {
-                self.cheat_pos = 0;
-                true
-            }
-            _ => false,
-        }
-    }
-
     /// Active-automap portion of Vanilla `AM_Responder` (keydown).
-    fn handle_active_keydown(&mut self, byte: u8, body: &PlayerBody, deathmatch: bool) -> bool {
+    fn handle_active_keydown(
+        &mut self,
+        byte: u8,
+        body: &PlayerBody,
+        deathmatch: bool,
+        cheats_allowed: bool,
+    ) -> bool {
         let mut rc = true;
         match byte {
             KEY_RIGHTARROW => {
@@ -750,7 +689,7 @@ impl Automap {
             }
         }
 
-        if !deathmatch && self.check_cheat(byte) {
+        if cheats_allowed && !deathmatch && self.cheat_amap.check_cheat(byte) {
             rc = false;
             self.cheating = (self.cheating + 1) % 3;
         }
@@ -761,6 +700,7 @@ impl Automap {
     /// Vanilla `AM_Responder` for a key-down event.
     ///
     /// Returns `true` if the automap consumed the key (preventing game/menu handling).
+    #[allow(clippy::too_many_arguments)]
     pub fn handle_keydown(
         &mut self,
         key: Key,
@@ -769,6 +709,7 @@ impl Automap {
         level: &Level,
         body: &PlayerBody,
         deathmatch: bool,
+        cheats_allowed: bool,
     ) -> bool {
         let Some(byte) = key_to_doom_byte(key) else {
             return false;
@@ -782,7 +723,7 @@ impl Automap {
                 false
             }
         } else {
-            self.handle_active_keydown(byte, body, deathmatch)
+            self.handle_active_keydown(byte, body, deathmatch, cheats_allowed)
         }
     }
 
@@ -1394,10 +1335,15 @@ mod tests {
 
         for expected in [1, 2, 0] {
             for byte in [b'i', b'd', b'd', b't'] {
-                let _ = am.handle_active_keydown(byte, &body, false);
+                let _ = am.handle_active_keydown(byte, &body, false, true);
             }
             assert_eq!(am.cheating, expected);
         }
+        // Cheat input disabled (e.g. menu/demo) does not advance iddt state.
+        for byte in [b'i', b'd', b'd', b't'] {
+            let _ = am.handle_active_keydown(byte, &body, false, false);
+        }
+        assert_eq!(am.cheating, 0);
     }
 
     #[test]
@@ -1412,21 +1358,21 @@ mod tests {
         am.m_w = Fixed::from_int(200);
         am.m_h = Fixed::from_int(200);
 
-        let _ = am.handle_active_keydown(b'f', &body, false);
+        let _ = am.handle_active_keydown(b'f', &body, false, true);
         assert!(!am.followplayer);
         assert_eq!(am.take_message(), Some("Follow Mode OFF"));
 
-        let _ = am.handle_active_keydown(b'g', &body, false);
+        let _ = am.handle_active_keydown(b'g', &body, false, true);
         assert!(am.grid);
         assert_eq!(am.take_message(), Some("Grid ON"));
 
-        let _ = am.handle_active_keydown(b'm', &body, false);
+        let _ = am.handle_active_keydown(b'm', &body, false, true);
         assert_eq!(am.take_message(), Some("Marked Spot 0"));
         assert_eq!(am.markpointnum, 1);
         assert_eq!(am.markpoints[0].x, Fixed::from_int(0));
         assert_eq!(am.markpoints[0].y, Fixed::from_int(0));
 
-        let _ = am.handle_active_keydown(b'c', &body, false);
+        let _ = am.handle_active_keydown(b'c', &body, false, true);
         assert_eq!(am.take_message(), Some("All Marks Cleared"));
         assert_eq!(am.markpointnum, 0);
         assert_eq!(am.markpoints[0].x, Fixed(-1));

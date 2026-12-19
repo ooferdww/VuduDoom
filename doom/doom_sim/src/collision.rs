@@ -76,6 +76,23 @@ fn check_position_inner_raw(
 
     let valid = level.next_valid_count();
 
+    // Vanilla `P_CheckPosition` (`doom_og/p_map.c:412-413`): a no-clip player
+    // returns the containing subsector's floor/ceiling without touching things or lines.
+    let player_noclip = body
+        .as_deref()
+        .is_some_and(crate::cheats::player_noclip);
+    if player_noclip {
+        return (
+            true,
+            PositionCheck {
+                floorz: tmfloorz,
+                ceilingz: tmceilingz,
+                dropoffz: tmdropoffz,
+                spechit: Vec::new(),
+            },
+        );
+    }
+
     // Check things first (extended by MAXRADIUS, matching `P_CheckPosition`).
     let txl = (tmbbox[BOXLEFT].0 - level.blockmap.orgx.0 - MAXRADIUS) >> MAPBLOCKSHIFT;
     let txh = (tmbbox[BOXRIGHT].0 - level.blockmap.orgx.0 + MAXRADIUS) >> MAPBLOCKSHIFT;
@@ -282,15 +299,18 @@ pub fn try_move(
     let Some(pos) = check_position(level, Some(body), x, y, radius) else {
         return false;
     };
+    let noclip = crate::cheats::player_noclip(body);
 
-    if pos.ceilingz - pos.floorz < body.height {
-        return false; // doesn't fit
-    }
-    if pos.ceilingz - body.z < body.height {
-        return false; // ceiling too low for current z
-    }
-    if pos.floorz - body.z > MAX_STEP_HEIGHT {
-        return false; // too big a step up
+    if !noclip {
+        if pos.ceilingz - pos.floorz < body.height {
+            return false; // doesn't fit
+        }
+        if pos.ceilingz - body.z < body.height {
+            return false; // ceiling too low for current z
+        }
+        if pos.floorz - body.z > MAX_STEP_HEIGHT {
+            return false; // too big a step up
+        }
     }
 
     let oldx = body.x;
@@ -302,19 +322,21 @@ pub fn try_move(
     body.y = y;
     level.player_link(body);
 
-    // Vanilla `P_TryMove` (`doom_og/p_map.c:502`) walks `while (numspechit--)`
-    // and `P_TeleportMove` (`doom_og/p_map.c:152`) resets `numspechit = 0`, so
-    // a teleport special in the loop truncates the remaining special lines.
-    level.spechit_reset = false;
-    for &line_idx in pos.spechit.iter().rev() {
-        let ld = level.lines[line_idx];
-        let side = point_on_line_side(body.x, body.y, &ld);
-        let oldside = point_on_line_side(oldx, oldy, &ld);
-        if side != oldside && ld.special != 0 {
-            if cross_special_line(level, body, line_idx, oldside, rng)
-                || level.spechit_reset
-            {
-                break;
+    if !noclip {
+        // Vanilla `P_TryMove` (`doom_og/p_map.c:502`) walks `while (numspechit--)`
+        // and `P_TeleportMove` (`doom_og/p_map.c:152`) resets `numspechit = 0`, so
+        // a teleport special in the loop truncates the remaining special lines.
+        level.spechit_reset = false;
+        for &line_idx in pos.spechit.iter().rev() {
+            let ld = level.lines[line_idx];
+            let side = point_on_line_side(body.x, body.y, &ld);
+            let oldside = point_on_line_side(oldx, oldy, &ld);
+            if side != oldside && ld.special != 0 {
+                if cross_special_line(level, body, line_idx, oldside, rng)
+                    || level.spechit_reset
+                {
+                    break;
+                }
             }
         }
     }
@@ -1296,14 +1318,16 @@ fn explode_barrel(level: &mut Level, src_idx: usize, body: &mut PlayerBody, rng:
     }
     if dist < 128 && body.player_state != crate::player::PlayerState::Dead && body.health > 0 {
         let damage = 128 - dist;
-        if body.invulnerability_tics == 0 {
+        if !crate::cheats::player_immune_to_damage(body, damage) {
             let _ = rng.p_random(); // `P_DamageMobj` `painchance`
             body.damage_player(damage);
         }
-        let ang = point_to_angle(bx, by, body.x, body.y);
-        let thrust = Fixed(damage * (FRACUNIT >> 3));
-        body.momx += thrust.mul(fine_cosine(ang));
-        body.momy += thrust.mul(fine_sine(ang));
+        if !crate::cheats::player_noclip(body) {
+            let ang = point_to_angle(bx, by, body.x, body.y);
+            let thrust = Fixed(damage * (FRACUNIT >> 3));
+            body.momx += thrust.mul(fine_cosine(ang));
+            body.momy += thrust.mul(fine_sine(ang));
+        }
     }
 
     // 2. Splash damage to nearby shootable barrels (chain reactions)

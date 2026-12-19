@@ -1150,6 +1150,11 @@ impl Level {
         mo.height = body.height;
         mo.radius = body.radius;
         mo.health = body.health;
+        if crate::cheats::player_noclip(body) {
+            mo.flags |= crate::things::MF_NOCLIP;
+        } else {
+            mo.flags &= !crate::things::MF_NOCLIP;
+        }
         if body.player_state == crate::player::PlayerState::Dead {
             mo.flags &= !(crate::things::MF_SHOOTABLE
                 | crate::things::MF_FLOAT
