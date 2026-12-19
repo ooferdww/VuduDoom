@@ -588,7 +588,12 @@ fn touch_special_thing_with_skill_toucher(
             Some("A chainsaw!  Find some meat!"),
         ),
         // Computer area map (`2026`) and any other special pickup
-        2026 => (true, Some("Computer Area Map")),
+        2026 => {
+            if body.allmap_tics == 0 {
+                body.allmap_tics = 1;
+            }
+            (true, Some("Computer Area Map"))
+        }
         _ => (true, None),
     };
 

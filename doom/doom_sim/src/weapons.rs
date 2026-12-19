@@ -145,6 +145,8 @@ pub struct WeaponState {
     pub ps_sy: Fixed,
     pub flash_state: FlashState,
     pub flash_tics: i32,
+    pub flash_sx: Fixed,
+    pub flash_sy: Fixed,
 }
 
 impl WeaponState {
@@ -170,6 +172,8 @@ impl WeaponState {
             ps_sy: WEAPONBOTTOM - RAISESPEED,
             flash_state: FlashState::None,
             flash_tics: 0,
+            flash_sx: Fixed::ZERO,
+            flash_sy: Fixed::ZERO,
         }
     }
 
@@ -1103,6 +1107,228 @@ pub fn tick_psprites(body: &mut PlayerBody, cmd: &TicCmd, level: &mut Level, rng
             set_flash_psprite(body, next);
         }
     }
+
+    // Vanilla `P_MovePsprites` (`doom_og/p_pspr.c:875-876`): flash follows weapon final coords.
+    body.weapons.flash_sx = body.weapons.ps_sx;
+    body.weapons.flash_sy = body.weapons.ps_sy;
+}
+
+/// Canonical Vanilla `states[]` index for a weapon psprite state (`psprites[ps_weapon]`).
+/// Context-dependent `Ready`/`Down`/`Up` indices depend on `ready_weapon`.
+pub fn psprite_wire_index(state: PspriteState, ready_weapon: usize) -> Option<u32> {
+    Some(match state {
+        PspriteState::None => 0,
+        PspriteState::Ready => match ready_weapon {
+            WP_FIST => 2,
+            WP_PISTOL => 10,
+            WP_SHOTGUN => 18,
+            WP_SUPERSHOTGUN => 32,
+            WP_CHAINGUN => 49,
+            WP_MISSILE => 57,
+            WP_PLASMA => 74,
+            WP_BFG => 81,
+            WP_CHAINSAW => 67,
+            _ => return None,
+        },
+        PspriteState::Down => match ready_weapon {
+            WP_FIST => 3,
+            WP_PISTOL => 11,
+            WP_SHOTGUN => 19,
+            WP_SUPERSHOTGUN => 33,
+            WP_CHAINGUN => 50,
+            WP_MISSILE => 58,
+            WP_PLASMA => 75,
+            WP_BFG => 82,
+            WP_CHAINSAW => 69,
+            _ => return None,
+        },
+        PspriteState::Up => match ready_weapon {
+            WP_FIST => 4,
+            WP_PISTOL => 12,
+            WP_SHOTGUN => 20,
+            WP_SUPERSHOTGUN => 34,
+            WP_CHAINGUN => 51,
+            WP_MISSILE => 59,
+            WP_PLASMA => 76,
+            WP_BFG => 83,
+            WP_CHAINSAW => 70,
+            _ => return None,
+        },
+        PspriteState::SawReadyB => 68,
+        PspriteState::Punch1 => 5,
+        PspriteState::Punch2 => 6,
+        PspriteState::Punch3 => 7,
+        PspriteState::Punch4 => 8,
+        PspriteState::Punch5 => 9,
+        PspriteState::Pistol1 => 13,
+        PspriteState::Pistol2 => 14,
+        PspriteState::Pistol3 => 15,
+        PspriteState::Pistol4 => 16,
+        PspriteState::Sgun1 => 21,
+        PspriteState::Sgun2 => 22,
+        PspriteState::Sgun3 => 23,
+        PspriteState::Sgun4 => 24,
+        PspriteState::Sgun5 => 25,
+        PspriteState::Sgun6 => 26,
+        PspriteState::Sgun7 => 27,
+        PspriteState::Sgun8 => 28,
+        PspriteState::Sgun9 => 29,
+        PspriteState::DSgun1 => 35,
+        PspriteState::DSgun2 => 36,
+        PspriteState::DSgun3 => 37,
+        PspriteState::DSgun4 => 38,
+        PspriteState::DSgun5 => 39,
+        PspriteState::DSgun6 => 40,
+        PspriteState::DSgun7 => 41,
+        PspriteState::DSgun8 => 42,
+        PspriteState::DSgun9 => 43,
+        PspriteState::DSgun10 => 44,
+        PspriteState::Chain1 => 52,
+        PspriteState::Chain2 => 53,
+        PspriteState::Chain3 => 54,
+        PspriteState::Saw1 => 71,
+        PspriteState::Saw2 => 72,
+        PspriteState::Saw3 => 73,
+        PspriteState::Missile1 => 60,
+        PspriteState::Missile2 => 61,
+        PspriteState::Missile3 => 62,
+        PspriteState::Plasma1 => 77,
+        PspriteState::Plasma2 => 78,
+        PspriteState::Bfg1 => 84,
+        PspriteState::Bfg2 => 85,
+        PspriteState::Bfg3 => 86,
+        PspriteState::Bfg4 => 87,
+        PspriteState::GenericAtk(_) => return None,
+    })
+}
+
+/// Inverse of [`psprite_wire_index`]; rejects indices not canonical for `ready_weapon`.
+pub fn psprite_state_from_wire(index: u32, ready_weapon: usize) -> Option<PspriteState> {
+    if index == 0 {
+        return Some(PspriteState::None);
+    }
+    if index == 68 {
+        return Some(PspriteState::SawReadyB);
+    }
+    // Context-dependent Ready/Down/Up states.
+    for (w, (ready, down, up)) in [
+        (WP_FIST, (2u32, 3u32, 4u32)),
+        (WP_PISTOL, (10, 11, 12)),
+        (WP_SHOTGUN, (18, 19, 20)),
+        (WP_SUPERSHOTGUN, (32, 33, 34)),
+        (WP_CHAINGUN, (49, 50, 51)),
+        (WP_MISSILE, (57, 58, 59)),
+        (WP_PLASMA, (74, 75, 76)),
+        (WP_BFG, (81, 82, 83)),
+        (WP_CHAINSAW, (67, 69, 70)),
+    ] {
+        if index == ready || index == down || index == up {
+            if w != ready_weapon {
+                return None;
+            }
+            return Some(if index == ready {
+                PspriteState::Ready
+            } else if index == down {
+                PspriteState::Down
+            } else {
+                PspriteState::Up
+            });
+        }
+    }
+    Some(match index {
+        5 => PspriteState::Punch1,
+        6 => PspriteState::Punch2,
+        7 => PspriteState::Punch3,
+        8 => PspriteState::Punch4,
+        9 => PspriteState::Punch5,
+        13 => PspriteState::Pistol1,
+        14 => PspriteState::Pistol2,
+        15 => PspriteState::Pistol3,
+        16 => PspriteState::Pistol4,
+        21 => PspriteState::Sgun1,
+        22 => PspriteState::Sgun2,
+        23 => PspriteState::Sgun3,
+        24 => PspriteState::Sgun4,
+        25 => PspriteState::Sgun5,
+        26 => PspriteState::Sgun6,
+        27 => PspriteState::Sgun7,
+        28 => PspriteState::Sgun8,
+        29 => PspriteState::Sgun9,
+        35 => PspriteState::DSgun1,
+        36 => PspriteState::DSgun2,
+        37 => PspriteState::DSgun3,
+        38 => PspriteState::DSgun4,
+        39 => PspriteState::DSgun5,
+        40 => PspriteState::DSgun6,
+        41 => PspriteState::DSgun7,
+        42 => PspriteState::DSgun8,
+        43 => PspriteState::DSgun9,
+        44 => PspriteState::DSgun10,
+        52 => PspriteState::Chain1,
+        53 => PspriteState::Chain2,
+        54 => PspriteState::Chain3,
+        71 => PspriteState::Saw1,
+        72 => PspriteState::Saw2,
+        73 => PspriteState::Saw3,
+        60 => PspriteState::Missile1,
+        61 => PspriteState::Missile2,
+        62 => PspriteState::Missile3,
+        77 => PspriteState::Plasma1,
+        78 => PspriteState::Plasma2,
+        84 => PspriteState::Bfg1,
+        85 => PspriteState::Bfg2,
+        86 => PspriteState::Bfg3,
+        87 => PspriteState::Bfg4,
+        _ => return None,
+    })
+}
+
+/// Canonical Vanilla `states[]` index for the flash psprite (`psprites[ps_flash]`).
+/// `None` maps to 0 (NULL / S_NULL).
+pub fn flash_wire_index(state: FlashState) -> u32 {
+    match state {
+        FlashState::None => 0,
+        FlashState::LightDone => 1,
+        FlashState::PistolFlash => 17,
+        FlashState::SgunFlash1 => 30,
+        FlashState::SgunFlash2 => 31,
+        FlashState::DSgunFlash1 => 47,
+        FlashState::DSgunFlash2 => 48,
+        FlashState::ChainFlash1 => 55,
+        FlashState::ChainFlash2 => 56,
+        FlashState::MissileFlash1 => 63,
+        FlashState::MissileFlash2 => 64,
+        FlashState::MissileFlash3 => 65,
+        FlashState::MissileFlash4 => 66,
+        FlashState::PlasmaFlash1 => 79,
+        FlashState::PlasmaFlash2 => 80,
+        FlashState::BfgFlash1 => 88,
+        FlashState::BfgFlash2 => 89,
+    }
+}
+
+/// Inverse of [`flash_wire_index`]; rejects non-canonical indices.
+pub fn flash_state_from_wire(index: u32) -> Option<FlashState> {
+    Some(match index {
+        0 => FlashState::None,
+        1 => FlashState::LightDone,
+        17 => FlashState::PistolFlash,
+        30 => FlashState::SgunFlash1,
+        31 => FlashState::SgunFlash2,
+        47 => FlashState::DSgunFlash1,
+        48 => FlashState::DSgunFlash2,
+        55 => FlashState::ChainFlash1,
+        56 => FlashState::ChainFlash2,
+        63 => FlashState::MissileFlash1,
+        64 => FlashState::MissileFlash2,
+        65 => FlashState::MissileFlash3,
+        66 => FlashState::MissileFlash4,
+        79 => FlashState::PlasmaFlash1,
+        80 => FlashState::PlasmaFlash2,
+        88 => FlashState::BfgFlash1,
+        89 => FlashState::BfgFlash2,
+        _ => return None,
+    })
 }
 
 /// Vanilla `P_SpawnPlayerMissile` (`doom_og/p_mobj.c:935-987`).

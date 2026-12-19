@@ -78,6 +78,7 @@ pub struct PlayerBody {
     pub strength_tics: i32,
     pub invisibility_tics: i32,
     pub ironfeet_tics: i32,
+    pub allmap_tics: i32,
     pub infrared_tics: i32,
     pub damagecount: i32,
     pub bonuscount: i32,
@@ -86,6 +87,14 @@ pub struct PlayerBody {
     pub armortype: i32,
     pub player_state: PlayerState,
     pub extralight: i32,
+    /// Vanilla `player_t.cheats` bitflags (`CF_NOCLIP=1`, `CF_GODMODE=2`, `CF_NOMOMENTUM=4`).
+    pub cheats: i32,
+    pub fixedcolormap: i32,
+    pub colormap: i32,
+    /// Last effective `ticcmd_t` processed by `P_PlayerThink`.
+    pub cmd: TicCmd,
+    /// Vanilla `player_t.viewz` (`P_CalcHeight`).
+    pub viewz: Fixed,
     pub attacker_pos: Option<(Fixed, Fixed)>,
     pub attacker: Option<crate::things::TargetRef>,
     pub just_attacked: bool,
@@ -152,6 +161,7 @@ impl PlayerBody {
             strength_tics: 0,
             invisibility_tics: 0,
             ironfeet_tics: 0,
+            allmap_tics: 0,
             infrared_tics: 0,
             damagecount: 0,
             bonuscount: 0,
@@ -160,6 +170,11 @@ impl PlayerBody {
             armortype: 0,
             player_state: PlayerState::Live,
             extralight: 0,
+            cheats: 0,
+            fixedcolormap: 0,
+            colormap: 0,
+            cmd: TicCmd::default(),
+            viewz: floorz + VIEWHEIGHT,
             attacker_pos: None,
             attacker: None,
             just_attacked: false,
@@ -237,9 +252,11 @@ impl PlayerBody {
         self.strength_tics = 0;
         self.invisibility_tics = 0;
         self.ironfeet_tics = 0;
+        self.allmap_tics = 0;
         self.infrared_tics = 0;
         self.cards = [false; 6];
         self.extralight = 0;
+        self.fixedcolormap = 0;
         self.damagecount = 0;
         self.bonuscount = 0;
         self.attacker_pos = None;
@@ -519,6 +536,7 @@ impl PlayerBody {
             local_cmd.side_move = 0;
             self.just_attacked = false;
         }
+        self.cmd = local_cmd;
         let cmd = &local_cmd;
 
         if self.player_state == PlayerState::Dead {
@@ -536,6 +554,11 @@ impl PlayerBody {
             }
             self.deltaviewheight = Fixed::ZERO;
             self.bob = Fixed::ZERO;
+            self.viewz = self.z + self.viewheight;
+            let max_viewz = self.ceilingz - Fixed(4 * FRACUNIT);
+            if self.viewz > max_viewz {
+                self.viewz = max_viewz;
+            }
 
             // Vanilla `S_PLAY_DIE1` (10 tics) / `S_PLAY_XDIE1` (5 tics) -> `A_PlayerScream` / `A_XScream`
             if let Some(sfx) = self.pending_death_sfx {
@@ -612,11 +635,21 @@ impl PlayerBody {
         );
         self.bob = if bob > MAXBOB { MAXBOB } else { bob };
 
+        // Vanilla `P_CalcHeight` (`p_user.c`): view bobbing + viewz clamp.
+        let view_angle = ((8192 / 20) * level.level_time) & 8191;
+        let view_bob = Fixed(self.bob.0 / 2).mul(fine_sine((view_angle as u32) << 19));
+        self.viewz = self.z + self.viewheight + view_bob;
+        let max_viewz = self.ceilingz - Fixed(4 * FRACUNIT);
+        if self.viewz > max_viewz {
+            self.viewz = max_viewz;
+        }
+
         let buttons = if (cmd.buttons & BT_SPECIAL) != 0 {
             0
         } else {
             cmd.buttons
         };
+        self.cmd.buttons = buttons;
         handle_weapon_change(self, cmd);
 
         if (buttons & BT_USE) != 0 {
@@ -724,6 +757,23 @@ impl PlayerBody {
         }
         if self.bonuscount > 0 {
             self.bonuscount -= 1;
+        }
+
+        // Vanilla `P_PlayerThink` colormap handling (`p_user.c:357-376`).
+        if self.invulnerability_tics != 0 {
+            if self.invulnerability_tics > 4 * 32 || (self.invulnerability_tics & 8) != 0 {
+                self.fixedcolormap = 32; // INVERSECOLORMAP
+            } else {
+                self.fixedcolormap = 0;
+            }
+        } else if self.infrared_tics != 0 {
+            if self.infrared_tics > 4 * 32 || (self.infrared_tics & 8) != 0 {
+                self.fixedcolormap = 1;
+            } else {
+                self.fixedcolormap = 0;
+            }
+        } else {
+            self.fixedcolormap = 0;
         }
 
         tick_psprites(self, cmd, level, rng);

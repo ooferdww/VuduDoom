@@ -13,6 +13,13 @@ pub use scaler::AspectMode;
 
 use std::fmt;
 
+/// Directory containing the running executable, if the OS can resolve it.
+/// Kept in the platform boundary so game/app code has no direct OS-path leakage.
+pub fn executable_dir() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    exe.parent().map(std::path::Path::to_path_buf)
+}
+
 /// Configuration for opening a native Vudu display window.
 #[derive(Debug, Clone)]
 pub struct WindowConfig {

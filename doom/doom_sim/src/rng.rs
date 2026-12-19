@@ -40,6 +40,12 @@ impl DoomRng {
         self.prnd_index = 0;
     }
 
+    /// Restore the two Vanilla RNG indices without touching transient trace flags.
+    pub fn restore_indices(&mut self, rnd_index: u8, prnd_index: u8) {
+        self.rnd_index = rnd_index;
+        self.prnd_index = prnd_index;
+    }
+
     /// Deterministic play-simulation random (`P_Random`).
     #[inline]
     #[track_caller]

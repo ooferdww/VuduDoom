@@ -1,5 +1,6 @@
 mod config;
 mod render;
+mod save_io;
 mod setup;
 mod sound;
 
@@ -170,7 +171,7 @@ fn load_level_and_player_net(
 
 fn usage() -> ! {
     eprintln!("Usage:");
-    eprintln!("  doom_app <wad_path> -cl <complevel> [-warp <map> | -ep <ep> -warp <map> | -warp <ep> <map>] [-skill <1-5>] [-nomonsters] [-fast] [-respawn] [-file <pwad...>] [-config <path>]");
+    eprintln!("  doom_app <wad_path> -cl <complevel> [-warp <map> | -ep <ep> -warp <map> | -warp <ep> <map>] [-skill <1-5>] [-nomonsters] [-fast] [-respawn] [-loadgame <0-5>] [-file <pwad...>] [-config <path>]");
     eprintln!("  doom_app [wad_path] --setup [-config <path>]");
     eprintln!("  doom_app <wad_path> -cl <complevel> -playdemo <demo_lmp_or_lump> [-skiptic <tic>] [-file <pwad...>] [-config <path>]");
     eprintln!("  doom_app <wad_path> -cl <complevel> -tel_check -tel_demo <dir_or_lmp> [-tel_csv <dir_or_csv>] [-file <pwad...>] [-trace-rng <tic|s:e>] [-trace-sim <tic|s:e>]");
@@ -195,6 +196,7 @@ struct StartParams {
     skill: u8,
     deathmatch: u8,
     level_timer_mins: Option<i32>,
+    loadgame: Option<u8>,
 }
 
 impl Default for StartParams {
@@ -206,6 +208,7 @@ impl Default for StartParams {
             skill: 2, // `sk_medium` (Hurt Me Plenty)
             deathmatch: 0,
             level_timer_mins: None,
+            loadgame: None,
         }
     }
 }
@@ -442,6 +445,108 @@ fn run_interactive_map(
     let mut paused = false;
     let mut app_tic = 0i32;
 
+    // Atomic commit of a fully validated staging load. All fallible load work
+    // happened in `save_io::load_slot`; this point only builds the render map
+    // from the new map lumps and swaps every interactive runtime local at once.
+    macro_rules! commit_loaded_game {
+        ($loaded:expr) => {{
+            let loaded = $loaded;
+            let new_episode = loaded.header.episode;
+            let new_map = loaded.header.map;
+            let new_skill = loaded.header.skill;
+            let new_map_name = format_map_name(mode, new_episode, new_map);
+            let new_rmap = render::viewport::RenderMap::build(
+                &loaded.lumps,
+                stack,
+                &mut atlas,
+                mode,
+                new_episode,
+                new_map,
+            );
+            let restored_level_time = loaded.level.level_time;
+            let restored_game_time = loaded.level.game_time;
+            let restored_fast = loaded.level.fastparm;
+            let restored_respawn = loaded.level.respawnmonsters;
+
+            // --- Commit (infallible) ---
+            rmap = new_rmap;
+            level = loaded.level;
+            body = loaded.body;
+            rng = loaded.rng;
+            episode = new_episode;
+            current_map = new_map;
+            current_skill = new_skill;
+            map_name = new_map_name;
+            level_time = restored_level_time;
+            didsecret = loaded.didsecret;
+            fast = restored_fast;
+            respawn = restored_respawn;
+            nomonsters = cli_nomonsters;
+            // `level.game_time` is assigned `app_tic - 1` after the loop's
+            // pre-increment, so setting `app_tic` to the restored value makes
+            // the next tick's assignment reproduce the loaded `game_time`.
+            app_tic = restored_game_time;
+            demo_playback = false;
+            singledemo = false;
+            paused = false;
+            intermission = None;
+            finale = None;
+            gameaction = GameAction::Nothing;
+            last_exit = ExitKind::Normal;
+            dofrags_accum = 0;
+            usergame = true;
+            gamestate = GameState::Level;
+            wipe_gamestate = None;
+            menu.clear_menus();
+            sbar.start(&body);
+            hud.start();
+            sound.start_level(stack, mode, episode, current_map);
+            mouse_turn_accum = 0.0;
+            mouse_fwd_accum = 0.0;
+        }};
+    }
+
+    // Startup `-loadgame <slot>`: staged load, then atomic commit on success.
+    // Failures (and silent extension refusals) leave the title/startup state
+    // intact. Core/I/O failures show an error message.
+    if let Some(slot) = start.loadgame {
+        match save_io::load_slot(
+            stack,
+            mode,
+            slot,
+            compat,
+            cli_nomonsters,
+            cli_fast,
+            cli_respawn,
+        ) {
+            Ok(loaded) => {
+                commit_loaded_game!(loaded);
+            }
+            Err(failure) => {
+                if !failure.silent {
+                    eprintln!("Load failed: {}", failure.message);
+                    menu.show_message(
+                        format!("{}\n\npress a key.", failure.message),
+                        false,
+                    );
+                }
+                demo_playback = false;
+                singledemo = false;
+                paused = false;
+                nomonsters = cli_nomonsters;
+                fast = cli_fast;
+                respawn = cli_respawn;
+                usergame = false;
+                gamestate = GameState::DemoScreen;
+                gameaction = GameAction::Nothing;
+                intermission = None;
+                finale = None;
+                sound.start_music(stack, sound::title_music(mode));
+                wipe_gamestate = Some(GameState::DemoScreen);
+            }
+        }
+    }
+
     let tic_dur = Duration::from_nanos(1_000_000_000 / 35);
     let mut next_tic = Instant::now();
 
@@ -463,7 +568,15 @@ fn run_interactive_map(
                 continue;
             }
             let was_menu_active = menu.is_active();
-            if let Some(cmd) = menu.handle_key(key, usergame, app_tic) {
+            let netgame = level.netgame || level.deathmatch != 0;
+            let can_play = usergame && !demo_playback;
+            if let Some(cmd) = menu.handle_key(
+                key,
+                can_play,
+                gamestate == GameState::Level,
+                netgame,
+                app_tic,
+            ) {
                 match cmd {
                     render::menu::MenuCommand::NewGame { skill, episode: ep, map } => {
                         // Vanilla `G_CheckDemoStatus`: reset demo flags when leaving demo playback.
@@ -514,6 +627,80 @@ fn run_interactive_map(
                         wipe_gamestate = None;
                         gameaction = GameAction::Nothing;
                     }
+                    render::menu::MenuCommand::SaveGame { slot, description }
+                    | render::menu::MenuCommand::QuickSave { slot, description } => {
+                        if demo_playback || gamestate != GameState::Level || !usergame {
+                            menu.show_message(
+                                "you can't save if you aren't playing!\n\npress a key."
+                                    .to_string(),
+                                false,
+                            );
+                        } else if level.netgame || level.deathmatch != 0 {
+                            menu.show_message(
+                                "you can't save in a network game!\n\npress a key."
+                                    .to_string(),
+                                false,
+                            );
+                        } else {
+                            match save_io::save_slot(
+                                stack,
+                                &level,
+                                &body,
+                                &rng,
+                                slot,
+                                &description,
+                                didsecret,
+                            ) {
+                                Ok(()) => {
+                                    hud.push_message("game saved.", true);
+                                    menu.set_slot_summaries(save_io::read_slot_summaries());
+                                }
+                                Err(failure) => {
+                                    eprintln!("Save failed: {}", failure.message);
+                                    menu.show_message(
+                                        format!("Save failed: {}\n\npress a key.", failure.message),
+                                        false,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    render::menu::MenuCommand::LoadGame { slot }
+                    | render::menu::MenuCommand::QuickLoad { slot } => {
+                        if level.netgame || level.deathmatch != 0 {
+                            menu.show_message(
+                                "you can't do load while in a net game!\n\npress a key."
+                                    .to_string(),
+                                false,
+                            );
+                        } else {
+                            match save_io::load_slot(
+                                stack,
+                                mode,
+                                slot,
+                                compat,
+                                cli_nomonsters,
+                                cli_fast,
+                                cli_respawn,
+                            ) {
+                                Ok(loaded) => {
+                                    commit_loaded_game!(loaded);
+                                    // Discard any other key events queued for this
+                                    // frame so they cannot act on the loaded level.
+                                    break;
+                                }
+                                Err(failure) => {
+                                    if !failure.silent {
+                                        eprintln!("Load failed: {}", failure.message);
+                                        menu.show_message(
+                                            format!("{}\n\npress a key.", failure.message),
+                                            false,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                     render::menu::MenuCommand::EndGame => {
                         demo_playback = false;
                         singledemo = false;
@@ -536,6 +723,9 @@ fn run_interactive_map(
                 }
             } else if !was_menu_active && !menu.is_active() && gamestate == GameState::Level && key == Key::Enter {
                 hud.on_key_enter();
+            }
+            if menu.take_slot_refresh_request() {
+                menu.set_slot_summaries(save_io::read_slot_summaries());
             }
             if let Some((msg, force)) = menu.take_hud_message() {
                 hud.push_message(msg, force);
@@ -1148,6 +1338,7 @@ fn main() {
     let mut respawn = false;
     let mut deathmatch: u8 = 0;
     let mut level_timer_mins: Option<i32> = None;
+    let mut loadgame_slot: Option<u8> = None;
     let mut compat_level: Option<CompatLevel> = None;
     let mut config_path = config::DoomConfig::default_path();
     let mut pwad_files: Vec<String> = Vec::new();
@@ -1296,6 +1487,24 @@ fn main() {
             "-deathmatch" => deathmatch = 1,
             "-altdeath" => deathmatch = 2,
             "-avg" => level_timer_mins = Some(20),
+            "-loadgame" => {
+                if i + 1 < raw_args.len() {
+                    let s = raw_args[i + 1].as_str();
+                    if s.len() == 1 && matches!(s.as_bytes()[0], b'0'..=b'5') {
+                        loadgame_slot = Some(s.as_bytes()[0] - b'0');
+                        i += 1;
+                    } else {
+                        eprintln!(
+                            "-loadgame requires a single slot digit from 0 to 5 (got '{}')",
+                            s
+                        );
+                        usage();
+                    }
+                } else {
+                    eprintln!("-loadgame requires a slot from 0 to 5");
+                    usage();
+                }
+            }
             "-timer" => {
                 if i + 1 < raw_args.len() {
                     if let Ok(m) = raw_args[i + 1].parse::<i32>() {
@@ -1415,6 +1624,7 @@ fn main() {
                 skill,
                 deathmatch,
                 level_timer_mins,
+                loadgame: loadgame_slot,
             },
             nomonsters,
             fast,

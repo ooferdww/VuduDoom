@@ -4,7 +4,6 @@
 //! and `M_SaveDefaults` in the exact `<name>\t\t<value>` / `<name>\t\t"<str>"`
 //! format without interfering with Vudu's native audio subsystem.
 
-use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -148,21 +147,72 @@ impl Default for DoomConfig {
 }
 
 impl DoomConfig {
-    /// Vanilla default config path (`$HOME/.doomrc` on Unix, `default.cfg` on Windows).
+    /// Vudu config path policy:
+    /// - Windows: `default.cfg` next to the executable.
+    /// - Unix: `$HOME/.config/VuduDoom/default.cfg`.
+    /// - Fallback: `default.cfg` in the current directory.
     pub fn default_path() -> PathBuf {
-        #[cfg(unix)]
+        #[cfg(windows)]
         {
-            if let Ok(home) = env::var("HOME") {
+            if let Some(dir) = vudu_platform::executable_dir() {
+                return dir.join("default.cfg");
+            }
+            PathBuf::from("default.cfg")
+        }
+        #[cfg(all(unix, not(windows)))]
+        {
+            if let Ok(home) = std::env::var("HOME") {
                 if !home.is_empty() {
-                    return PathBuf::from(home).join(".doomrc");
+                    return PathBuf::from(home)
+                        .join(".config")
+                        .join("VuduDoom")
+                        .join("default.cfg");
                 }
             }
             PathBuf::from("default.cfg")
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(windows, unix)))]
         {
             PathBuf::from("default.cfg")
         }
+    }
+
+    /// Vudu saves directory policy:
+    /// - Windows: `saves/` next to the executable.
+    /// - Unix: `$HOME/.config/VuduDoom/saves/`.
+    /// - Fallback: `saves/` in the current directory.
+    pub fn saves_dir() -> PathBuf {
+        #[cfg(windows)]
+        {
+            if let Some(dir) = vudu_platform::executable_dir() {
+                return dir.join("saves");
+            }
+            PathBuf::from("saves")
+        }
+        #[cfg(all(unix, not(windows)))]
+        {
+            if let Ok(home) = std::env::var("HOME") {
+                if !home.is_empty() {
+                    return PathBuf::from(home)
+                        .join(".config")
+                        .join("VuduDoom")
+                        .join("saves");
+                }
+            }
+            PathBuf::from("saves")
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            PathBuf::from("saves")
+        }
+    }
+
+    /// Fixed slot path `saves/doomsav{slot}.dsg`; returns `None` for slots outside `0..=5`.
+    pub fn save_slot_path(slot: u8) -> Option<PathBuf> {
+        if slot >= 6 {
+            return None;
+        }
+        Some(Self::saves_dir().join(format!("doomsav{}.dsg", slot)))
     }
 
     /// Vanilla `M_LoadDefaults`: start from defaults, then override any keys present in `path`.

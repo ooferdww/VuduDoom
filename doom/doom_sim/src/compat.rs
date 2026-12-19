@@ -77,6 +77,17 @@ impl CompatFlags {
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
+
+    /// Raw bitset value for exact savegame/extension persistence.
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Rebuild a bitset from persisted raw bits. Callers must validate against
+    /// a known base map/compat level before using it for simulation decisions.
+    pub const fn from_bits(bits: u32) -> Self {
+        Self(bits)
+    }
 }
 
 /// Ultimate Doom (cl3) baseline flag set.

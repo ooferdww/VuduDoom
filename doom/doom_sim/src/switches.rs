@@ -143,6 +143,15 @@ pub fn change_switch_texture(level: &mut Level, line_idx: usize, use_again: bool
         }
     }
     if changed {
+        // Keep the full SideDef storage in sync with the runtime front-line fields.
+        let line = level.lines[line_idx];
+        if line.sidenum[0] >= 0 {
+            if let Some(side) = level.sides.get_mut(line.sidenum[0] as usize) {
+                side.top_tex = line.front_top_tex;
+                side.bottom_tex = line.front_bot_tex;
+                side.mid_tex = line.front_mid_tex;
+            }
+        }
         let sfx = if level.exit_requested.is_some() {
             crate::sound::SfxId::Swtchx
         } else {
@@ -164,13 +173,27 @@ pub fn tick_buttons(level: &mut Level) {
         level.buttons[i].timer -= 1;
         if level.buttons[i].timer <= 0 {
             let btn = level.buttons.swap_remove(i);
-            if let Some(line) = level.lines.get_mut(btn.line) {
+            let restored = if let Some(line) = level.lines.get_mut(btn.line) {
                 match btn.where_tex {
                     SwitchWhere::Top => line.front_top_tex = btn.orig_tex,
                     SwitchWhere::Middle => line.front_mid_tex = btn.orig_tex,
                     SwitchWhere::Bottom => line.front_bot_tex = btn.orig_tex,
                 }
-                let front_sec = line.front_sector;
+                Some((line.sidenum[0], line.front_sector))
+            } else {
+                None
+            };
+            if let Some((sidenum0, front_sec)) = restored {
+                if sidenum0 >= 0 {
+                    if let (Some(line), Some(side)) = (
+                        level.lines.get(btn.line),
+                        level.sides.get_mut(sidenum0 as usize),
+                    ) {
+                        side.top_tex = line.front_top_tex;
+                        side.bottom_tex = line.front_bot_tex;
+                        side.mid_tex = line.front_mid_tex;
+                    }
+                }
                 let origin = front_sec
                     .map(|s| level.sector_sound_origin(s))
                     .unwrap_or(crate::sound::SoundOrigin::Global);

@@ -12,6 +12,8 @@ pub mod lights;
 pub mod mobj;
 pub mod player;
 pub mod rng;
+pub mod savegame;
+mod savegame_tables;
 pub mod sight;
 pub mod sound;
 pub mod specials;

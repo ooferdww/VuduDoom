@@ -50,6 +50,8 @@ pub struct Sector {
     pub special: i16,
     pub tag: i16,
     pub floor_pic: [u8; 8],
+    /// Actual ceiling flat name (Vanilla `sector_t.ceilingpic` identity).
+    pub ceiling_pic: [u8; 8],
     pub ceiling_is_sky: bool,
     pub has_special_data: bool,
     pub lines: Vec<usize>,
@@ -77,6 +79,9 @@ pub enum ThinkerRef {
 pub struct SideDef {
     pub texture_offset: Fixed,
     pub row_offset: Fixed,
+    pub top_tex: [u8; 8],
+    pub bottom_tex: [u8; 8],
+    pub mid_tex: [u8; 8],
     pub sector: usize,
 }
 
@@ -96,7 +101,11 @@ pub struct LineDef {
     pub front_top_tex: [u8; 8],
     pub front_mid_tex: [u8; 8],
     pub front_bot_tex: [u8; 8],
+    pub back_top_tex: [u8; 8],
+    pub back_mid_tex: [u8; 8],
     pub back_bot_tex: [u8; 8],
+    /// Vanilla `linedef_t.sidenum[2]` (`-1` = absent side).
+    pub sidenum: [i16; 2],
     pub valid_count: u32,
 }
 
@@ -435,6 +444,7 @@ impl Level {
                 special: s.special,
                 tag: s.tag,
                 floor_pic: s.floor_pic,
+                ceiling_pic: s.ceiling_pic,
                 ceiling_is_sky: s.ceiling_pic.starts_with(b"F_SKY1"),
                 has_special_data: false,
                 lines: Vec::new(),
@@ -454,6 +464,9 @@ impl Level {
                 SideDef {
                     texture_offset: Fixed::from_int(s.texture_offset as i32),
                     row_offset: Fixed::from_int(s.row_offset as i32),
+                    top_tex: s.top_texture,
+                    bottom_tex: s.bottom_texture,
+                    mid_tex: s.mid_texture,
                     sector,
                 }
             })
@@ -512,14 +525,14 @@ impl Level {
             } else {
                 ([0; 8], [0; 8], [0; 8])
             };
-            let back_bot_tex = if mld.sidenum[1] >= 0 {
+            let (back_top_tex, back_mid_tex, back_bot_tex) = if mld.sidenum[1] >= 0 {
                 lumps
                     .sidedefs
                     .get(mld.sidenum[1] as usize)
-                    .map(|sd| sd.bottom_texture)
-                    .unwrap_or([0; 8])
+                    .map(|sd| (sd.top_texture, sd.mid_texture, sd.bottom_texture))
+                    .unwrap_or(([0; 8], [0; 8], [0; 8]))
             } else {
-                [0; 8]
+                ([0; 8], [0; 8], [0; 8])
             };
 
             lines.push(LineDef {
@@ -537,7 +550,10 @@ impl Level {
                 front_top_tex,
                 front_mid_tex,
                 front_bot_tex,
+                back_top_tex,
+                back_mid_tex,
                 back_bot_tex,
+                sidenum: mld.sidenum,
                 valid_count: 0,
             });
         }
