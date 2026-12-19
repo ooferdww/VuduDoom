@@ -331,9 +331,9 @@ pub fn load_slot(
     mode: GameMode,
     slot: u8,
     compat: CompatFlags,
-    cli_nomonsters: bool,
-    cli_fast: bool,
-    cli_respawn: bool,
+    raw_nomonsters: bool,
+    raw_fast: bool,
+    raw_respawn: bool,
 ) -> Result<LoadedGame, LoadFailure> {
     let Some(path) = DoomConfig::save_slot_path(slot) else {
         return Err(LoadFailure::visible(format!(
@@ -347,9 +347,9 @@ pub fn load_slot(
         slot,
         &path,
         compat,
-        cli_nomonsters,
-        cli_fast,
-        cli_respawn,
+        raw_nomonsters,
+        raw_fast,
+        raw_respawn,
     )
 }
 
@@ -360,9 +360,9 @@ fn load_slot_from_path(
     slot: u8,
     path: &std::path::Path,
     compat: CompatFlags,
-    cli_nomonsters: bool,
-    cli_fast: bool,
-    cli_respawn: bool,
+    raw_nomonsters: bool,
+    raw_fast: bool,
+    raw_respawn: bool,
 ) -> Result<LoadedGame, LoadFailure> {
     let data = read_bounded(path, slot)?;
 
@@ -390,7 +390,7 @@ fn load_slot_from_path(
     let mut staging_level = Level::from_map_lumps_with_netgame(
         &lumps,
         header.skill,
-        cli_nomonsters,
+        raw_nomonsters,
         NetGameConfig::default(),
         compat,
         &mut staging_rng,
@@ -404,8 +404,8 @@ fn load_slot_from_path(
     staging_level.episode = header.episode;
     staging_level.map = header.map;
     staging_level.is_commercial = mode == GameMode::Commercial;
-    staging_level.fastparm = cli_fast || header.skill == 4;
-    staging_level.respawnmonsters = cli_respawn || header.skill == 4;
+    staging_level.fastparm = raw_fast || header.skill == 4;
+    staging_level.respawnmonsters = raw_respawn || header.skill == 4;
     staging_level.load_texture_heights(stack);
 
     let (sx, sy, sangle) = crate::find_player_start(&lumps, 1);

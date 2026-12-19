@@ -1,5 +1,6 @@
 mod cheats;
 mod config;
+mod demo_io;
 mod render;
 mod save_io;
 mod setup;
@@ -13,7 +14,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use doom_sim::compat::{CompatFlags, CompatLevel};
-use doom_sim::demo::{TicCmd, VanillaDemo};
+use doom_sim::demo::{
+    DemoHeader, DemoRecorder, TicCmd, VanillaDemo, DEFAULT_MAX_DEMO_SIZE, DEMO_HEADER_SIZE,
+    VANILLA_V19_DEMO_VERSION,
+};
 use doom_sim::fixed::Fixed;
 use doom_sim::intermission::{
     needs_commercial_finale, ExitKind, Finale, GameAction, GameMode, GameState, Intermission,
@@ -144,6 +148,8 @@ fn load_level_and_player_net(
     level.episode = episode;
     level.map = map;
     level.is_commercial = mode == GameMode::Commercial;
+    // `fast`/`respawn` are raw CLI/demo flags. The Level fields are Vanilla's
+    // effective flags: Nightmare infers both without setting the raw header bytes.
     level.fastparm = fast || skill == 4;
     level.respawnmonsters = respawn || skill == 4;
     level.load_texture_heights(stack);
@@ -172,11 +178,25 @@ fn load_level_and_player_net(
 
 fn usage() -> ! {
     eprintln!("Usage:");
-    eprintln!("  doom_app <wad_path> -cl <complevel> [-warp <map> | -ep <ep> -warp <map> | -warp <ep> <map>] [-skill <1-5>] [-nomonsters] [-fast] [-respawn] [-loadgame <0-5>] [-file <pwad...>] [-config <path>]");
+    eprintln!("  doom_app <wad_path> -cl <complevel> [-warp <map> | -ep <ep> | -episode <ep> -warp <map> | -warp <ep> <map>] [-skill <1-5>] [-nomonsters] [-fast] [-respawn] [-loadgame <0-5>] [-record <name> [-maxdemo <KB>]] [-file <pwad...>] [-config <path>]");
+    eprintln!("    -record is single-player only; documented recording/playback complevels are -cl 2, 3, 4 (DSDA -complevel N).");
+    eprintln!("    -record writes <name>.lmp in the current directory; replay with the same -cl (.lmp files do not store compat).");
     eprintln!("  doom_app [wad_path] --setup [-config <path>]");
     eprintln!("  doom_app <wad_path> -cl <complevel> -playdemo <demo_lmp_or_lump> [-skiptic <tic>] [-file <pwad...>] [-config <path>]");
     eprintln!("  doom_app <wad_path> -cl <complevel> -tel_check -tel_demo <dir_or_lmp> [-tel_csv <dir_or_csv>] [-file <pwad...>] [-trace-rng <tic|s:e>] [-trace-sim <tic|s:e>]");
     process::exit(2);
+}
+
+/// Parses `-maxdemo <KB>` into a byte limit (Vanilla multiplies the KB value by 1024).
+fn parse_maxdemo_bytes(s: &str) -> Option<usize> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let kb = s.parse::<usize>().ok()?;
+    if kb == 0 {
+        return None;
+    }
+    kb.checked_mul(1024)
 }
 
 /// Parses a 1- or 2-digit positive integer (e.g. "6", "06", "15", "32").
@@ -212,6 +232,68 @@ impl Default for StartParams {
             loadgame: None,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecordParams {
+    name: String,
+    max_size: usize,
+}
+
+/// Capture the 13-byte v1.9 demo header from the resolved start state.
+///
+/// `raw_*` are the CLI/demo globals, not effective `Level::fastparm` /
+/// `Level::respawnmonsters` (which include Nightmare inference).
+#[allow(clippy::too_many_arguments)]
+fn build_demo_header(
+    skill: u8,
+    episode: u8,
+    map: u8,
+    deathmatch: u8,
+    raw_respawn: bool,
+    raw_fast: bool,
+    raw_nomonsters: bool,
+    console_player: usize,
+    player_in_game: [bool; 4],
+) -> DemoHeader {
+    DemoHeader {
+        version: VANILLA_V19_DEMO_VERSION,
+        skill,
+        episode,
+        map,
+        deathmatch,
+        respawn: raw_respawn,
+        fast: raw_fast,
+        nomonsters: raw_nomonsters,
+        console_player: console_player
+            .min(doom_sim::player::MAXPLAYERS - 1) as u8,
+        player_in_game,
+        longtics: false,
+    }
+}
+
+/// App-side menu state changes are not encoded in demo tics, so while recording
+/// only quitting (which finalizes the file cleanly) is permitted.
+fn recording_blocks_menu_command(cmd: &render::menu::MenuCommand, recording: bool) -> bool {
+    recording && !matches!(cmd, render::menu::MenuCommand::Quit)
+}
+
+/// Interactive single-player ticks (Level, Intermission, Finale/ending, cast,
+/// and pending screen transitions) are paused while the pause menu is active.
+/// Demo playback keeps running behind the menu (`demoplayback` exception).
+fn menu_pauses_interactive_tick(menu_active: bool, demo_playback: bool) -> bool {
+    menu_active && !demo_playback
+}
+
+/// While the live pause menu is active during recording on any screen, no
+/// demo tic is written and the game tic counter does not advance; playback is
+/// unaffected.
+fn skips_demo_tic_for_playing_menu(
+    recording: bool,
+    menu_active: bool,
+    demo_playback: bool,
+) -> bool {
+    recording && menu_pauses_interactive_tick(menu_active, demo_playback)
 }
 
 fn load_playdemo_bytes(stack: &WadStack, name: &str) -> Vec<u8> {
@@ -300,11 +382,19 @@ fn run_interactive_map(
     cli_fast: bool,
     cli_respawn: bool,
     playdemo: Option<VanillaDemo>,
+    record: Option<RecordParams>,
     skiptic: usize,
     cfg: &mut config::DoomConfig,
     config_path: &std::path::Path,
     compat: CompatFlags,
 ) {
+    // Demo recording is single-player interactive only; `-playdemo` conflict is
+    // rejected by CLI parsing as well.
+    debug_assert!(record.is_none() || playdemo.is_none());
+    if let Some(rec) = record.as_ref() {
+        debug_assert!(!rec.name.is_empty());
+        debug_assert!(rec.max_size >= DEMO_HEADER_SIZE + 1);
+    }
     let mode = if stack.find_lump("MAP01").is_some() {
         GameMode::Commercial
     } else {
@@ -556,8 +646,6 @@ fn run_interactive_map(
             );
             let restored_level_time = loaded.level.level_time;
             let restored_game_time = loaded.level.game_time;
-            let restored_fast = loaded.level.fastparm;
-            let restored_respawn = loaded.level.respawnmonsters;
 
             // --- Commit (infallible) ---
             rmap = new_rmap;
@@ -570,9 +658,10 @@ fn run_interactive_map(
             map_name = new_map_name;
             level_time = restored_level_time;
             didsecret = loaded.didsecret;
-            fast = restored_fast;
-            respawn = restored_respawn;
-            nomonsters = cli_nomonsters;
+            // Loading a save does not change the raw CLI/demo flags. The
+            // loaded level keeps its saved effective `fastparm`/
+            // `respawnmonsters`; do not copy those effective values back into
+            // the raw globals used for the demo header.
             // `level.game_time` is assigned `app_tic - 1` after the loop's
             // pre-increment, so setting `app_tic` to the restored value makes
             // the next tick's assignment reproduce the loaded `game_time`.
@@ -608,9 +697,9 @@ fn run_interactive_map(
             mode,
             slot,
             compat,
-            cli_nomonsters,
-            cli_fast,
-            cli_respawn,
+            nomonsters,
+            fast,
+            respawn,
         ) {
             Ok(loaded) => {
                 commit_loaded_game!(loaded);
@@ -640,6 +729,54 @@ fn run_interactive_map(
         }
     }
 
+    // `G_BeginRecording`: capture the header once from the resolved startup
+    // state and raw flags; it stays immutable across all later transitions.
+    let (record_name, mut recorder) = match record {
+        Some(rec) => {
+            let header = build_demo_header(
+                current_skill,
+                episode,
+                current_map,
+                level.deathmatch,
+                respawn,
+                fast,
+                nomonsters,
+                level.consoleplayer,
+                level.playeringame,
+            );
+            let recorder = match DemoRecorder::new(header, rec.max_size) {
+                Some(r) => Some(r),
+                None => {
+                    eprintln!(
+                        "Failed to start demo recording '{}': buffer size {} is too small",
+                        rec.name, rec.max_size
+                    );
+                    None
+                }
+            };
+            (Some(rec.name), recorder)
+        }
+        None => (None, None),
+    };
+    // Cheats/menu state changes stay disabled for the whole `-record` session,
+    // including after the recording is finalized by `q` or buffer-full while the
+    // game remains open (Vudu continues play instead of Vanilla's `I_Error` exit).
+    let recording_session = record_name.is_some();
+
+    // `G_CheckDemoStatus` (recording branch): append `0x80`, write `<name>.lmp`
+    // in CWD, and report success/failure. Taking the recorder prevents
+    // double-finalization from multiple stop paths.
+    macro_rules! finalize_recording {
+        () => {{
+            if let (Some(mut rec), Some(name)) = (recorder.take(), record_name.as_deref()) {
+                match demo_io::finalize_recording(&mut rec, name) {
+                    Ok(path) => println!("Demo {} recorded", path.display()),
+                    Err(message) => eprintln!("{}", message),
+                }
+            }
+        }};
+    }
+
     let tic_dur = Duration::from_nanos(1_000_000_000 / 35);
     let mut next_tic = Instant::now();
 
@@ -648,6 +785,11 @@ fn run_interactive_map(
         if !window.is_open() {
             break;
         }
+        // Vanilla `G_WriteDemoTiccmd` (`g_game.c:1508-1509`): `q` stops recording.
+        if recorder.is_some() && window.is_key_down(Key::Char('q')) {
+            finalize_recording!();
+        }
+        let prev_app_tic = app_tic;
         app_tic = app_tic.wrapping_add(1);
 
         // Vanilla AM_Responder clears pan/zoom state on key-up events; emulate that
@@ -712,8 +854,11 @@ fn run_interactive_map(
                     };
                     // Vanilla `G_Responder` calls `ST_Responder` before `AM_Responder`
                     // for `GS_LEVEL` key events; cheats are app-side and gated off in
-                    // demos / network / menu-excluded modes by their masks.
-                    if can_play {
+                    // demos / network / menu-excluded modes by their masks. While
+                    // recording, cheats/idclev are disabled because their state
+                    // changes are not encoded in the tic stream.
+                    let cheat_input_allowed = can_play && !recording_session;
+                    if cheat_input_allowed {
                         if let Some(byte) = cheats::key_to_doom_byte(key) {
                             if let Some(outcome) =
                                 cheat_system.handle_key(byte, &cheat_ctx, &mut body)
@@ -736,7 +881,8 @@ fn run_interactive_map(
                             }
                         }
                     }
-                    let iddt_allowed = can_play && cheat_ctx.allows(cheats::IDDT_MASK);
+                    let iddt_allowed =
+                        cheat_input_allowed && cheat_ctx.allows(cheats::IDDT_MASK);
                     automap_handled = automap.handle_keydown(
                         key,
                         episode,
@@ -759,15 +905,24 @@ fn run_interactive_map(
                     netgame,
                     app_tic,
                 ) {
+                    if recording_blocks_menu_command(&cmd, recording_session) {
+                        menu.show_message(
+                            "you can't do that while recording a demo!\n\npress a key."
+                                .to_string(),
+                            false,
+                        );
+                    } else {
                     match cmd {
                     render::menu::MenuCommand::NewGame { skill, episode: ep, map } => {
                         // Vanilla `G_CheckDemoStatus`: reset demo flags when leaving demo playback.
                         demo_playback = false;
                         singledemo = false;
                         paused = false;
-                        nomonsters = cli_nomonsters;
-                        fast = cli_fast;
-                        respawn = cli_respawn;
+                        // Vanilla `G_DoNewGame` clears raw gameplay flags before
+                        // `G_InitNew`; they do not fall back to CLI values.
+                        nomonsters = false;
+                        fast = false;
+                        respawn = false;
                         current_skill = skill;
                         episode = ep;
                         current_map = map;
@@ -864,9 +1019,9 @@ fn run_interactive_map(
                                 mode,
                                 slot,
                                 compat,
-                                cli_nomonsters,
-                                cli_fast,
-                                cli_respawn,
+                                nomonsters,
+                                fast,
+                                respawn,
                             ) {
                                 Ok(loaded) => {
                                     commit_loaded_game!(loaded);
@@ -906,7 +1061,8 @@ fn run_interactive_map(
                         quit_requested = true;
                         break;
                     }
-                }
+                    }
+                    }
                 } else if !was_menu_active
                     && !menu.is_active()
                     && gamestate == GameState::Level
@@ -921,6 +1077,20 @@ fn run_interactive_map(
             if let Some((msg, force)) = menu.take_hud_message() {
                 hud.push_message(msg, force);
             }
+        }
+        // Vanilla menu behavior audited during demo recording: while the menu
+        // is active the game is paused and no demo tics are written; recording
+        // resumes normally when the menu closes. Restore `app_tic` so the
+        // recorded tic stream and `level.game_time` stay aligned across the
+        // skipped menu interval.
+        let menu_pauses_tick = menu_pauses_interactive_tick(menu.is_active(), demo_playback);
+        let skip_recorded_menu_tic = skips_demo_tic_for_playing_menu(
+            recorder.is_some(),
+            menu.is_active(),
+            demo_playback,
+        );
+        if skip_recorded_menu_tic {
+            app_tic = prev_app_tic;
         }
         if quit_requested {
             break;
@@ -982,8 +1152,10 @@ fn run_interactive_map(
             level_time = 0;
         }
 
-        // Process pending GameAction at start of tic (`G_Ticker`).
-        while gameaction != GameAction::Nothing {
+        // Process pending GameAction at start of tic (`G_Ticker`), except while
+        // the pause menu holds the interactive game frozen (including
+        // intermission/finale transitions).
+        while !menu_pauses_tick && gameaction != GameAction::Nothing {
             match gameaction {
                 GameAction::Completed => {
                     gameaction = GameAction::Nothing;
@@ -1293,10 +1465,30 @@ fn run_interactive_map(
             cmd.buttons = 0;
         }
 
+        // Record one command per interactive game tic across all game states
+        // (Level/Intermission/Finale and paused/rebirth tics), except while the
+        // menu is active (game paused, no demo tic written). `write_tic` writes
+        // the 4-byte short-tic record and replaces `cmd` with Vanilla's
+        // `G_ReadDemoTiccmd` quantization; the quantized command is what the
+        // simulation below executes for this tic. `run_demo_check` and
+        // `demo_playback` never reach this recording path.
+        if !demo_playback && !skip_recorded_menu_tic {
+            let recorded = match recorder.as_mut() {
+                Some(rec) => rec.write_tic(&mut cmd),
+                None => true,
+            };
+            if !recorded {
+                // Buffer full: `write_tic` already appended the end marker and
+                // left this tic's command unquantized; finalize the file now.
+                finalize_recording!();
+            }
+        }
+
         // Vanilla `P_Ticker` (`p_tick.c:139-145`): pause single-player simulation while menu
-        // is active, EXCEPT during `demoplayback` (demo keeps running behind the menu).
+        // is active on every interactive screen (Level, Intermission, Finale/ending, cast),
+        // EXCEPT during `demoplayback` (demo keeps running behind the menu).
         level.game_time = app_tic.wrapping_sub(1);
-        if !menu.is_active() || demo_playback {
+        if !menu_pauses_tick {
             match gamestate {
                 GameState::Level => {
                     if !paused {
@@ -1599,6 +1791,10 @@ fn run_interactive_map(
 
     }
 
+    // Clean quit/window close finalizes any still-active recording (usability
+    // deviation from Vanilla `I_Quit`, which does not flush demo recordings).
+    finalize_recording!();
+
     // Sync in-game menu settings back to `DoomConfig` and persist (`M_SaveDefaults`).
     cfg.screenblocks = menu.screen_size as i32 + 3;
     cfg.detaillevel = menu.detail_level as i32;
@@ -1629,6 +1825,8 @@ fn main() {
     let mut deathmatch: u8 = 0;
     let mut level_timer_mins: Option<i32> = None;
     let mut loadgame_slot: Option<u8> = None;
+    let mut record_arg: Option<String> = None;
+    let mut maxdemo_bytes: Option<usize> = None;
     let mut compat_level: Option<CompatLevel> = None;
     let mut config_path = config::DoomConfig::default_path();
     let mut pwad_files: Vec<String> = Vec::new();
@@ -1658,17 +1856,18 @@ fn main() {
                     usage();
                 }
             }
-            "-ep" => {
+            "-ep" | "-episode" => {
+                let flag = if raw_args[i] == "-episode" { "-episode" } else { "-ep" };
                 if i + 1 < raw_args.len() {
                     if let Some(ep) = parse_two_digit_pos(&raw_args[i + 1]) {
                         ep_arg = Some(ep);
                         i += 1;
                     } else {
-                        eprintln!("-ep requires a 1-2 digit positive integer (got '{}')", raw_args[i + 1]);
+                        eprintln!("{} requires a 1-2 digit positive integer (got '{}')", flag, raw_args[i + 1]);
                         usage();
                     }
                 } else {
-                    eprintln!("-ep requires an episode number");
+                    eprintln!("{} requires an episode number", flag);
                     usage();
                 }
             }
@@ -1714,6 +1913,41 @@ fn main() {
                     i += 1;
                 } else {
                     eprintln!("-playdemo requires a demo path or lump name");
+                    usage();
+                }
+            }
+            "-record" => {
+                if i + 1 < raw_args.len() {
+                    let name = &raw_args[i + 1];
+                    if name.is_empty() {
+                        eprintln!("-record requires a non-empty demo name");
+                        usage();
+                    }
+                    record_arg = Some(name.clone());
+                    i += 1;
+                } else {
+                    eprintln!("-record requires a demo name");
+                    usage();
+                }
+            }
+            "-maxdemo" => {
+                if i + 1 < raw_args.len() {
+                    let s = raw_args[i + 1].as_str();
+                    match parse_maxdemo_bytes(s) {
+                        Some(bytes) => {
+                            maxdemo_bytes = Some(bytes);
+                            i += 1;
+                        }
+                        None => {
+                            eprintln!(
+                                "-maxdemo requires a positive integer size in KB (got '{}')",
+                                s
+                            );
+                            usage();
+                        }
+                    }
+                } else {
+                    eprintln!("-maxdemo requires a size in KB");
                     usage();
                 }
             }
@@ -1830,6 +2064,25 @@ fn main() {
     };
     let compat_flags = compat_level.flags();
 
+    if record_arg.is_some() {
+        if playdemo_arg.is_some() {
+            eprintln!("-record cannot be combined with -playdemo");
+            usage();
+        }
+        if tel_check {
+            eprintln!("-record cannot be combined with -tel_check");
+            usage();
+        }
+        if loadgame_slot.is_some() {
+            eprintln!("-record cannot be combined with -loadgame");
+            usage();
+        }
+        if deathmatch != 0 {
+            eprintln!("-record is single-player only and cannot be combined with -deathmatch or -altdeath");
+            usage();
+        }
+    }
+
     if !tel_check && (trace_rng.is_some() || trace_sim.is_some()) {
         eprintln!("Note: -trace-rng and -trace-sim are only active in -tel_check mode; ignoring.");
         trace_rng = None;
@@ -1863,6 +2116,7 @@ fn main() {
             fast,
             respawn,
             Some(demo),
+            None,
             skiptic,
             &mut cfg,
             &config_path,
@@ -1882,7 +2136,10 @@ fn main() {
             GameMode::Doom1
         };
 
-        let autostart = ep_arg.is_some() || warp_args.is_some() || skill_arg.is_some();
+        let autostart = ep_arg.is_some()
+            || warp_args.is_some()
+            || skill_arg.is_some()
+            || record_arg.is_some();
         let skill = skill_arg.unwrap_or(2);
         let (episode, map) = match mode {
             GameMode::Commercial => {
@@ -1905,6 +2162,10 @@ fn main() {
                 (ep.clamp(1, max_ep), m.clamp(1, 9))
             }
         };
+        let record = record_arg.map(|name| RecordParams {
+            name,
+            max_size: maxdemo_bytes.unwrap_or(DEFAULT_MAX_DEMO_SIZE),
+        });
 
         run_interactive_map(
             &stack,
@@ -1922,6 +2183,7 @@ fn main() {
             fast,
             respawn,
             None,
+            record,
             0,
             &mut cfg,
             &config_path,
@@ -2563,5 +2825,166 @@ fn run_batch_csv_check(
 
     if !failed.is_empty() || !errors.is_empty() {
         process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maxdemo_parses_positive_kb_and_multiplies_by_1024() {
+        assert_eq!(parse_maxdemo_bytes("1"), Some(1024));
+        assert_eq!(parse_maxdemo_bytes("002"), Some(2048));
+        assert_eq!(parse_maxdemo_bytes("128"), Some(0x20000));
+    }
+
+    #[test]
+    fn maxdemo_rejects_zero_invalid_and_overflow() {
+        for bad in ["", "0", "-1", "+1", "1k", "abc", " 1", "1 "] {
+            assert_eq!(parse_maxdemo_bytes(bad), None, "input {:?}", bad);
+        }
+        let overflow = format!("{}", usize::MAX);
+        assert_eq!(parse_maxdemo_bytes(&overflow), None);
+        assert_eq!(
+            parse_maxdemo_bytes("999999999999999999999999999999999999"),
+            None
+        );
+    }
+
+    #[test]
+    fn recording_header_encodes_raw_flags_for_all_combinations() {
+        for bits in 0..8u8 {
+            let raw_respawn = bits & 1 != 0;
+            let raw_fast = bits & 2 != 0;
+            let raw_nomonsters = bits & 4 != 0;
+            // Nightmare skill must not infer the raw header bytes 5/6.
+            let header = build_demo_header(
+                4,
+                2,
+                5,
+                0,
+                raw_respawn,
+                raw_fast,
+                raw_nomonsters,
+                0,
+                [true, false, false, false],
+            );
+            let mut recorder = DemoRecorder::new(header, DEFAULT_MAX_DEMO_SIZE).unwrap();
+            let bytes = recorder.finish().to_vec();
+            assert_eq!(bytes.len(), DEMO_HEADER_SIZE + 1);
+            assert_eq!(bytes[bytes.len() - 1], 0x80);
+            assert_eq!(
+                &bytes[5..8],
+                &[
+                    u8::from(raw_respawn),
+                    u8::from(raw_fast),
+                    u8::from(raw_nomonsters),
+                ]
+            );
+
+            let demo = VanillaDemo::parse(&bytes).unwrap();
+            assert_eq!(demo.header.version, 109);
+            assert_eq!(demo.header.skill, 4);
+            assert_eq!(demo.header.episode, 2);
+            assert_eq!(demo.header.map, 5);
+            assert_eq!(demo.header.deathmatch, 0);
+            assert_eq!(demo.header.respawn, raw_respawn);
+            assert_eq!(demo.header.fast, raw_fast);
+            assert_eq!(demo.header.nomonsters, raw_nomonsters);
+            assert_eq!(demo.header.console_player, 0);
+            assert_eq!(demo.header.player_in_game, [true, false, false, false]);
+            assert!(!demo.header.longtics);
+        }
+    }
+
+    #[test]
+    fn recording_header_encodes_resolved_skills_maps_and_singleplayer_slots() {
+        for skill in 0..=4u8 {
+            for (episode, map) in [(1u8, 1u8), (1, 2), (2, 3), (4, 9)] {
+                let header = build_demo_header(
+                    skill,
+                    episode,
+                    map,
+                    0,
+                    false,
+                    false,
+                    false,
+                    0,
+                    [true, false, false, false],
+                );
+                let bytes = header.encode_v19();
+                assert_eq!(
+                    bytes,
+                    [
+                        109,
+                        skill,
+                        episode,
+                        map,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        1,
+                        0,
+                        0,
+                        0,
+                    ]
+                );
+                let demo = VanillaDemo::parse(&bytes).unwrap();
+                assert_eq!(demo.header.skill, skill);
+                assert_eq!(demo.header.episode, episode);
+                assert_eq!(demo.header.map, map);
+                assert_eq!(demo.header.deathmatch, 0);
+                assert!(!demo.header.respawn);
+                assert!(!demo.header.fast);
+                assert!(!demo.header.nomonsters);
+                assert_eq!(demo.header.player_in_game, [true, false, false, false]);
+            }
+        }
+    }
+
+    #[test]
+    fn recording_gates_menu_state_changes_but_allows_quit() {
+        let blocked = [
+            render::menu::MenuCommand::NewGame {
+                skill: 2,
+                episode: 1,
+                map: 1,
+            },
+            render::menu::MenuCommand::LoadGame { slot: 0 },
+            render::menu::MenuCommand::SaveGame {
+                slot: 0,
+                description: "slot".to_string(),
+            },
+            render::menu::MenuCommand::QuickSave {
+                slot: 0,
+                description: "quick".to_string(),
+            },
+            render::menu::MenuCommand::QuickLoad { slot: 0 },
+            render::menu::MenuCommand::EndGame,
+        ];
+        for cmd in &blocked {
+            assert!(recording_blocks_menu_command(cmd, true));
+            assert!(!recording_blocks_menu_command(cmd, false));
+        }
+        assert!(!recording_blocks_menu_command(
+            &render::menu::MenuCommand::Quit,
+            true
+        ));
+    }
+
+    #[test]
+    fn recorded_menu_tic_is_skipped_only_for_live_recording_menu() {
+        assert!(skips_demo_tic_for_playing_menu(true, true, false));
+        assert!(!skips_demo_tic_for_playing_menu(true, false, false));
+        assert!(!skips_demo_tic_for_playing_menu(true, true, true));
+        assert!(!skips_demo_tic_for_playing_menu(false, true, false));
+        // The same pause guard is used by the Level/Intermission/Finale
+        // match and pending GameAction transitions, so every screen pauses.
+        assert!(menu_pauses_interactive_tick(true, false));
+        assert!(!menu_pauses_interactive_tick(false, false));
+        assert!(!menu_pauses_interactive_tick(true, true));
     }
 }
