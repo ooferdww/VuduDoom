@@ -334,7 +334,14 @@ impl HudMessenger {
 
     /// `HUlib_drawTextLine`: uppercase each character, draw `!`..`_` patches, advance 4px
     /// for spaces/other characters, and clip at `VIRTUAL_WIDTH`.
-    fn draw_text_line(&self, fb: &mut Framebuffer, mut x: i32, y: i32, text: &str) {
+    fn draw_text_line(
+        &self,
+        fb: &mut Framebuffer,
+        pal_u32: &[u32; 256],
+        mut x: i32,
+        y: i32,
+        text: &str,
+    ) {
         for ch in text.bytes() {
             let c = ch.to_ascii_uppercase();
             if c != b' ' && (HU_FONTSTART..=HU_FONTEND).contains(&c) {
@@ -345,7 +352,7 @@ impl HudMessenger {
                         if x + w > VIRTUAL_WIDTH as i32 {
                             break;
                         }
-                        fb.draw_patch(x, y, patch);
+                        fb.draw_patch(pal_u32, x, y, patch);
                         x += w;
                         continue;
                     }
@@ -360,13 +367,13 @@ impl HudMessenger {
 
     /// Draw the active message at `(HU_MSGX, HU_MSGY)` and, while the automap is
     /// active, the map title at `(HU_TITLEX, HU_TITLEY)` (`HU_Drawer` / `HUlib_drawTextLine`).
-    pub fn draw(&self, fb: &mut Framebuffer, automap_active: bool) {
+    pub fn draw(&self, fb: &mut Framebuffer, pal_u32: &[u32; 256], automap_active: bool) {
         if self.message_on && !self.message.is_empty() {
-            self.draw_text_line(fb, HU_MSGX, HU_MSGY, &self.message);
+            self.draw_text_line(fb, pal_u32, HU_MSGX, HU_MSGY, &self.message);
         }
         if automap_active && !self.title.is_empty() {
             let y = HU_TITLEY_BASE - self.font_height();
-            self.draw_text_line(fb, HU_TITLEX, y, &self.title);
+            self.draw_text_line(fb, pal_u32, HU_TITLEX, y, &self.title);
         }
     }
 }

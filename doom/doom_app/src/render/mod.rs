@@ -8,6 +8,8 @@ pub mod textures;
 pub mod viewport;
 pub mod wipe;
 
+use std::collections::HashMap;
+
 use textures::{clip_patch_post_length, next_patch_post_top};
 
 /// Virtual 2D layout canvas (`320x200`) used by menus, HUD, intermission and finale.
@@ -163,6 +165,313 @@ impl Palette {
     }
 }
 
+/// Selector for a resolved 256-entry lighting row. Keeping special rows in
+/// separate variants prevents invulnerability/fuzz/infrared/fullbright from
+/// accidentally passing through the interpolated smooth ramp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShadeRow {
+    /// Interpolated lighting level (`0` brightest ..= `255` darkest).
+    Smooth(u8),
+    /// Exact `COLORMAP` source row (`0..=31`).
+    Fixed(u8),
+    /// Exact `COLORMAP` row 32 (`INVERSECOLORMAP`).
+    Invulnerable,
+}
+
+impl ShadeRow {
+    /// Convert the pre-Phase-4 integer light index (`0..=31` exact rows, `32`
+    /// invulnerability, larger values clamped like the old `shade()`).
+    #[inline]
+    pub fn exact_row(index: usize) -> Self {
+        if index >= 32 {
+            Self::Invulnerable
+        } else {
+            Self::Fixed(index as u8)
+        }
+    }
+}
+
+/// Per-channel affine tint derived from one gamma-baked `PLAYPAL` flash
+/// palette relative to `PLAYPAL[0]`. Coefficients use Q8.8 fixed point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlashTint {
+    gain: [i32; 3],
+    bias: [i32; 3],
+    identity: bool,
+}
+
+impl FlashTint {
+    pub const IDENTITY: Self = Self {
+        gain: [256; 3],
+        bias: [0; 3],
+        identity: true,
+    };
+
+    /// Fit `flash_channel ≈ gain * base_channel + bias` per channel using
+    /// least squares over all 256 palette entries.
+    fn fit(base: &[u32; 256], flash: &[u32; 256]) -> Self {
+        if base == flash {
+            return Self::IDENTITY;
+        }
+        let mut gain = [0i32; 3];
+        let mut bias = [0i32; 3];
+        for (c, (gain_slot, bias_slot)) in gain.iter_mut().zip(bias.iter_mut()).enumerate() {
+            let shift = (2 - c) as u32 * 8;
+            let (a, b) = fit_affine_channel(base, flash, shift);
+            *gain_slot = (a * 256.0).round().clamp(-4096.0, 4096.0) as i32;
+            *bias_slot = (b * 256.0).round().clamp(-1_000_000.0, 1_000_000.0) as i32;
+        }
+        let identity = gain == [256; 3] && bias == [0; 3];
+        Self {
+            gain,
+            bias,
+            identity,
+        }
+    }
+
+    #[inline]
+    pub fn is_identity(&self) -> bool {
+        self.identity
+    }
+
+    /// Apply the tint to a packed `0x00RRGGBB` pixel with isolated channels
+    /// and independent saturation to `0..=255`.
+    #[inline]
+    pub fn apply(&self, pixel: u32) -> u32 {
+        if self.identity {
+            return pixel;
+        }
+        let [gr, gg, gb] = self.gain;
+        let [br, bg, bb] = self.bias;
+        #[inline]
+        fn channel(x: u32, gain: i32, bias: i32) -> u32 {
+            let v = ((x as i32) * gain + bias + 128) >> 8;
+            v.clamp(0, 255) as u32
+        }
+        let r = channel((pixel >> 16) & 0xFF, gr, br);
+        let g = channel((pixel >> 8) & 0xFF, gg, bg);
+        let b = channel(pixel & 0xFF, gb, bb);
+        (r << 16) | (g << 8) | b
+    }
+}
+
+/// Least-squares fit of a single channel: `y ≈ a * x + b`.
+fn fit_affine_channel(base: &[u32; 256], flash: &[u32; 256], shift: u32) -> (f64, f64) {
+    let n = base.len() as f64;
+    let mut sx = 0.0;
+    let mut sy = 0.0;
+    let mut sxx = 0.0;
+    let mut sxy = 0.0;
+    for i in 0..base.len() {
+        let x = ((base[i] >> shift) & 0xFF) as f64;
+        let y = ((flash[i] >> shift) & 0xFF) as f64;
+        sx += x;
+        sy += y;
+        sxx += x * x;
+        sxy += x * y;
+    }
+    let denom = n * sxx - sx * sx;
+    if denom.abs() < 1e-9 {
+        (0.0, sy / n)
+    } else {
+        let a = (n * sxy - sx * sy) / denom;
+        let b = (sy - a * sx) / n;
+        (a, b)
+    }
+}
+
+/// True-color palette/lighting tables built from the loaded `PLAYPAL` and
+/// `COLORMAP` lumps. Assets stay 8-bit indexed; these tables resolve an index
+/// to a gamma-baked `0x00RRGGBB` pixel.
+pub struct ColorTables {
+    /// Active gamma level these tables were built for.
+    pub gamma: usize,
+    /// Gamma-baked `PLAYPAL[0]` (base palette, flash index 0).
+    pub pal_u32: [u32; 256],
+    /// Exact gamma-baked `COLORMAP` rows 0..=31.
+    pub source_rows: [[u32; 256]; 32],
+    /// RGB-interpolated 256-row lighting LUT (0 = brightest, 255 = darkest).
+    pub smooth_rows: Box<[[u32; 256]; 256]>,
+    /// Exact gamma-baked `COLORMAP` row 32 (`INVERSECOLORMAP`).
+    pub invuln_row: [u32; 256],
+    /// Exact gamma-baked `COLORMAP` row 6 (Vanilla fuzz row).
+    pub fuzz_row: [u32; 256],
+    /// Gamma-aware affine tints for `PLAYPAL` flash palettes 1..14.
+    pub flash_tints: [FlashTint; NUM_PALETTES],
+    /// Deterministic `pal_u32` -> lowest source index map, used by parity fuzz.
+    reverse_pal: HashMap<u32, u8>,
+}
+
+impl ColorTables {
+    /// Build all tables for `gamma` from `PLAYPAL` (through `pal`) and the raw
+    /// loaded `COLORMAP` lump. Missing/short colormap entries fall back to the
+    /// identity mapping (`c -> pal_u32[c]`), matching the old `shade()` safety.
+    pub fn build(pal: &Palette, colormap: &[u8], gamma: usize) -> Self {
+        let gamma = gamma.min(NUM_GAMMA_LEVELS - 1);
+        let pal_u32 = pal.palettes[gamma][0];
+
+        let exact_row = |row: usize| -> [u32; 256] {
+            let mut out = [0u32; 256];
+            let base = row.saturating_mul(256);
+            for (c, slot) in out.iter_mut().enumerate() {
+                let mapped = colormap
+                    .get(base + c)
+                    .copied()
+                    .unwrap_or(c as u8);
+                *slot = pal_u32[mapped as usize];
+            }
+            out
+        };
+
+        let mut source_rows = [[0u32; 256]; 32];
+        for (row, slot) in source_rows.iter_mut().enumerate() {
+            *slot = exact_row(row);
+        }
+        let invuln_row = exact_row(32);
+        let fuzz_row = source_rows[6];
+
+        // 256-row RGB-interpolated LUT from the exact 32 lighting rows.
+        // Level 0 -> source row 0, level 255 -> source row 31.
+        let mut smooth_vec = vec![[0u32; 256]; 256];
+        for (lvl, out_row) in smooth_vec.iter_mut().enumerate() {
+            let t = lvl as f64 * 31.0 / 255.0;
+            let r0 = t.floor() as usize;
+            let r1 = (r0 + 1).min(31);
+            let f = t - r0 as f64;
+            let w = ((f * 256.0).round() as u32).min(256);
+            let a_row = &source_rows[r0];
+            let b_row = &source_rows[r1];
+            for c in 0..256 {
+                out_row[c] = lerp_rgb_u32(a_row[c], b_row[c], w);
+            }
+        }
+        let smooth_rows: Box<[[u32; 256]; 256]> = smooth_vec
+            .into_boxed_slice()
+            .try_into()
+            .expect("smooth lighting table must have 256 rows");
+
+        // Lowest source index wins when gamma/PLAYPAL produce duplicate RGB
+        // values (deterministic parity fallback; see COLOR32_AUDIT.md §6).
+        let mut reverse_pal = HashMap::with_capacity(256);
+        for (index, &color) in pal_u32.iter().enumerate() {
+            reverse_pal.entry(color).or_insert(index as u8);
+        }
+
+        let mut flash_tints = [FlashTint::IDENTITY; NUM_PALETTES];
+        for (p, slot) in flash_tints.iter_mut().enumerate().skip(1) {
+            *slot = FlashTint::fit(&pal.palettes[gamma][0], &pal.palettes[gamma][p]);
+        }
+
+        Self {
+            gamma,
+            pal_u32,
+            source_rows,
+            smooth_rows,
+            invuln_row,
+            fuzz_row,
+            flash_tints,
+            reverse_pal,
+        }
+    }
+
+    /// Rebuild the tables only when the gamma level actually changed.
+    /// Returns `true` when a rebuild happened.
+    pub fn sync_gamma(&mut self, pal: &Palette, colormap: &[u8], gamma: usize) -> bool {
+        let gamma = gamma.min(NUM_GAMMA_LEVELS - 1);
+        if self.gamma == gamma {
+            return false;
+        }
+        *self = Self::build(pal, colormap, gamma);
+        true
+    }
+
+    #[inline]
+    #[allow(dead_code)] // Used by focused tests; callers index `pal_u32` directly.
+    pub fn pal_color(&self, index: u8) -> u32 {
+        self.pal_u32[index as usize]
+    }
+
+    #[inline]
+    #[allow(dead_code)] // Used by focused tests; callers select via `row()`.
+    pub fn smooth_row(&self, level: u8) -> &[u32; 256] {
+        &self.smooth_rows[level as usize]
+    }
+
+    /// Select the resolved lighting row for a draw call. Only normal lighting
+    /// may use `Smooth`; special rows stay exact.
+    #[inline]
+    pub fn row(&self, shade: ShadeRow) -> &[u32; 256] {
+        match shade {
+            ShadeRow::Smooth(level) => &self.smooth_rows[level as usize],
+            ShadeRow::Fixed(row) => &self.source_rows[(row as usize).min(31)],
+            ShadeRow::Invulnerable => &self.invuln_row,
+        }
+    }
+
+    /// Vanilla parity fuzz through exact `COLORMAP[6]`. Base-palette RGB
+    /// pixels recover their already-lightened palette index via `reverse_pal`;
+    /// interpolated smooth-row and other 24-bit colors deterministically snap
+    /// to the nearest base palette color before indexing `fuzz_row` (the
+    /// sampled framebuffer already represents the darkened scene pixel, not
+    /// the unlit source index). Colors with nonzero high bits are returned
+    /// unchanged.
+    #[inline]
+    pub fn fuzz_shade(&self, color: u32) -> u32 {
+        if let Some(&index) = self.reverse_pal.get(&color) {
+            return self.fuzz_row[index as usize];
+        }
+        if color & 0xFF00_0000 != 0 {
+            return color;
+        }
+        let mut best = 0usize;
+        let mut best_dist = u32::MAX;
+        for (idx, &candidate) in self.pal_u32.iter().enumerate() {
+            let dr = ((color >> 16) & 0xFF) as i32 - ((candidate >> 16) & 0xFF) as i32;
+            let dg = ((color >> 8) & 0xFF) as i32 - ((candidate >> 8) & 0xFF) as i32;
+            let db = (color & 0xFF) as i32 - (candidate & 0xFF) as i32;
+            let dist = (dr * dr + dg * dg + db * db) as u32;
+            if dist < best_dist {
+                best_dist = dist;
+                best = idx;
+                if dist == 0 {
+                    break;
+                }
+            }
+        }
+        self.fuzz_row[best]
+    }
+
+    /// Apply the gamma-aware affine flash tint for `pal_idx` into `out`.
+    /// Returns `false` (and leaves `out` untouched) for palette 0, out-of-range
+    /// palettes, or identity/missing flash palettes.
+    pub fn apply_flash(&self, pal_idx: usize, src: &[u32], out: &mut [u32]) -> bool {
+        if pal_idx == 0 {
+            return false;
+        }
+        let Some(tint) = self.flash_tints.get(pal_idx) else {
+            return false;
+        };
+        if tint.is_identity() {
+            return false;
+        }
+        for (dst, &px) in out.iter_mut().zip(src.iter()) {
+            *dst = tint.apply(px);
+        }
+        true
+    }
+}
+
+/// Interpolate two packed `0x00RRGGBB` colors component-wise with an 8-bit
+/// weight (`w = 0` -> `a`, `w = 256` -> `b`), rounding to nearest.
+#[inline]
+fn lerp_rgb_u32(a: u32, b: u32, w: u32) -> u32 {
+    let inv = 256 - w;
+    let r = ((((a >> 16) & 0xFF) * inv + ((b >> 16) & 0xFF) * w + 128) >> 8) & 0xFF;
+    let g = ((((a >> 8) & 0xFF) * inv + ((b >> 8) & 0xFF) * w + 128) >> 8) & 0xFF;
+    let bl = (((a & 0xFF) * inv + (b & 0xFF) * w + 128) >> 8) & 0xFF;
+    (r << 16) | (g << 8) | bl
+}
+
 /// Ceiling division for a positive divisor (`ceil(n / d)`).
 #[inline]
 fn div_ceil_i64(n: i64, d: i64) -> i64 {
@@ -197,11 +506,11 @@ pub(crate) fn virtual_to_native_boundary(
         .clamp(0, dst_len as i64) as usize
 }
 
-/// 8-bit indexed software framebuffer at the runtime native 4:3 resolution.
+/// 32-bit `0x00RRGGBB` software framebuffer at the runtime native 4:3 resolution.
 pub struct Framebuffer {
     pub width: usize,
     pub height: usize,
-    pub pixels: Vec<u8>,
+    pub pixels: Vec<u32>,
 }
 
 impl Framebuffer {
@@ -213,38 +522,33 @@ impl Framebuffer {
         Self {
             width,
             height,
-            pixels: vec![0u8; width * height],
+            pixels: vec![0u32; width * height],
         }
     }
 
-    pub fn clear(&mut self, color: u8) {
+    /// Clear the framebuffer to `pal_u32[color]` (2D colors use the base
+    /// palette, never a lighting row).
+    pub fn clear(&mut self, pal_u32: &[u32; 256], color: u8) {
+        self.pixels.fill(pal_u32[color as usize]);
+    }
+
+    /// Clear the framebuffer to an already-resolved `0x00RRGGBB` color.
+    #[allow(dead_code)] // Used by wipe/fuzz tests; production clears use pal_u32.
+    pub fn clear_u32(&mut self, color: u32) {
         self.pixels.fill(color);
     }
 
     #[inline]
     #[allow(dead_code)]
-    pub fn set_pixel(&mut self, x: usize, y: usize, color: u8) {
+    pub fn set_pixel(&mut self, x: usize, y: usize, color: u32) {
         if x < self.width && y < self.height {
             self.pixels[y * self.width + x] = color;
         }
     }
 
-    /// Convert 8-bit indexed framebuffer to 32-bit `0x00RRGGBB` using palette `0`.
-    pub fn to_rgb_buffer(&self, pal: &Palette, out: &mut [u32]) {
-        self.to_rgb_buffer_with_palette(pal, 0, out);
-    }
-
-    /// Convert 8-bit indexed framebuffer to 32-bit `0x00RRGGBB` using `PLAYPAL` index `pal_idx`.
-    pub fn to_rgb_buffer_with_palette(&self, pal: &Palette, pal_idx: usize, out: &mut [u32]) {
-        let table = &pal.palettes[pal.gamma.min(NUM_GAMMA_LEVELS - 1)][pal_idx.min(NUM_PALETTES - 1)];
-        for (dst, &idx) in out.iter_mut().zip(self.pixels.iter()) {
-            *dst = table[idx as usize];
-        }
-    }
-
     /// Fill the whole framebuffer with a 64x64 flat tiled in the virtual
     /// `320x200` coordinate space and scaled to the native framebuffer.
-    pub fn fill_flat_64(&mut self, flat: &[u8; 4096]) {
+    pub fn fill_flat_64(&mut self, pal_u32: &[u32; 256], flat: &[u8; 4096]) {
         let w = self.width;
         let h = self.height;
         for dy in 0..h {
@@ -253,7 +557,7 @@ impl Framebuffer {
             let dst_row = &mut self.pixels[dy * w..(dy + 1) * w];
             for dx in 0..w {
                 let vx = sample_virtual(dx, w, VIRTUAL_WIDTH) & 63;
-                dst_row[dx] = src_row[vx];
+                dst_row[dx] = pal_u32[src_row[vx] as usize];
             }
         }
     }
@@ -301,6 +605,7 @@ impl Framebuffer {
 
     fn blit_patch(
         &mut self,
+        pal_u32: &[u32; 256],
         x: i32,
         y: i32,
         patch: &[u8],
@@ -377,7 +682,7 @@ impl Framebuffer {
                             if src_row < 0 || src_row >= length as i64 {
                                 continue;
                             }
-                            let color = patch[data_start + src_row as usize];
+                            let color = pal_u32[patch[data_start + src_row as usize] as usize];
                             let row_start = dy * fb_w;
                             self.pixels[row_start + dst_x0..row_start + dst_x1].fill(color);
                         }
@@ -390,14 +695,14 @@ impl Framebuffer {
 
     /// Virtual `V_DrawPatch` (`v_video.c`): draws a patch at virtual `320x200`
     /// coordinates, nearest-neighbor scaled to the native framebuffer.
-    pub fn draw_patch(&mut self, x: i32, y: i32, patch: &[u8]) {
-        self.blit_patch(x, y, patch, false, true);
+    pub fn draw_patch(&mut self, pal_u32: &[u32; 256], x: i32, y: i32, patch: &[u8]) {
+        self.blit_patch(pal_u32, x, y, patch, false, true);
     }
 
     /// Virtual `V_DrawPatchFlipped` (`v_video.c:270-328`), horizontally mirrored
     /// and scaled to the native framebuffer.
-    pub fn draw_patch_flipped(&mut self, x: i32, y: i32, patch: &[u8]) {
-        self.blit_patch(x, y, patch, true, true);
+    pub fn draw_patch_flipped(&mut self, pal_u32: &[u32; 256], x: i32, y: i32, patch: &[u8]) {
+        self.blit_patch(pal_u32, x, y, patch, true, true);
     }
 
 }
@@ -484,20 +789,29 @@ mod tests {
         }
     }
 
+    fn test_pal_u32() -> [u32; 256] {
+        std::array::from_fn(|i| 0x0001_0000 | ((i as u32) << 8) | (255 - i as u32))
+    }
+
     #[test]
     fn patch_scaling_matches_virtual_boundaries() {
+        let pal_u32 = test_pal_u32();
         let fb_w = 1440;
         let fb_h = 1080;
         let mut fb = Framebuffer::new(fb_w, fb_h);
         let patch = test_solid_patch(3, 4, 0, 0, 9);
-        fb.draw_patch(10, 20, &patch);
+        fb.draw_patch(&pal_u32, 10, 20, &patch);
         let x0 = virtual_to_native_boundary(10, fb_w, VIRTUAL_WIDTH);
         let x1 = virtual_to_native_boundary(13, fb_w, VIRTUAL_WIDTH);
         let y0 = virtual_to_native_boundary(20, fb_h, VIRTUAL_HEIGHT);
         let y1 = virtual_to_native_boundary(24, fb_h, VIRTUAL_HEIGHT);
         for y in 0..fb_h {
             for x in 0..fb_w {
-                let expected = if x >= x0 && x < x1 && y >= y0 && y < y1 { 9 } else { 0 };
+                let expected = if x >= x0 && x < x1 && y >= y0 && y < y1 {
+                    pal_u32[9]
+                } else {
+                    0
+                };
                 assert_eq!(fb.pixels[y * fb_w + x], expected, "pixel ({x},{y})");
             }
         }
@@ -524,13 +838,14 @@ mod tests {
         patch.push(0);
         patch.push(0xff);
 
+        let pal_u32 = test_pal_u32();
         let mut fb = Framebuffer::new(VIRTUAL_WIDTH, VIRTUAL_HEIGHT);
-        fb.draw_patch(0, -100, &patch);
+        fb.draw_patch(&pal_u32, 0, -100, &patch);
         for y in 0..VIRTUAL_HEIGHT {
             let expected = if (100..104).contains(&y) {
-                3
+                pal_u32[3]
             } else if (150..200).contains(&y) {
-                5
+                pal_u32[5]
             } else {
                 0
             };
@@ -553,11 +868,401 @@ mod tests {
         patch.push(0);
         patch.push(0xff);
 
+        let pal_u32 = test_pal_u32();
         let mut fb = Framebuffer::new(VIRTUAL_WIDTH, VIRTUAL_HEIGHT);
-        fb.draw_patch(0, 0, &patch);
+        fb.draw_patch(&pal_u32, 0, 0, &patch);
         for y in 0..VIRTUAL_HEIGHT {
-            let expected = if (140..150).contains(&y) { 4 } else { 0 };
+            let expected = if (140..150).contains(&y) {
+                pal_u32[4]
+            } else {
+                0
+            };
             assert_eq!(fb.pixels[y * VIRTUAL_WIDTH], expected, "row {y}");
         }
+    }
+
+    #[test]
+    fn framebuffer_2d_helpers_resolve_palette_colors() {
+        let pal_u32 = test_pal_u32();
+        let mut fb = Framebuffer::new(VIRTUAL_WIDTH, VIRTUAL_HEIGHT);
+        fb.clear(&pal_u32, 17);
+        assert!(fb.pixels.iter().all(|&p| p == pal_u32[17]));
+
+        let mut flat = [0u8; 4096];
+        flat.fill(42);
+        let mut flat_fb = Framebuffer::new(VIRTUAL_WIDTH, VIRTUAL_HEIGHT);
+        flat_fb.fill_flat_64(&pal_u32, &flat);
+        assert!(flat_fb.pixels.iter().all(|&p| p == pal_u32[42]));
+
+        let patch = test_solid_patch(2, 2, 0, 0, 7);
+        fb.clear_u32(0);
+        fb.draw_patch(&pal_u32, 0, 0, &patch);
+        assert!(fb.pixels[..VIRTUAL_WIDTH].iter().take(2).all(|&p| p == pal_u32[7]));
+    }
+
+    #[test]
+    fn framebuffer_preserves_true_color_32bit_output() {
+        let playpal = test_playpal(|i| {
+            [
+                ((i * 37 + 11) & 0xff) as u8,
+                ((i * 91 + 23) & 0xff) as u8,
+                ((i * 53 + 47) & 0xff) as u8,
+            ]
+        });
+        let pal = Palette::from_playpal(&playpal);
+        let mut colormap = vec![0u8; 34 * 256];
+        for row in 0..34 {
+            for c in 0..256 {
+                colormap[row * 256 + c] = if row < 16 {
+                    c as u8
+                } else {
+                    (c + 128) as u8
+                };
+            }
+        }
+        let tables = ColorTables::build(&pal, &colormap, 0);
+
+        let mut unique = std::collections::HashSet::new();
+        let mut true_color = None;
+        for row in tables.smooth_rows.iter() {
+            for &color in row.iter() {
+                assert_eq!(
+                    color & 0xFF00_0000,
+                    0,
+                    "framebuffer pixel contract must remain 0x00RRGGBB"
+                );
+                unique.insert(color);
+                if !tables.pal_u32.contains(&color) {
+                    true_color.get_or_insert(color);
+                }
+            }
+        }
+        let true_color =
+            true_color.expect("smooth lighting must produce colors outside the 256-entry palette");
+        assert!(
+            unique.len() > 256,
+            "smooth LUT must produce more than 256 distinct colors, got {}",
+            unique.len()
+        );
+
+        let mut fb = Framebuffer::new(4, 4);
+        fb.set_pixel(1, 2, true_color);
+        assert_eq!(fb.pixels[2 * 4 + 1], true_color);
+        assert_eq!(fb.pixels.iter().filter(|&&p| p == true_color).count(), 1);
+        assert_eq!(true_color >> 24, 0);
+        assert_ne!(true_color & 0x00FF_FFFF, 0);
+
+        // The palette-0 present path passes `fb.pixels` directly without an
+        // indexed 8-bit remap; apply_flash(0, ...) intentionally does nothing.
+        let mut out = vec![0u32; fb.pixels.len()];
+        assert!(!tables.apply_flash(0, &fb.pixels, &mut out));
+        assert_eq!(fb.pixels[2 * 4 + 1], true_color);
+        assert_eq!(out[2 * 4 + 1], 0);
+    }
+
+    fn test_playpal(base: impl Fn(usize) -> [u8; 3]) -> Vec<u8> {
+        let mut data = vec![0u8; NUM_PALETTES * 768];
+        for p in 0..NUM_PALETTES {
+            for i in 0..256 {
+                let [r, g, b] = base(i);
+                let ofs = p * 768 + i * 3;
+                data[ofs] = r;
+                data[ofs + 1] = g;
+                data[ofs + 2] = b;
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn color_tables_exact_rows_fuzz_and_invuln_follow_colormap() {
+        let playpal = test_playpal(|i| [i as u8, 255 - i as u8, (i * 3 % 256) as u8]);
+        let mut colormap = vec![0u8; 34 * 256];
+        for row in 0..34 {
+            for c in 0..256 {
+                colormap[row * 256 + c] = ((c * 7 + row * 13) % 256) as u8;
+            }
+        }
+        let pal = Palette::from_playpal(&playpal);
+        let tables = ColorTables::build(&pal, &colormap, 0);
+        assert_eq!(tables.pal_u32, pal.palettes[0][0]);
+        for row in 0..32 {
+            for c in 0..256 {
+                let expected = pal.palettes[0][0][colormap[row * 256 + c] as usize];
+                assert_eq!(tables.source_rows[row][c], expected, "row {row} col {c}");
+            }
+        }
+        assert_eq!(tables.fuzz_row, tables.source_rows[6]);
+        for c in 0..256 {
+            let expected = pal.palettes[0][0][colormap[32 * 256 + c] as usize];
+            assert_eq!(tables.invuln_row[c], expected, "invuln col {c}");
+        }
+        // Smooth endpoints reproduce the exact first/last source rows.
+        assert_eq!(tables.smooth_rows[0], tables.source_rows[0]);
+        assert_eq!(tables.smooth_rows[255], tables.source_rows[31]);
+        assert_eq!(tables.smooth_row(0), &tables.source_rows[0]);
+        assert_eq!(tables.pal_color(42), tables.pal_u32[42]);
+
+        // Selector preserves special rows and exact fixed rows.
+        assert_eq!(tables.row(ShadeRow::Fixed(6)), &tables.source_rows[6]);
+        assert_eq!(tables.row(ShadeRow::Invulnerable), &tables.invuln_row);
+        assert_eq!(tables.row(ShadeRow::Smooth(0)), &tables.smooth_rows[0]);
+        assert_eq!(ShadeRow::exact_row(32), ShadeRow::Invulnerable);
+        assert_eq!(ShadeRow::exact_row(1), ShadeRow::Fixed(1));
+
+        // Reverse palette lookup is deterministic (lowest index on duplicate
+        // RGB) and safe for colors outside `pal_u32`.
+        let color = tables.pal_u32[17];
+        let idx = tables
+            .pal_u32
+            .iter()
+            .position(|&c| c == color)
+            .unwrap();
+        assert_eq!(tables.fuzz_shade(color), tables.fuzz_row[idx]);
+        assert_eq!(tables.fuzz_shade(0xFFDEADFF), 0xFFDEADFF);
+    }
+
+    #[test]
+    fn color_tables_smooth_rows_interpolate_rgb_with_rounding() {
+        let playpal = test_playpal(|i| [i as u8, 255 - i as u8, (i * 3 % 256) as u8]);
+        let mut colormap = vec![0u8; 34 * 256];
+        for row in 0..32 {
+            for c in 0..256 {
+                // Linear in row (0..=255) for every source palette column.
+                colormap[row * 256 + c] = (row * 8 + (c % 8)) as u8;
+            }
+        }
+        let pal = Palette::from_playpal(&playpal);
+        let tables = ColorTables::build(&pal, &colormap, 0);
+        for lvl in 0..=255usize {
+            let t = lvl as f64 * 31.0 / 255.0;
+            let r0 = t.floor() as usize;
+            let r1 = (r0 + 1).min(31);
+            let f = t - r0 as f64;
+            let w = ((f * 256.0).round() as u32).min(256);
+            for c in [0usize, 1, 7, 42, 255] {
+                let a = tables.source_rows[r0][c];
+                let b = tables.source_rows[r1][c];
+                let expect_ch = |shift: u32| {
+                    let ac = (a >> shift) & 0xFF;
+                    let bc = (b >> shift) & 0xFF;
+                    (((ac * (256 - w) + bc * w + 128) >> 8) & 0xFF) << shift
+                };
+                let expected = expect_ch(16) | expect_ch(8) | expect_ch(0);
+                assert_eq!(tables.smooth_rows[lvl][c], expected, "lvl {lvl} col {c}");
+            }
+        }
+        // A specific non-trivial rounding case: level 1 is near source row 0,
+        // and source rows 0/1 differ, so the interpolated value must have
+        // moved partway by a rounded fixed-point weight.
+        let t1: f64 = 31.0 / 255.0;
+        let w1 = ((t1 - t1.floor()) * 256.0).round() as u32;
+        assert!(w1 > 0 && w1 < 128);
+    }
+
+    #[test]
+    fn fuzz_shade_covers_smooth_colors_and_nearest_fallback() {
+        let playpal = test_playpal(|i| [i as u8, 255 - i as u8, (i * 3 % 256) as u8]);
+        let pal = Palette::from_playpal(&playpal);
+        let mut colormap = vec![0u8; 34 * 256];
+        for row in 0..34 {
+            for c in 0..256 {
+                colormap[row * 256 + c] = ((c + row * 11) % 256) as u8;
+            }
+        }
+        let tables = ColorTables::build(&pal, &colormap, 0);
+
+        let nearest_index = |color: u32| {
+            let mut best = 0usize;
+            let mut best_dist = u32::MAX;
+            for (idx, &candidate) in tables.pal_u32.iter().enumerate() {
+                let dr = ((color >> 16) & 0xFF) as i32 - ((candidate >> 16) & 0xFF) as i32;
+                let dg = ((color >> 8) & 0xFF) as i32 - ((candidate >> 8) & 0xFF) as i32;
+                let db = (color & 0xFF) as i32 - (candidate & 0xFF) as i32;
+                let dist = (dr * dr + dg * dg + db * db) as u32;
+                if dist < best_dist {
+                    best_dist = dist;
+                    best = idx;
+                }
+            }
+            best
+        };
+
+        let mut checked = false;
+        for lvl in [1usize, 64, 128, 200, 254] {
+            for c in 0..256 {
+                let color = tables.smooth_rows[lvl][c];
+                if tables.pal_u32.contains(&color) {
+                    continue;
+                }
+                // Smooth pixels represent already-lightened scene colors;
+                // fuzz snaps them to the nearest palette color, not the
+                // original unlit texture index c.
+                assert_eq!(
+                    tables.fuzz_shade(color),
+                    tables.fuzz_row[nearest_index(color)],
+                    "lvl {lvl} col {c}"
+                );
+                checked = true;
+                break;
+            }
+            if checked {
+                break;
+            }
+        }
+        assert!(checked, "expected at least one non-base smooth color");
+
+        // Unknown 24-bit colors snap to a deterministic nearest-palette fuzz
+        // output; colors with nonzero high bits pass through unchanged.
+        let fallback = tables.fuzz_shade(0x00AB_CDEF);
+        assert!(tables.fuzz_row.contains(&fallback));
+        assert_eq!(tables.fuzz_shade(0xFFDEADFF), 0xFFDEADFF);
+    }
+
+    #[test]
+    fn flash_tints_cover_pain_bonus_radiation_and_identity() {
+        let mut pal = Palette::from_playpal(&vec![0u8; NUM_PALETTES * 768]);
+        let mut base = [0u32; 256];
+        for i in 0..256usize {
+            let r = i as u32;
+            let g = 255 - i as u32;
+            let b = (i * 7 % 256) as u32;
+            base[i] = (r << 16) | (g << 8) | b;
+        }
+        pal.palettes[0][0] = base;
+        // Synthetic affine flash palettes: red pain, gold bonus, green rad.
+        let mut pain = [0u32; 256];
+        let mut bonus = [0u32; 256];
+        let mut rad = [0u32; 256];
+        for i in 0..256usize {
+            let r = (base[i] >> 16) & 0xFF;
+            let g = (base[i] >> 8) & 0xFF;
+            let b = base[i] & 0xFF;
+            pain[i] = (r << 16) | ((g / 2) << 8) | (b / 4);
+            bonus[i] = (r << 16) | (((g * 3) / 4) << 8) | (b / 2);
+            rad[i] = ((r / 4) << 16) | (g << 8) | (b / 4);
+        }
+        pal.palettes[0][1] = pain;
+        pal.palettes[0][9] = bonus;
+        pal.palettes[0][13] = rad;
+        pal.palettes[0][5] = base;
+        let tables = ColorTables::build(&pal, &[], 0);
+
+        let pixel = 0x00C8_6432; // (200, 100, 50)
+        let mut out = [0u32; 1];
+        assert!(tables.apply_flash(1, &[pixel], &mut out));
+        let (r, g, b) = ((out[0] >> 16) & 0xFF, (out[0] >> 8) & 0xFF, out[0] & 0xFF);
+        assert!(r.abs_diff(200) <= 1 && g.abs_diff(50) <= 2 && b.abs_diff(13) <= 2);
+        assert!(tables.apply_flash(9, &[pixel], &mut out));
+        let (r, g, b) = ((out[0] >> 16) & 0xFF, (out[0] >> 8) & 0xFF, out[0] & 0xFF);
+        assert!(r.abs_diff(200) <= 1 && g.abs_diff(75) <= 2 && b.abs_diff(25) <= 2);
+        assert!(tables.apply_flash(13, &[pixel], &mut out));
+        let (r, g, b) = ((out[0] >> 16) & 0xFF, (out[0] >> 8) & 0xFF, out[0] & 0xFF);
+        assert!(r.abs_diff(50) <= 2 && g.abs_diff(100) <= 1 && b.abs_diff(13) <= 2);
+        // Identity flash and palette 0 skip the post-process.
+        assert!(tables.flash_tints[5].is_identity());
+        out[0] = 0x00123456;
+        assert!(!tables.apply_flash(5, &[pixel], &mut out));
+        assert_eq!(out[0], 0x00123456);
+        assert!(!tables.apply_flash(0, &[pixel], &mut out));
+        assert_eq!(out[0], 0x00123456);
+    }
+
+    #[test]
+    fn flash_tint_isolates_channels_and_saturates_independently() {
+        let saturate = FlashTint {
+            gain: [1024, 512, 256],
+            bias: [0, 0, 0],
+            identity: false,
+        };
+        assert_eq!(saturate.apply(0x00FF_8040), 0x00FF_FF40);
+
+        let darken = FlashTint {
+            gain: [0, 0, 0],
+            bias: [-512, -512, -512],
+            identity: false,
+        };
+        assert_eq!(darken.apply(0x0010_2030), 0);
+
+        // Scaling only red must not bleed into green or blue lanes.
+        let red_only = FlashTint {
+            gain: [512, 256, 256],
+            bias: [0, 0, 0],
+            identity: false,
+        };
+        assert_eq!(red_only.apply(0x0010_2030), 0x0020_2030);
+    }
+
+    #[test]
+    fn color_tables_gamma_is_baked_into_palette_and_rows() {
+        let mut playpal = vec![0u8; NUM_PALETTES * 768];
+        playpal[0] = 10;
+        playpal[1] = 80;
+        playpal[2] = 200;
+        let pal = Palette::from_playpal(&playpal);
+        let colormap: Vec<u8> = (0..34 * 256).map(|i| (i % 256) as u8).collect();
+        for g in 0..NUM_GAMMA_LEVELS {
+            let tables = ColorTables::build(&pal, &colormap, g);
+            let expected = (GAMMATABLE[g][10] as u32) << 16
+                | (GAMMATABLE[g][80] as u32) << 8
+                | GAMMATABLE[g][200] as u32;
+            assert_eq!(tables.pal_u32[0], expected, "gamma {g}");
+            assert_eq!(tables.source_rows[0][0], expected, "gamma {g} row 0");
+            assert_eq!(tables.invuln_row[0], expected, "gamma {g} invuln");
+        }
+    }
+
+    #[test]
+    fn color_tables_malformed_or_short_colormap_falls_back_to_identity() {
+        let playpal = test_playpal(|i| [i as u8, 255 - i as u8, (i * 3 % 256) as u8]);
+        let pal = Palette::from_playpal(&playpal);
+
+        // Missing/empty COLORMAP: every row behaves like the old shade() fallback.
+        let empty = ColorTables::build(&pal, &[], 0);
+        for c in 0..256 {
+            assert_eq!(empty.source_rows[0][c], empty.pal_u32[c]);
+            assert_eq!(empty.source_rows[31][c], empty.pal_u32[c]);
+            assert_eq!(empty.fuzz_row[c], empty.pal_u32[c]);
+            assert_eq!(empty.invuln_row[c], empty.pal_u32[c]);
+            assert_eq!(empty.smooth_rows[0][c], empty.pal_u32[c]);
+            assert_eq!(empty.smooth_rows[255][c], empty.pal_u32[c]);
+        }
+
+        // Only part of row 1 is present and row 32 is missing entirely.
+        let mut short = vec![0u8; 256 + 5];
+        for c in 0..256 {
+            short[c] = ((c + 1) % 256) as u8;
+        }
+        for c in 0..5 {
+            short[256 + c] = (c * 17) as u8;
+        }
+        let partial = ColorTables::build(&pal, &short, 0);
+        for c in 0..256 {
+            assert_eq!(
+                partial.source_rows[0][c],
+                partial.pal_u32[((c + 1) % 256) as usize]
+            );
+        }
+        for c in 0..5 {
+            assert_eq!(partial.source_rows[1][c], partial.pal_u32[(c * 17) as usize]);
+        }
+        for c in 5..256 {
+            assert_eq!(partial.source_rows[1][c], partial.pal_u32[c]);
+        }
+        assert_eq!(partial.invuln_row, partial.pal_u32);
+        assert_eq!(partial.fuzz_row, partial.pal_u32);
+    }
+
+    #[test]
+    fn color_tables_sync_gamma_rebuilds_only_on_change() {
+        let playpal = test_playpal(|i| [i as u8, 255 - i as u8, (i * 3 % 256) as u8]);
+        let pal = Palette::from_playpal(&playpal);
+        let colormap: Vec<u8> = (0..34 * 256).map(|i| (i % 256) as u8).collect();
+        let mut tables = ColorTables::build(&pal, &colormap, 1);
+        assert_eq!(tables.gamma, 1);
+        assert!(!tables.sync_gamma(&pal, &colormap, 1));
+        assert!(tables.sync_gamma(&pal, &colormap, 3));
+        assert_eq!(tables.gamma, 3);
+        assert_eq!(tables.pal_u32, pal.palettes[3][0]);
     }
 }

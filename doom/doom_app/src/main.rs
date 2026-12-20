@@ -337,12 +337,11 @@ fn load_wad_stack(iwad_path: &str, pwad_paths: &[String]) -> WadStack {
 
 fn run_screen_wipe(
     window: &mut DisplayWindow,
-    pal: &render::Palette,
-    rgb: &mut [u32],
+    pal_u32: &[u32; 256],
     fb: &mut render::Framebuffer,
     wipe: &mut render::wipe::ScreenWipe,
-    start_pixels: &[u8],
-    end_pixels: &[u8],
+    start_pixels: &[u32],
+    end_pixels: &[u32],
     tic_dur: Duration,
     next_tic: &mut Instant,
     allow_escape_abort: bool,
@@ -359,10 +358,10 @@ fn run_screen_wipe(
         }
         let done = wipe.step_melt(fb);
         if let Some(m) = menu {
-            m.draw(fb);
+            m.draw(fb, pal_u32);
         }
-        fb.to_rgb_buffer(pal, rgb);
-        window.present_argb(rgb, fb_w, fb_h);
+        // Wipes always present the base palette (no flash tint).
+        window.present_argb(&fb.pixels, fb_w, fb_h);
         *next_tic += tic_dur;
         let now = Instant::now();
         if *next_tic > now {
@@ -522,6 +521,7 @@ fn run_interactive_map(
         episode,
         current_map,
     );
+    let mut tables = render::ColorTables::build(&pal, atlas.colormap_lump(), menu.usegamma);
     let mut fb = render::Framebuffer::new(fb_width, fb_height);
     let mut vp_renderer = render::viewport::ViewportRenderer::new();
     vp_renderer.reset_mapped(&mut level);
@@ -1681,6 +1681,11 @@ fn run_interactive_map(
             sound.play_global(sfx);
         }
 
+        // Keep the gamma-baked tables in sync with the menu setting before
+        // drawing; `sync_gamma` only rebuilds when the level actually changes.
+        pal.set_gamma(menu.usegamma);
+        tables.sync_gamma(&pal, atlas.colormap_lump(), menu.usegamma);
+
         let need_wipe = wipe_gamestate != Some(gamestate);
         let start_pixels = if need_wipe {
             Some(fb.pixels.clone())
@@ -1697,24 +1702,26 @@ fn run_interactive_map(
                     // and the pause pic sits at y = 4 on top of the automap.
                     automap.draw(
                         &mut fb,
+                        &tables.pal_u32,
                         &level,
                         &body,
                         vp_renderer.mapped_lines(),
                     );
-                    sbar.draw(&mut fb, &body);
-                    hud.draw(&mut fb, true);
+                    sbar.draw(&mut fb, &tables.pal_u32, &body);
+                    hud.draw(&mut fb, &tables.pal_u32, true);
                     if paused {
                         if let Some(patch) = pause_patch.as_deref() {
-                            fb.draw_patch(126, 4, patch);
+                            fb.draw_patch(&tables.pal_u32, 126, 4, patch);
                         }
                     }
                 } else {
                     if screenblocks < 10 {
-                        view_border.draw(&mut fb, screenblocks);
+                        view_border.draw(&mut fb, &tables.pal_u32, screenblocks);
                     }
                     render::viewport::render_viewport(
                         &mut fb,
                         &mut vp_renderer,
+                        &tables,
                         &body,
                         &level,
                         &rmap,
@@ -1723,44 +1730,42 @@ fn run_interactive_map(
                         menu.detail_level,
                     );
                     if screenblocks < 11 {
-                        sbar.draw(&mut fb, &body);
+                        sbar.draw(&mut fb, &tables.pal_u32, &body);
                     }
-                    hud.draw(&mut fb, false);
+                    hud.draw(&mut fb, &tables.pal_u32, false);
                     if paused {
                         if let Some(patch) = pause_patch.as_deref() {
                             let view = render::viewport::virtual_view_rect(screenblocks);
                             let px = view.x as i32 + (view.width as i32 - 68) / 2;
                             let py = view.y as i32 + 4;
-                            fb.draw_patch(px, py, patch);
+                            fb.draw_patch(&tables.pal_u32, px, py, patch);
                         }
                     }
                 }
             }
             GameState::Intermission => {
                 if let Some(wi) = intermission.as_ref() {
-                    wi_render.draw(&mut fb, wi);
+                    wi_render.draw(&mut fb, &tables.pal_u32, wi);
                 }
             }
             GameState::Finale => {
                 if let Some(fin) = finale.as_ref() {
-                    fin_render.draw(&mut fb, fin, &atlas);
+                    fin_render.draw(&mut fb, &tables.pal_u32, fin, &atlas);
                 } else {
-                    fb.clear(0);
+                    fb.clear(&tables.pal_u32, 0);
                 }
             }
             GameState::DemoScreen => {
-                menu.draw_title(&mut fb);
+                menu.draw_title(&mut fb, &tables.pal_u32);
             }
         }
-        pal.set_gamma(menu.usegamma);
 
         if let Some(start) = start_pixels {
             let end = fb.pixels.clone();
             wipe_gamestate = Some(gamestate);
             if !run_screen_wipe(
                 &mut window,
-                &pal,
-                &mut rgb,
+                &tables.pal_u32,
                 &mut fb,
                 &mut wipe,
                 &start,
@@ -1773,14 +1778,20 @@ fn run_interactive_map(
                 break;
             }
         } else {
-            menu.draw(&mut fb);
+            menu.draw(&mut fb, &tables.pal_u32);
             let pal_idx = if gamestate == GameState::Level {
                 body.active_palette()
             } else {
                 0
             };
-            fb.to_rgb_buffer_with_palette(&pal, pal_idx, &mut rgb);
-            window.present_argb(&rgb, fb.width, fb.height);
+            if tables.apply_flash(pal_idx, &fb.pixels, &mut rgb) {
+                // Base-palette render plus gamma-aware SWAR flash tint.
+                window.present_argb(&rgb, fb.width, fb.height);
+            } else {
+                // Palette 0 or an identity/missing flash palette: present
+                // directly without a per-frame copy.
+                window.present_argb(&fb.pixels, fb.width, fb.height);
+            }
             next_tic += tic_dur;
             let now = Instant::now();
             if next_tic > now {

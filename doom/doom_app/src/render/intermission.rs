@@ -212,8 +212,8 @@ impl IntermissionRenderer {
     }
 
     /// Vanilla `WI_Drawer` (`wi_stuff.c:1772-1793`).
-    pub fn draw(&self, fb: &mut Framebuffer, wi: &Intermission) {
-        fb.clear(0);
+    pub fn draw(&self, fb: &mut Framebuffer, pal_u32: &[u32; 256], wi: &Intermission) {
+        fb.clear(pal_u32, 0);
         let bg = if wi.mode() == GameMode::Doom1 && (1..=3).contains(&wi.episode()) {
             self.wimap[(wi.episode() - 1) as usize]
                 .as_deref()
@@ -222,21 +222,26 @@ impl IntermissionRenderer {
             self.bg.as_deref()
         };
         if let Some(bg) = bg {
-            fb.draw_patch(0, 0, bg);
+            fb.draw_patch(pal_u32, 0, 0, bg);
         }
 
         if wi.mode() == GameMode::Doom1 && (1..=3).contains(&wi.episode()) {
-            self.draw_animated_back(fb, wi);
+            self.draw_animated_back(fb, pal_u32, wi);
         }
 
         match wi.phase() {
-            WiPhase::StatCount => self.draw_stats(fb, wi),
-            WiPhase::ShowNextLoc | WiPhase::NoState => self.draw_no_state(fb, wi),
+            WiPhase::StatCount => self.draw_stats(fb, pal_u32, wi),
+            WiPhase::ShowNextLoc | WiPhase::NoState => self.draw_no_state(fb, pal_u32, wi),
         }
     }
 
     /// Vanilla `WI_drawAnimatedBack` (`wi_stuff.c:583-600`).
-    fn draw_animated_back(&self, fb: &mut Framebuffer, wi: &Intermission) {
+    fn draw_animated_back(
+        &self,
+        fb: &mut Framebuffer,
+        pal_u32: &[u32; 256],
+        wi: &Intermission,
+    ) {
         let ep = (wi.episode() - 1) as usize;
         let defs = EPSD_ANIMS[ep];
         let bcnt = wi.bcnt().max(0);
@@ -260,7 +265,7 @@ impl IntermissionRenderer {
                 ((bcnt / def.period) as usize) % def.nanims
             };
             if let Some(Some(patch)) = self.anims[ep].get(i).and_then(|frames| frames.get(frame)) {
-                fb.draw_patch(def.x, def.y, patch);
+                fb.draw_patch(pal_u32, def.x, def.y, patch);
             }
         }
     }
@@ -279,7 +284,14 @@ impl IntermissionRenderer {
     }
 
     /// Vanilla `WI_drawOnLnode` (`wi_stuff.c:456-496`).
-    fn draw_on_lnode(&self, fb: &mut Framebuffer, ep: usize, node: usize, patches: &[Option<&[u8]>]) {
+    fn draw_on_lnode(
+        &self,
+        fb: &mut Framebuffer,
+        pal_u32: &[u32; 256],
+        ep: usize,
+        node: usize,
+        patches: &[Option<&[u8]>],
+    ) {
         let Some(&(nx, ny)) = LNODES.get(ep).and_then(|e| e.get(node)) else {
             return;
         };
@@ -290,46 +302,54 @@ impl IntermissionRenderer {
             let bottom = top + patch_height(p);
             if left >= 0 && right < VIRTUAL_WIDTH as i32 && top >= 0 && bottom < VIRTUAL_HEIGHT as i32
             {
-                fb.draw_patch(nx, ny, p);
+                fb.draw_patch(pal_u32, nx, ny, p);
                 return;
             }
         }
         // Fallback: draw first available patch even if near edge
         if let Some(Some(p)) = patches.first() {
-            fb.draw_patch(nx, ny, p);
+            fb.draw_patch(pal_u32, nx, ny, p);
         }
     }
 
     /// Vanilla `WI_drawLF` (`wi_stuff.c:421-434`): "<LevelName> Finished!"
-    fn draw_lf(&self, fb: &mut Framebuffer, wi: &Intermission) {
+    fn draw_lf(&self, fb: &mut Framebuffer, pal_u32: &[u32; 256], wi: &Intermission) {
         let mut y = WI_TITLEY;
         if let Some(lname) = self.level_name_patch(wi, wi.current_map) {
             let x = (VIRTUAL_WIDTH as i32 - patch_width(lname)) / 2;
-            fb.draw_patch(x, y, lname);
+            fb.draw_patch(pal_u32, x, y, lname);
             y += (5 * patch_height(lname)) / 4;
         }
         if let Some(fin) = &self.finished {
             let x = (VIRTUAL_WIDTH as i32 - patch_width(fin)) / 2;
-            fb.draw_patch(x, y, fin);
+            fb.draw_patch(pal_u32, x, y, fin);
         }
     }
 
     /// Vanilla `WI_drawEL` (`wi_stuff.c:439-453`): "Entering <LevelName>"
-    fn draw_el(&self, fb: &mut Framebuffer, wi: &Intermission) {
+    fn draw_el(&self, fb: &mut Framebuffer, pal_u32: &[u32; 256], wi: &Intermission) {
         let mut y = WI_TITLEY;
         if let Some(ent) = &self.entering {
             let x = (VIRTUAL_WIDTH as i32 - patch_width(ent)) / 2;
-            fb.draw_patch(x, y, ent);
+            fb.draw_patch(pal_u32, x, y, ent);
         }
         if let Some(lname) = self.level_name_patch(wi, wi.next_map) {
             y += (5 * patch_height(lname)) / 4;
             let x = (VIRTUAL_WIDTH as i32 - patch_width(lname)) / 2;
-            fb.draw_patch(x, y, lname);
+            fb.draw_patch(pal_u32, x, y, lname);
         }
     }
 
     /// Vanilla `WI_drawNum` (`wi_stuff.c:612-666`).
-    fn draw_num(&self, fb: &mut Framebuffer, mut x: i32, y: i32, mut n: i32, mut digits: i32) -> i32 {
+    fn draw_num(
+        &self,
+        fb: &mut Framebuffer,
+        pal_u32: &[u32; 256],
+        mut x: i32,
+        y: i32,
+        mut n: i32,
+        mut digits: i32,
+    ) -> i32 {
         let fontwidth = self.num[0].as_deref().map(patch_width).unwrap_or(14);
 
         if digits < 0 {
@@ -359,7 +379,7 @@ impl IntermissionRenderer {
             digits -= 1;
             x -= fontwidth;
             if let Some(p) = &self.num[(n % 10) as usize] {
-                fb.draw_patch(x, y, p);
+                fb.draw_patch(pal_u32, x, y, p);
             }
             n /= 10;
         }
@@ -367,7 +387,7 @@ impl IntermissionRenderer {
         if neg {
             x -= 8;
             if let Some(m) = &self.wiminus {
-                fb.draw_patch(x, y, m);
+                fb.draw_patch(pal_u32, x, y, m);
             }
         }
 
@@ -375,18 +395,32 @@ impl IntermissionRenderer {
     }
 
     /// Vanilla `WI_drawPercent` (`wi_stuff.c:669-679`).
-    fn draw_percent(&self, fb: &mut Framebuffer, x: i32, y: i32, p: i32) {
+    fn draw_percent(
+        &self,
+        fb: &mut Framebuffer,
+        pal_u32: &[u32; 256],
+        x: i32,
+        y: i32,
+        p: i32,
+    ) {
         if p < 0 {
             return;
         }
         if let Some(pct) = &self.percent {
-            fb.draw_patch(x, y, pct);
+            fb.draw_patch(pal_u32, x, y, pct);
         }
-        self.draw_num(fb, x, y, p, -1);
+        self.draw_num(fb, pal_u32, x, y, p, -1);
     }
 
     /// Vanilla `WI_drawTime` (`wi_stuff.c:688-721`).
-    fn draw_time(&self, fb: &mut Framebuffer, mut x: i32, y: i32, t: i32) {
+    fn draw_time(
+        &self,
+        fb: &mut Framebuffer,
+        pal_u32: &[u32; 256],
+        mut x: i32,
+        y: i32,
+        t: i32,
+    ) {
         if t < 0 {
             return;
         }
@@ -395,11 +429,11 @@ impl IntermissionRenderer {
             let mut div = 1;
             loop {
                 let n = (t / div) % 60;
-                x = self.draw_num(fb, x, y, n, 2) - colon_w;
+                x = self.draw_num(fb, pal_u32, x, y, n, 2) - colon_w;
                 div *= 60;
                 if div == 60 || (t / div) != 0 {
                     if let Some(c) = &self.colon {
-                        fb.draw_patch(x, y, c);
+                        fb.draw_patch(pal_u32, x, y, c);
                     }
                 }
                 if (t / div) == 0 {
@@ -407,50 +441,75 @@ impl IntermissionRenderer {
                 }
             }
         } else if let Some(sucks) = &self.sucks {
-            fb.draw_patch(x - patch_width(sucks), y, sucks);
+            fb.draw_patch(pal_u32, x - patch_width(sucks), y, sucks);
         }
     }
 
     /// Vanilla `WI_drawStats` (`wi_stuff.c:1436-1468`).
-    fn draw_stats(&self, fb: &mut Framebuffer, wi: &Intermission) {
+    fn draw_stats(&self, fb: &mut Framebuffer, pal_u32: &[u32; 256], wi: &Intermission) {
         let num_h = self.num[0].as_deref().map(patch_height).unwrap_or(14);
         let lh = (3 * num_h) / 2;
 
-        self.draw_lf(fb, wi);
+        self.draw_lf(fb, pal_u32, wi);
 
         if let Some(p) = &self.kills {
-            fb.draw_patch(SP_STATSX, SP_STATSY, p);
-        }
-        self.draw_percent(fb, VIRTUAL_WIDTH as i32 - SP_STATSX, SP_STATSY, wi.cnt_kills());
-
-        if let Some(p) = &self.items {
-            fb.draw_patch(SP_STATSX, SP_STATSY + lh, p);
-        }
-        self.draw_percent(fb, VIRTUAL_WIDTH as i32 - SP_STATSX, SP_STATSY + lh, wi.cnt_items());
-
-        if let Some(p) = &self.sp_secret {
-            fb.draw_patch(SP_STATSX, SP_STATSY + 2 * lh, p);
+            fb.draw_patch(pal_u32, SP_STATSX, SP_STATSY, p);
         }
         self.draw_percent(
             fb,
+            pal_u32,
+            VIRTUAL_WIDTH as i32 - SP_STATSX,
+            SP_STATSY,
+            wi.cnt_kills(),
+        );
+
+        if let Some(p) = &self.items {
+            fb.draw_patch(pal_u32, SP_STATSX, SP_STATSY + lh, p);
+        }
+        self.draw_percent(
+            fb,
+            pal_u32,
+            VIRTUAL_WIDTH as i32 - SP_STATSX,
+            SP_STATSY + lh,
+            wi.cnt_items(),
+        );
+
+        if let Some(p) = &self.sp_secret {
+            fb.draw_patch(pal_u32, SP_STATSX, SP_STATSY + 2 * lh, p);
+        }
+        self.draw_percent(
+            fb,
+            pal_u32,
             VIRTUAL_WIDTH as i32 - SP_STATSX,
             SP_STATSY + 2 * lh,
             wi.cnt_secret(),
         );
 
         if let Some(p) = &self.time {
-            fb.draw_patch(SP_TIMEX, SP_TIMEY, p);
+            fb.draw_patch(pal_u32, SP_TIMEX, SP_TIMEY, p);
         }
-        self.draw_time(fb, (VIRTUAL_WIDTH as i32) / 2 - SP_TIMEX, SP_TIMEY, wi.cnt_time());
+        self.draw_time(
+            fb,
+            pal_u32,
+            (VIRTUAL_WIDTH as i32) / 2 - SP_TIMEX,
+            SP_TIMEY,
+            wi.cnt_time(),
+        );
 
         if let Some(p) = &self.par {
-            fb.draw_patch((VIRTUAL_WIDTH as i32) / 2 + SP_TIMEX, SP_TIMEY, p);
+            fb.draw_patch(pal_u32, (VIRTUAL_WIDTH as i32) / 2 + SP_TIMEX, SP_TIMEY, p);
         }
-        self.draw_time(fb, VIRTUAL_WIDTH as i32 - SP_TIMEX, SP_TIMEY, wi.cnt_par());
+        self.draw_time(
+            fb,
+            pal_u32,
+            VIRTUAL_WIDTH as i32 - SP_TIMEX,
+            SP_TIMEY,
+            wi.cnt_par(),
+        );
     }
 
     /// Vanilla `WI_drawNoState` / `WI_drawShowNextLoc` (`wi_stuff.c:771-816`).
-    fn draw_no_state(&self, fb: &mut Framebuffer, wi: &Intermission) {
+    fn draw_no_state(&self, fb: &mut Framebuffer, pal_u32: &[u32; 256], wi: &Intermission) {
         if wi.mode() == GameMode::Doom1 && (1..=3).contains(&wi.episode()) {
             let ep = (wi.episode() - 1) as usize;
             let last_0based = wi.current_map.saturating_sub(1) as usize;
@@ -463,19 +522,19 @@ impl IntermissionRenderer {
 
             let splat = [self.splat.as_deref()];
             for i in 0..=last.min(7) {
-                self.draw_on_lnode(fb, ep, i, &splat);
+                self.draw_on_lnode(fb, pal_u32, ep, i, &splat);
             }
             if wi.didsecret() {
-                self.draw_on_lnode(fb, ep, 8, &splat);
+                self.draw_on_lnode(fb, pal_u32, ep, 8, &splat);
             }
             if wi.snl_pointeron() {
                 let yah = [self.yah[0].as_deref(), self.yah[1].as_deref()];
-                self.draw_on_lnode(fb, ep, next_0based, &yah);
+                self.draw_on_lnode(fb, pal_u32, ep, next_0based, &yah);
             }
         }
 
         if wi.mode() != GameMode::Commercial || wi.next_map != 31 {
-            self.draw_el(fb, wi);
+            self.draw_el(fb, pal_u32, wi);
         }
     }
 }

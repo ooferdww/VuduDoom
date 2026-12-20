@@ -1103,39 +1103,53 @@ impl Menu {
     }
 
     /// Draw `TITLEPIC` for `GameState::DemoScreen`.
-    pub fn draw_title(&self, fb: &mut Framebuffer) {
+    pub fn draw_title(&self, fb: &mut Framebuffer, pal_u32: &[u32; 256]) {
         if let Some(p) = self.patches.get("TITLEPIC") {
-            fb.draw_patch(0, 0, p);
+            fb.draw_patch(pal_u32, 0, 0, p);
         } else {
-            fb.clear(0);
+            fb.clear(pal_u32, 0);
         }
     }
 
-    fn draw_patch(&self, fb: &mut Framebuffer, x: i32, y: i32, name: &str) {
+    fn draw_patch(&self, fb: &mut Framebuffer, pal_u32: &[u32; 256], x: i32, y: i32, name: &str) {
         if let Some(p) = self.patches.get(name) {
-            fb.draw_patch(x, y, p);
+            fb.draw_patch(pal_u32, x, y, p);
         }
     }
 
-    fn draw_thermo(&self, fb: &mut Framebuffer, x: i32, y: i32, width: i32, dot: i32) {
+    fn draw_thermo(
+        &self,
+        fb: &mut Framebuffer,
+        pal_u32: &[u32; 256],
+        x: i32,
+        y: i32,
+        width: i32,
+        dot: i32,
+    ) {
         let mut xx = x;
-        self.draw_patch(fb, xx, y, "M_THERML");
+        self.draw_patch(fb, pal_u32, xx, y, "M_THERML");
         xx += 8;
         for _ in 0..width {
-            self.draw_patch(fb, xx, y, "M_THERMM");
+            self.draw_patch(fb, pal_u32, xx, y, "M_THERMM");
             xx += 8;
         }
-        self.draw_patch(fb, xx, y, "M_THERMR");
-        self.draw_patch(fb, (x + 8) + dot * 8, y, "M_THERMO");
+        self.draw_patch(fb, pal_u32, xx, y, "M_THERMR");
+        self.draw_patch(fb, pal_u32, (x + 8) + dot * 8, y, "M_THERMO");
     }
 
-    fn draw_save_load_border(&self, fb: &mut Framebuffer, mut x: i32, y: i32) {
-        self.draw_patch(fb, x - 8, y + 7, "M_LSLEFT");
+    fn draw_save_load_border(
+        &self,
+        fb: &mut Framebuffer,
+        pal_u32: &[u32; 256],
+        mut x: i32,
+        y: i32,
+    ) {
+        self.draw_patch(fb, pal_u32, x - 8, y + 7, "M_LSLEFT");
         for _ in 0..24 {
-            self.draw_patch(fb, x, y + 7, "M_LSCNTR");
+            self.draw_patch(fb, pal_u32, x, y + 7, "M_LSCNTR");
             x += 8;
         }
-        self.draw_patch(fb, x, y + 7, "M_LSRGHT");
+        self.draw_patch(fb, pal_u32, x, y + 7, "M_LSRGHT");
     }
 
     fn font_char_width(&self, ch: u8) -> i32 {
@@ -1171,7 +1185,7 @@ impl Menu {
         lines * h
     }
 
-    fn write_text(&self, fb: &mut Framebuffer, x: i32, y: i32, s: &str) {
+    fn write_text(&self, fb: &mut Framebuffer, pal_u32: &[u32; 256], x: i32, y: i32, s: &str) {
         let mut cx = x;
         let mut cy = y;
         for b in s.bytes() {
@@ -1195,7 +1209,7 @@ impl Menu {
                 if cx + w > VIRTUAL_WIDTH as i32 {
                     break;
                 }
-                fb.draw_patch(cx, cy, p);
+                fb.draw_patch(pal_u32, cx, cy, p);
                 cx += w;
             } else {
                 cx += 4;
@@ -1204,14 +1218,14 @@ impl Menu {
     }
 
     /// Vanilla `M_Drawer` (`m_menu.c:1740`).
-    pub fn draw(&self, fb: &mut Framebuffer) {
+    pub fn draw(&self, fb: &mut Framebuffer, pal_u32: &[u32; 256]) {
         // 1. Centered modal message
         if let Some(msg) = &self.message_text {
             let line_h = self.font_line_height();
             let mut y = 100 - self.string_height(msg) / 2;
             for line in msg.split('\n') {
                 let x = 160 - self.string_width(line) / 2;
-                self.write_text(fb, x, y, line);
+                self.write_text(fb, pal_u32, x, y, line);
                 y += line_h;
             }
             return;
@@ -1226,32 +1240,40 @@ impl Menu {
         // 2. Page-specific header / widgets
         match self.page {
             MenuPage::Main => {
-                self.draw_patch(fb, 94, 2, "M_DOOM");
+                self.draw_patch(fb, pal_u32, 94, 2, "M_DOOM");
             }
             MenuPage::Episode => {
-                self.draw_patch(fb, 54, 38, "M_EPISOD");
+                self.draw_patch(fb, pal_u32, 54, 38, "M_EPISOD");
             }
             MenuPage::NewGame => {
-                self.draw_patch(fb, 96, 14, "M_NEWG");
-                self.draw_patch(fb, 54, 38, "M_SKILL");
+                self.draw_patch(fb, pal_u32, 96, 14, "M_NEWG");
+                self.draw_patch(fb, pal_u32, 54, 38, "M_SKILL");
             }
             MenuPage::Options => {
-                self.draw_patch(fb, 108, 15, "M_OPTTTL");
+                self.draw_patch(fb, pal_u32, 108, 15, "M_OPTTTL");
                 let detail_patch = if self.detail_level == 0 {
                     "M_GDHIGH"
                 } else {
                     "M_GDLOW"
                 };
-                self.draw_patch(fb, ox + 175, oy + LINE_HEIGHT * 2, detail_patch);
+                self.draw_patch(fb, pal_u32, ox + 175, oy + LINE_HEIGHT * 2, detail_patch);
                 let msg_patch = if self.show_messages {
                     "M_MSGON"
                 } else {
                     "M_MSGOFF"
                 };
-                self.draw_patch(fb, ox + 120, oy + LINE_HEIGHT * 1, msg_patch);
-                self.draw_thermo(fb, ox, oy + LINE_HEIGHT * 4, 9, self.screen_size as i32);
+                self.draw_patch(fb, pal_u32, ox + 120, oy + LINE_HEIGHT * 1, msg_patch);
                 self.draw_thermo(
                     fb,
+                    pal_u32,
+                    ox,
+                    oy + LINE_HEIGHT * 4,
+                    9,
+                    self.screen_size as i32,
+                );
+                self.draw_thermo(
+                    fb,
+                    pal_u32,
                     ox,
                     oy + LINE_HEIGHT * 6,
                     10,
@@ -1259,43 +1281,57 @@ impl Menu {
                 );
             }
             MenuPage::Sound => {
-                self.draw_patch(fb, 60, 38, "M_SVOL");
-                self.draw_thermo(fb, ox, oy + LINE_HEIGHT * 1, 16, self.sfx_volume as i32);
-                self.draw_thermo(fb, ox, oy + LINE_HEIGHT * 3, 16, self.music_volume as i32);
+                self.draw_patch(fb, pal_u32, 60, 38, "M_SVOL");
+                self.draw_thermo(
+                    fb,
+                    pal_u32,
+                    ox,
+                    oy + LINE_HEIGHT * 1,
+                    16,
+                    self.sfx_volume as i32,
+                );
+                self.draw_thermo(
+                    fb,
+                    pal_u32,
+                    ox,
+                    oy + LINE_HEIGHT * 3,
+                    16,
+                    self.music_volume as i32,
+                );
             }
             MenuPage::Load => {
-                self.draw_patch(fb, 72, 28, "M_LOADG");
+                self.draw_patch(fb, pal_u32, 72, 28, "M_LOADG");
                 for i in 0..SAVE_SLOT_COUNT {
                     let y = oy + LINE_HEIGHT * (i as i32);
-                    self.draw_save_load_border(fb, ox, y);
-                    self.write_text(fb, ox, y, &self.save_strings[i]);
+                    self.draw_save_load_border(fb, pal_u32, ox, y);
+                    self.write_text(fb, pal_u32, ox, y, &self.save_strings[i]);
                 }
             }
             MenuPage::Save => {
-                self.draw_patch(fb, 72, 28, "M_SAVEG");
+                self.draw_patch(fb, pal_u32, 72, 28, "M_SAVEG");
                 for i in 0..SAVE_SLOT_COUNT {
                     let y = oy + LINE_HEIGHT * (i as i32);
-                    self.draw_save_load_border(fb, ox, y);
-                    self.write_text(fb, ox, y, &self.save_strings[i]);
+                    self.draw_save_load_border(fb, pal_u32, ox, y);
+                    self.write_text(fb, pal_u32, ox, y, &self.save_strings[i]);
                 }
                 if let Some(editor) = &self.save_editor {
                     let x = ox + self.string_width(&self.save_strings[editor.slot]);
                     let y = oy + LINE_HEIGHT * (editor.slot as i32);
-                    self.write_text(fb, x, y, "_");
+                    self.write_text(fb, pal_u32, x, y, "_");
                 }
             }
             MenuPage::ReadThis1 => {
                 if self.mode == GameMode::Commercial || !self.patches.contains_key("HELP1") {
-                    self.draw_patch(fb, 0, 0, "HELP");
+                    self.draw_patch(fb, pal_u32, 0, 0, "HELP");
                 } else {
-                    self.draw_patch(fb, 0, 0, "HELP1");
+                    self.draw_patch(fb, pal_u32, 0, 0, "HELP1");
                 }
             }
             MenuPage::ReadThis2 => {
                 if self.has_episode4 || !self.patches.contains_key("HELP2") {
-                    self.draw_patch(fb, 0, 0, "CREDIT");
+                    self.draw_patch(fb, pal_u32, 0, 0, "CREDIT");
                 } else {
-                    self.draw_patch(fb, 0, 0, "HELP2");
+                    self.draw_patch(fb, pal_u32, 0, 0, "HELP2");
                 }
             }
         }
@@ -1305,7 +1341,7 @@ impl Menu {
         let mut y = oy;
         for item in &items {
             if !item.patch.is_empty() {
-                self.draw_patch(fb, ox, y, item.patch);
+                self.draw_patch(fb, pal_u32, ox, y, item.patch);
             }
             y += LINE_HEIGHT;
         }
@@ -1318,6 +1354,7 @@ impl Menu {
         };
         self.draw_patch(
             fb,
+            pal_u32,
             ox + SKULL_X_OFF,
             oy - 5 + (self.item_on as i32) * LINE_HEIGHT,
             skull,

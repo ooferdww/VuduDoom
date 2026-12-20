@@ -247,58 +247,75 @@ impl StatusBar {
     }
 
     /// Draw the full status bar into `fb` (`st_stuff.c` coordinates).
-    pub fn draw(&self, fb: &mut Framebuffer, body: &PlayerBody) {
+    pub fn draw(&self, fb: &mut Framebuffer, pal_u32: &[u32; 256], body: &PlayerBody) {
         // Background bar & arms panel
-        fb.draw_patch(0, VIRTUAL_VIEW_HEIGHT as i32, &self.sbar);
-        fb.draw_patch(104, 168, &self.armsbg);
+        fb.draw_patch(pal_u32, 0, VIRTUAL_VIEW_HEIGHT as i32, &self.sbar);
+        fb.draw_patch(pal_u32, 104, 168, &self.armsbg);
 
         // Ready weapon ammo (right-aligned at x=44, y=171)
         let ammo_type = WeaponState::weapon_ammo_type(body.weapons.ready_weapon);
         if ammo_type != AM_NOAMMO {
-            self.draw_num(fb, 44, 171, body.weapons.ammo[ammo_type], 3, true);
+            self.draw_num(fb, pal_u32, 44, 171, body.weapons.ammo[ammo_type], 3, true);
         }
 
         // Health & armor
-        self.draw_num(fb, 90, 171, body.health, 3, true);
-        fb.draw_patch(90, 171, &self.tallpercent);
-        self.draw_num(fb, 221, 171, body.armorpoints, 3, true);
-        fb.draw_patch(221, 171, &self.tallpercent);
+        self.draw_num(fb, pal_u32, 90, 171, body.health, 3, true);
+        fb.draw_patch(pal_u32, 90, 171, &self.tallpercent);
+        self.draw_num(fb, pal_u32, 221, 171, body.armorpoints, 3, true);
+        fb.draw_patch(pal_u32, 221, 171, &self.tallpercent);
 
         // Arms ownership (weapons 2..=7 -> indices 1..=6)
         for i in 0..6 {
             let x = 111 + (i as i32 % 3) * 12;
             let y = 172 + (i as i32 / 3) * 10;
             if body.weapons.owned[i + 1] {
-                fb.draw_patch(x, y, &self.shortnum[i + 2]);
+                fb.draw_patch(pal_u32, x, y, &self.shortnum[i + 2]);
             } else {
-                fb.draw_patch(x, y, &self.arms_gray[i]);
+                fb.draw_patch(pal_u32, x, y, &self.arms_gray[i]);
             }
         }
 
         // Face
         if let Some(face_patch) = self.faces.get(self.face_index) {
-            fb.draw_patch(143, 168, face_patch);
+            fb.draw_patch(pal_u32, 143, 168, face_patch);
         }
 
         // Keycards / skulls (slots 0=blue, 1=yellow, 2=red)
         let key_y = [171, 181, 191];
         for i in 0..3 {
             if body.cards[i + 3] {
-                fb.draw_patch(239, key_y[i], &self.keys[i + 3]);
+                fb.draw_patch(pal_u32, 239, key_y[i], &self.keys[i + 3]);
             } else if body.cards[i] {
-                fb.draw_patch(239, key_y[i], &self.keys[i]);
+                fb.draw_patch(pal_u32, 239, key_y[i], &self.keys[i]);
             }
         }
 
         // 4 ammo counters & max ammo (clip, shell, cell, missile)
         let ammo_y = [173, 179, 191, 185];
         for i in 0..4 {
-            self.draw_num(fb, 288, ammo_y[i], body.weapons.ammo[i], 3, false);
-            self.draw_num(fb, 314, ammo_y[i], body.weapons.max_ammo[i], 3, false);
+            self.draw_num(fb, pal_u32, 288, ammo_y[i], body.weapons.ammo[i], 3, false);
+            self.draw_num(
+                fb,
+                pal_u32,
+                314,
+                ammo_y[i],
+                body.weapons.max_ammo[i],
+                3,
+                false,
+            );
         }
     }
 
-    fn draw_num(&self, fb: &mut Framebuffer, mut x: i32, y: i32, mut num: i32, max_digits: i32, tall: bool) {
+    fn draw_num(
+        &self,
+        fb: &mut Framebuffer,
+        pal_u32: &[u32; 256],
+        mut x: i32,
+        y: i32,
+        mut num: i32,
+        max_digits: i32,
+        tall: bool,
+    ) {
         let font = if tall { &self.tallnum } else { &self.shortnum };
         if font[0].len() < 2 {
             return;
@@ -312,18 +329,18 @@ impl StatusBar {
             num = -num;
         }
         if num == 0 {
-            fb.draw_patch(x - w, y, &font[0]);
+            fb.draw_patch(pal_u32, x - w, y, &font[0]);
             return;
         }
         let mut digits = max_digits;
         while num > 0 && digits > 0 {
             x -= w;
-            fb.draw_patch(x, y, &font[(num % 10) as usize]);
+            fb.draw_patch(pal_u32, x, y, &font[(num % 10) as usize]);
             num /= 10;
             digits -= 1;
         }
         if neg && tall && !self.tallminus.is_empty() {
-            fb.draw_patch(x - 8, y, &self.tallminus);
+            fb.draw_patch(pal_u32, x - 8, y, &self.tallminus);
         }
     }
 }

@@ -15,7 +15,7 @@ use crate::render::textures::{
     clip_patch_post_length, next_patch_post_top, TextureAtlas, WallTexture,
 };
 use crate::render::{
-    Framebuffer, VIRTUAL_HEIGHT, VIRTUAL_VIEW_HEIGHT, VIRTUAL_WIDTH,
+    ColorTables, Framebuffer, ShadeRow, VIRTUAL_HEIGHT, VIRTUAL_VIEW_HEIGHT, VIRTUAL_WIDTH,
 };
 
 /// Native vertical projection relative to horizontal projection for a 4:3
@@ -34,7 +34,8 @@ const FUZZ_TABLE: [i32; 50] = [
     1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, -1, -1, -1, 1, 1, 1, 1, -1, 1, 1, -1, 1,
 ];
 
-/// Vanilla fuzz shadow colormap (`colormaps[6*256]`, `doom_og/r_draw.c:358`).
+/// Vanilla fuzz shadow colormap index (`colormaps[6*256]`, `doom_og/r_draw.c:358`).
+#[cfg(test)]
 const FUZZ_SHADE: usize = 6;
 
 /// Dynamic visplane row budget: one sentinel slot on each side of the active
@@ -50,48 +51,78 @@ fn initial_clip_arrays(render_width: usize, view_height: usize) -> (Vec<i32>, Ve
     (vec![0; render_width], vec![view_height as i32; render_width])
 }
 
-/// Normalized Vanilla `scalelight` distance index (walls/sprites) independent of
-/// the active native view width (`prboom2/src/r_segs.c:348`, `r_things.c:915`).
+/// Convert a continuous source-row coordinate (`0.0..=31.0`, 0 brightest)
+/// into the 256-level smooth lighting LUT.
 #[inline]
-fn scalelight_index(
+fn smooth_shade_row(row_f: f64) -> ShadeRow {
+    let level = (row_f * 255.0 / 31.0).round().clamp(0.0, 255.0) as u8;
+    ShadeRow::Smooth(level)
+}
+
+/// Continuous 256-step wall/sprite lighting derivation. Mirrors Vanilla
+/// `scalelight` but keeps the sector light/start map/distance coordinate
+/// fractional instead of truncating to a 32-row index.
+#[inline]
+fn scalelight_shade(
     fixed_colormap: Option<usize>,
     extralight: i32,
     sector_light: i16,
     dist: f64,
     contrast: i32,
-) -> usize {
+) -> ShadeRow {
     if let Some(cm) = fixed_colormap {
-        return cm;
+        return ShadeRow::exact_row(cm);
     }
-    let lightnum = ((sector_light.clamp(0, 255) as i32) >> 4) + extralight + contrast;
-    let startmap = (15 - lightnum.clamp(0, 15)) * 4;
+    let lightnum_f = (sector_light.clamp(0, 255) as f64 / 16.0
+        + extralight as f64
+        + contrast as f64)
+        .clamp(0.0, 15.0);
+    let startmap_f = (15.0 - lightnum_f) * 4.0;
     // Vanilla/PrBoom scalelight is tuned for a 320-wide reference:
     // `index = (rw_scale * 160 / wide_centerx) >> LIGHTSCALESHIFT`. With
     // `rw_scale = view_width / 2 / dist`, that normalizes to
     // `(160 / dist) * 16 = 2560 / dist`, independent of native width and
     // detail level. Normalize before clamping to MAXLIGHTSCALE-1 so wide
     // framebuffers get the same distance falloff as Vanilla 320x200.
-    let j = ((8.0 * (VIRTUAL_WIDTH as f64)) / dist.max(1e-6)) as i32;
-    let j = j.clamp(0, MAXLIGHTSCALE - 1);
-    (startmap - j / 2).clamp(0, 31) as usize
+    let j_f = (8.0 * VIRTUAL_WIDTH as f64 / dist.max(1e-6))
+        .clamp(0.0, (MAXLIGHTSCALE - 1) as f64);
+    let row_f = (startmap_f - j_f * 0.5).clamp(0.0, 31.0);
+    smooth_shade_row(row_f)
 }
 
-/// Vanilla `zlight` floor/ceiling lighting index from world distance.
+/// Continuous 256-step floor/ceiling lighting derivation from world distance.
 #[inline]
-fn zlight_index(
+fn zlight_shade(
     fixed_colormap: Option<usize>,
     extralight: i32,
     sector_light: i16,
     dist: f64,
-) -> usize {
+) -> ShadeRow {
     if let Some(cm) = fixed_colormap {
-        return cm;
+        return ShadeRow::exact_row(cm);
     }
-    let lightnum = ((sector_light.clamp(0, 255) as i32) >> 4) + extralight;
-    let startmap = (15 - lightnum.clamp(0, 15)) * 4;
-    let j = ((dist / 16.0) as i32).clamp(0, 127);
-    let scale = 160 / (j + 1);
-    (startmap - scale / 2).clamp(0, 31) as usize
+    let lightnum_f =
+        (sector_light.clamp(0, 255) as f64 / 16.0 + extralight as f64).clamp(0.0, 15.0);
+    let startmap_f = (15.0 - lightnum_f) * 4.0;
+    let j_f = (dist / 16.0).clamp(0.0, 127.0);
+    let scale_f = 160.0 / (j_f + 1.0);
+    let row_f = (startmap_f - scale_f * 0.5).clamp(0.0, 31.0);
+    smooth_shade_row(row_f)
+}
+
+/// Continuous 256-step psprites/weapon lighting. Matches the wall formula at
+/// `j_f = MAXLIGHTSCALE - 1` (47.0), independent of native resolution.
+#[inline]
+fn weapon_shade(fixed_colormap: Option<usize>, extralight: i32, sector_light: i16) -> ShadeRow {
+    if let Some(cm) = fixed_colormap {
+        return ShadeRow::exact_row(cm);
+    }
+    let lightnum_f =
+        (sector_light.clamp(0, 255) as f64 / 16.0 + extralight as f64).clamp(0.0, 15.0);
+    let startmap_f = (15.0 - lightnum_f) * 4.0;
+    let j_f = (MAXLIGHTSCALE - 1) as f64;
+    let row_f = (startmap_f - j_f * 0.5).clamp(0.0, 31.0);
+    smooth_shade_row(row_f)
 }
 
 #[inline]
@@ -124,7 +155,7 @@ fn reset_fuzz_col(fuzzpos: &mut usize, col_height: i32, cell_size: usize) {
 #[allow(clippy::too_many_arguments)]
 fn fill_fuzz_cell(
     fb: &mut Framebuffer,
-    atlas: &TextureAtlas,
+    tables: &ColorTables,
     view: ViewRect,
     x0_local: i32,
     x1_local: i32,
@@ -156,7 +187,7 @@ fn fill_fuzz_cell(
     let src_x = abs_x0.clamp(0, fb.width as i32 - 1) as usize;
     let src_y = (abs_y0 + offset).clamp(view_y0, (view_y1 - 1).max(view_y0)) as usize;
     let bg = fb.pixels[src_y * fb.width + src_x];
-    let px = atlas.shade(bg, FUZZ_SHADE);
+    let px = tables.fuzz_shade(bg);
 
     for y in abs_y0..abs_y1 {
         let row = y as usize * fb.width;
@@ -173,7 +204,7 @@ fn fill_fuzz_cell(
 #[allow(clippy::too_many_arguments)]
 fn fill_fuzz_run(
     fb: &mut Framebuffer,
-    atlas: &TextureAtlas,
+    tables: &ColorTables,
     view: ViewRect,
     x0_local: i32,
     x1_local: i32,
@@ -188,7 +219,7 @@ fn fill_fuzz_run(
     while y < y_end {
         let next_boundary = ((y / cell) + 1) * cell;
         let cell_y1 = y_end.min(next_boundary);
-        fill_fuzz_cell(fb, atlas, view, x0_local, x1_local, y, cell_y1, fuzzpos);
+        fill_fuzz_cell(fb, tables, view, x0_local, x1_local, y, cell_y1, fuzzpos);
         y = cell_y1;
     }
 }
@@ -365,15 +396,15 @@ impl ViewBorder {
         }
     }
 
-    pub fn draw(&self, fb: &mut Framebuffer, screenblocks: u8) {
+    pub fn draw(&self, fb: &mut Framebuffer, pal_u32: &[u32; 256], screenblocks: u8) {
         let view = virtual_view_rect(screenblocks);
         if view.width >= VIRTUAL_WIDTH {
             return;
         }
         if let Some(flat) = &self.flat {
-            fb.fill_flat_64(flat);
+            fb.fill_flat_64(pal_u32, flat);
         } else {
-            fb.clear(0);
+            fb.clear(pal_u32, 0);
         }
 
         let vx = view.x as i32;
@@ -383,35 +414,35 @@ impl ViewBorder {
 
         if let Some(p) = &self.brdr_t {
             for x in (0..vw).step_by(8) {
-                fb.draw_patch(vx + x, vy - 8, p);
+                fb.draw_patch(pal_u32, vx + x, vy - 8, p);
             }
         }
         if let Some(p) = &self.brdr_b {
             for x in (0..vw).step_by(8) {
-                fb.draw_patch(vx + x, vy + vh, p);
+                fb.draw_patch(pal_u32, vx + x, vy + vh, p);
             }
         }
         if let Some(p) = &self.brdr_l {
             for y in (0..vh).step_by(8) {
-                fb.draw_patch(vx - 8, vy + y, p);
+                fb.draw_patch(pal_u32, vx - 8, vy + y, p);
             }
         }
         if let Some(p) = &self.brdr_r {
             for y in (0..vh).step_by(8) {
-                fb.draw_patch(vx + vw, vy + y, p);
+                fb.draw_patch(pal_u32, vx + vw, vy + y, p);
             }
         }
         if let Some(p) = &self.brdr_tl {
-            fb.draw_patch(vx - 8, vy - 8, p);
+            fb.draw_patch(pal_u32, vx - 8, vy - 8, p);
         }
         if let Some(p) = &self.brdr_tr {
-            fb.draw_patch(vx + vw, vy - 8, p);
+            fb.draw_patch(pal_u32, vx + vw, vy - 8, p);
         }
         if let Some(p) = &self.brdr_bl {
-            fb.draw_patch(vx - 8, vy + vh, p);
+            fb.draw_patch(pal_u32, vx - 8, vy + vh, p);
         }
         if let Some(p) = &self.brdr_br {
-            fb.draw_patch(vx + vw, vy + vh, p);
+            fb.draw_patch(pal_u32, vx + vw, vy + vh, p);
         }
     }
 }
@@ -716,6 +747,7 @@ struct DrawSeg {
 
 struct RenderCtx<'a> {
     fb: &'a mut Framebuffer,
+    tables: &'a ColorTables,
     level: &'a Level,
     rmap: &'a RenderMap,
     atlas: &'a TextureAtlas,
@@ -747,7 +779,7 @@ struct RenderCtx<'a> {
 
 impl<'a> RenderCtx<'a> {
     #[inline]
-    fn put_pixel(&mut self, col: usize, row: usize, px: u8) {
+    fn put_pixel(&mut self, col: usize, row: usize, px: u32) {
         let dst_y = self.view.y + row;
         let dst_x = self.view.x + (col << self.detail_shift);
         if dst_y >= self.fb.height || dst_x >= self.fb.width {
@@ -760,16 +792,29 @@ impl<'a> RenderCtx<'a> {
         }
     }
 
-    /// Exact Vanilla `scalelight[lightnum][j]` (`r_main.c:745-759`) for walls and sprites.
+    /// Continuous 256-step variant of Vanilla `scalelight[lightnum][j]`
+    /// (`r_main.c:745-759`) for walls and sprites.
     #[inline]
-    fn scalelight(&self, sector_light: i16, dist: f64, contrast: i32) -> usize {
-        scalelight_index(self.fixed_colormap, self.extralight, sector_light, dist, contrast)
+    fn scalelight(&self, sector_light: i16, dist: f64, contrast: i32) -> ShadeRow {
+        scalelight_shade(
+            self.fixed_colormap,
+            self.extralight,
+            sector_light,
+            dist,
+            contrast,
+        )
     }
 
-    /// Exact Vanilla `zlight[lightnum][j]` (`r_main.c:614-642`) for floor/ceiling planes.
+    /// Continuous 256-step variant of Vanilla `zlight[lightnum][j]`
+    /// (`r_main.c:614-642`) for floor/ceiling planes.
     #[inline]
-    fn zlight(&self, sector_light: i16, dist: f64) -> usize {
-        zlight_index(self.fixed_colormap, self.extralight, sector_light, dist)
+    fn zlight(&self, sector_light: i16, dist: f64) -> ShadeRow {
+        zlight_shade(
+            self.fixed_colormap,
+            self.extralight,
+            sector_light,
+            dist,
+        )
     }
 
     /// Conservative `R_CheckBBox` (`doom_og/r_bsp.c:381-487`): returns `false` only when
@@ -1572,21 +1617,23 @@ impl<'a> RenderCtx<'a> {
         dist: f64,
         focal_y: f64,
         tex: Option<&WallTexture>,
-        shade: usize,
+        shade: ShadeRow,
     ) {
         let half_h = (self.view.height as f64) * 0.5;
         let inv_focal = dist / focal_y;
         let y0 = y0.max(0);
         let y1 = y1.min(self.view.height as i32);
+        let tables = self.tables;
+        let row = tables.row(shade);
         if let Some(t) = tex {
             for y in y0..y1 {
                 let world_z = self.vz - ((y as f64) - half_h) * inv_focal;
                 let v = (v_anchor - world_z).floor() as i32;
-                let px = self.atlas.shade(t.sample(u, v), shade);
+                let px = row[t.sample(u, v) as usize];
                 self.put_pixel(x, y as usize, px);
             }
         } else {
-            let px = self.atlas.shade(84, shade);
+            let px = row[84];
             for y in y0..y1 {
                 self.put_pixel(x, y as usize, px);
             }
@@ -1597,6 +1644,7 @@ impl<'a> RenderCtx<'a> {
         let y0 = y0.max(0);
         let y1 = y1.min(self.view.height as i32);
         let fixed_colormap = self.fixed_colormap;
+        let tables = self.tables;
         if let Some(sky) = sky_tex {
             let half_w = (self.render_width as f64) * 0.5;
             let focal_x = half_w;
@@ -1606,20 +1654,20 @@ impl<'a> RenderCtx<'a> {
             let inv_scale = self.sky_vscale;
             for y in y0..y1 {
                 let v = (100.0 + ((y as f64) - centery) * inv_scale).floor() as i32;
-                let color = sky.sample(u, v);
+                let idx = sky.sample(u, v);
                 // Doom's Vanilla sky path ignores fixedcolormap; apply the
                 // active fixed colormap (invulnerability/infrared) here while
-                // leaving normal sky full-bright (PrBoom r_plane.c:595-596).
+                // leaving normal sky on the base palette (PrBoom r_plane.c:595-596).
                 let color = match fixed_colormap {
-                    Some(cm) => self.atlas.shade(color, cm),
-                    None => color,
+                    Some(cm) => tables.row(ShadeRow::exact_row(cm))[idx as usize],
+                    None => tables.pal_u32[idx as usize],
                 };
                 self.put_pixel(x, y as usize, color);
             }
         } else {
             let fallback = match fixed_colormap {
-                Some(cm) => self.atlas.shade(196, cm),
-                None => 196,
+                Some(cm) => tables.row(ShadeRow::exact_row(cm))[196],
+                None => tables.pal_u32[196],
             };
             for y in y0..y1 {
                 self.put_pixel(x, y as usize, fallback);
@@ -1672,7 +1720,8 @@ impl<'a> RenderCtx<'a> {
             } else {
                 104
             };
-            let shaded = self.atlas.shade(color, shade);
+            let tables = self.tables;
+            let shaded = tables.row(shade)[color as usize];
             self.put_pixel(x, y as usize, shaded);
         }
     }
@@ -1744,11 +1793,13 @@ impl<'a> RenderCtx<'a> {
                 let shade = self.scalelight(front_sec.light_level, dist, contrast);
                 let inv_focal = dist / focal_y;
                 let xu = x as usize;
+                let tables = self.tables;
+                let row = tables.row(shade);
                 for y in ct..cb {
                     let world_z = self.vz - ((y as f64) - half_h) * inv_focal;
                     let v = (v_anchor - world_z).floor() as i32;
                     if let Some(color) = tex.sample_masked(u, v) {
-                        let shaded = self.atlas.shade(color, shade);
+                        let shaded = row[color as usize];
                         self.put_pixel(xu, y as usize, shaded);
                     }
                 }
@@ -1998,10 +2049,12 @@ impl<'a> RenderCtx<'a> {
                 continue;
             };
             let shade = if fullbright && self.fixed_colormap.is_none() {
-                0
+                ShadeRow::Fixed(0)
             } else {
                 self.scalelight(self.level.sectors[sec_idx].light_level, tz, 0)
             };
+            let tables = self.tables;
+            let shade_row = tables.row(shade);
 
             let ix1 = x1.max(0);
             let ix2 = x2.min((self.render_width as i32) - 1);
@@ -2143,7 +2196,7 @@ impl<'a> RenderCtx<'a> {
                                                         col_height += cy1 - cy0;
                                                         fill_fuzz_run(
                                                             self.fb,
-                                                            self.atlas,
+                                                            tables,
                                                             self.view,
                                                             cell_x_start,
                                                             cell_x_end,
@@ -2238,7 +2291,7 @@ impl<'a> RenderCtx<'a> {
                                 } else {
                                     raw_px
                                 };
-                                let px = self.atlas.shade(pal_px, shade);
+                                let px = shade_row[pal_px as usize];
                                 self.put_pixel(xu, sy as usize, px);
                             }
                         }
@@ -2257,13 +2310,14 @@ impl<'a> RenderCtx<'a> {
 #[allow(clippy::too_many_arguments)]
 fn draw_psprite(
     fb: &mut Framebuffer,
+    tables: &ColorTables,
     atlas: &TextureAtlas,
     view: ViewRect,
     detail_shift: usize,
     frame: doom_sim::weapons::PspriteFrame,
     ps_sx: f64,
     ps_sy: f64,
-    weapon_shade: usize,
+    weapon_shade: ShadeRow,
     fixed_colormap: Option<usize>,
     fuzzy: bool,
     fuzzpos: &mut usize,
@@ -2300,12 +2354,13 @@ fn draw_psprite(
     let origin_x = ps_sx - (left_offset as f64);
 
     let shade = if let Some(cm) = fixed_colormap {
-        cm
+        ShadeRow::exact_row(cm)
     } else if frame.fullbright {
-        0
+        ShadeRow::Fixed(0)
     } else {
         weapon_shade
     };
+    let shade_row = tables.row(shade);
 
     let fuzz_cell_h = fuzz_cell_size(fb.height);
     let fuzz_cell_w = fuzz_cell_h.max(1usize << detail_shift);
@@ -2381,7 +2436,7 @@ fn draw_psprite(
                                         col_height += cy1 - cy0;
                                         fill_fuzz_run(
                                             fb,
-                                            atlas,
+                                            tables,
                                             view,
                                             cell_x_start,
                                             cell_x_end,
@@ -2462,7 +2517,7 @@ fn draw_psprite(
                         }
                         let dst_idx = dst_y * fb.width + screen_x;
                         let raw = patch[data_start + (row as usize)];
-                        let px = atlas.shade(raw, shade);
+                        let px = shade_row[raw as usize];
                         fb.pixels[dst_idx] = px;
                         if detail_shift != 0 && screen_x + 1 < fb.width {
                             fb.pixels[dst_idx + 1] = px;
@@ -2479,6 +2534,7 @@ fn draw_psprite(
 /// Draw all active player psprites (`R_DrawPlayerSprites`: `ps_weapon` then `ps_flash`).
 fn draw_player_sprites(
     fb: &mut Framebuffer,
+    tables: &ColorTables,
     body: &PlayerBody,
     level: &Level,
     atlas: &TextureAtlas,
@@ -2491,15 +2547,12 @@ fn draw_player_sprites(
     let ss_idx = level.point_in_subsector(body.x, body.y);
     let sec_idx = level.subsectors.get(ss_idx).map(|s| s.sector).unwrap_or(0);
     let sector_light = level.sectors.get(sec_idx).map(|s| s.light_level).unwrap_or(255);
-    let lightnum = ((sector_light.clamp(0, 255) as i32) >> 4) + body.extralight;
-    let startmap = (15 - lightnum.clamp(0, 15)) * 4;
     // Vanilla `R_DrawPSprite` uses `spritelights[MAXLIGHTSCALE-1]`
     // (`doom_og/r_things.c:734-735`), i.e. `startmap - 47/2`, independent of
     // the native view width. PrBoom normalizes the scalelight index to the
     // 320-wide reference table, so the weapon shade does not change with
-    // resolution.
-    let max_light_index = MAXLIGHTSCALE - 1;
-    let weapon_shade = (startmap - max_light_index / 2).clamp(0, 31) as usize;
+    // resolution. The continuous 256-step derivation keeps fractional rows.
+    let weapon_shade = weapon_shade(fixed_colormap, body.extralight, sector_light);
 
     let fuzzy = body.invisibility_tics > 4 * 32
         || (body.invisibility_tics > 0 && (body.invisibility_tics & 8) != 0);
@@ -2510,6 +2563,7 @@ fn draw_player_sprites(
     if let Some(frame) = body.weapons.weapon_frame(level.level_time) {
         draw_psprite(
             fb,
+            tables,
             atlas,
             view,
             detail_shift,
@@ -2526,6 +2580,7 @@ fn draw_player_sprites(
     if let Some(frame) = body.weapons.flash_frame() {
         draw_psprite(
             fb,
+            tables,
             atlas,
             view,
             detail_shift,
@@ -2546,6 +2601,7 @@ fn draw_player_sprites(
 pub fn render_viewport(
     fb: &mut Framebuffer,
     renderer: &mut ViewportRenderer,
+    tables: &ColorTables,
     body: &PlayerBody,
     level: &Level,
     rmap: &RenderMap,
@@ -2566,9 +2622,10 @@ pub fn render_viewport(
     // one virtual sky texel per virtual y row independent of view width.
     let sky_vscale = VIRTUAL_HEIGHT as f64 / fb.height as f64;
     let fb_width = fb.width;
+    let clear_color = tables.pal_u32[0];
     for vy in 0..view.height {
         let row_start = (view.y + vy) * fb_width + view.x;
-        fb.pixels[row_start..row_start + view.width].fill(0);
+        fb.pixels[row_start..row_start + view.width].fill(clear_color);
     }
     let angle_rad = (body.angle as f64) * (std::f64::consts::TAU / 4_294_967_296.0);
     let bob_f = fixed_to_f64(body.bob);
@@ -2600,6 +2657,7 @@ pub fn render_viewport(
 
     let mut ctx = RenderCtx {
         fb,
+        tables,
         level,
         rmap,
         atlas,
@@ -2640,6 +2698,7 @@ pub fn render_viewport(
     ctx.draw_masked_segs();
     draw_player_sprites(
         ctx.fb,
+        tables,
         body,
         level,
         atlas,
@@ -2654,8 +2713,25 @@ pub fn render_viewport(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::test_solid_patch;
+    use crate::render::{test_solid_patch, Palette};
     use doom_sim::weapons::PspriteFrame;
+
+    /// Deterministic test palette/colormap tables. Gamma 0 maps source palette
+    /// index `i` to RGB `(g(i), g(i), g(i))`; indices used by these tests avoid
+    /// the single gamma-0 collision (127/128).
+    fn test_color_tables(colormap: &[u8]) -> ColorTables {
+        // A single 768-byte palette makes missing later PLAYPAL entries clone
+        // palette 0 inside `Palette::from_playpal`.
+        let mut playpal = vec![0u8; 768];
+        for i in 0..256 {
+            let v = i as u8;
+            playpal[i * 3] = v;
+            playpal[i * 3 + 1] = v;
+            playpal[i * 3 + 2] = v;
+        }
+        let pal = Palette::from_playpal(&playpal);
+        ColorTables::build(&pal, colormap, 0)
+    }
 
     #[test]
     fn view_rect_maps_virtual_canvas_into_native_framebuffer() {
@@ -2703,26 +2779,41 @@ mod tests {
     }
 
     #[test]
-    fn scalelight_normalizes_distance_to_virtual_width() {
-        // Mid-sector light 128 -> startmap 28. At 100 map units the normalized
-        // j is `2560/100 = 25`, so index = 28 - 12 = 16 at any native width.
-        assert_eq!(scalelight_index(None, 0, 128, 100.0, 0), 16);
-        // Farther surfaces brighten; very near surfaces clamp at MAXLIGHTSCALE-1.
-        assert_eq!(scalelight_index(None, 0, 128, 1000.0, 0), 27);
-        assert_eq!(scalelight_index(None, 0, 128, 1.0, 0), 5);
+    fn lighting_uses_continuous_256_step_rows_and_fixed_bypass() {
+        // Mid-sector light 128 -> startmap 28. At 100 map units normalized
+        // j = 2560/100 = 25.6, row = 28 - 12.8 = 15.2 -> level 125.
+        assert_eq!(scalelight_shade(None, 0, 128, 100.0, 0), ShadeRow::Smooth(125));
+        // Farther surfaces brighten (row 26.72 -> level 220); very near
+        // surfaces clamp j to MAXLIGHTSCALE-1=47 (row 4.5 -> level 37).
+        assert_eq!(scalelight_shade(None, 0, 128, 1000.0, 0), ShadeRow::Smooth(220));
+        assert_eq!(scalelight_shade(None, 0, 128, 1.0, 0), ShadeRow::Smooth(37));
         // Fixed colormaps bypass lighting (invulnerability/infrared).
-        assert_eq!(scalelight_index(Some(32), 4, 0, 1.0, 3), 32);
-        // Extralight and contrast add to startmap; result is always 0..31.
-        assert!(scalelight_index(None, 2, 112, 200.0, 1) <= 31);
-        assert_eq!(scalelight_index(None, 0, 255, 10.0, 0), 0);
-        // zlight uses Vanilla fixed-point distance bins and clamps.
-        // startmap 28; dist 0/16 clamp scale/2 subtraction to bright 0;
-        // dist 255 -> j=15, scale=160/16=10, index=28-5=23.
-        assert_eq!(zlight_index(None, 0, 128, 0.0), 0);
-        assert_eq!(zlight_index(None, 0, 128, 16.0), 0);
-        assert_eq!(zlight_index(None, 0, 128, 255.0), 23);
-        assert_eq!(zlight_index(None, 0, 128, 4096.0), 28);
-        assert_eq!(zlight_index(Some(1), 0, 0, 0.0), 1);
+        assert_eq!(scalelight_shade(Some(32), 4, 0, 1.0, 3), ShadeRow::Invulnerable);
+        assert_eq!(scalelight_shade(Some(1), 4, 0, 1.0, 3), ShadeRow::Fixed(1));
+        // Extralight (+2) and fake contrast (+1) shift startmap: lightnum 10,
+        // startmap 20, j=12.8, row=13.6 -> level round(13.6*255/31)=112.
+        assert_eq!(
+            scalelight_shade(None, 2, 112, 200.0, 1),
+            ShadeRow::Smooth(112)
+        );
+        assert_eq!(scalelight_shade(None, 0, 255, 10.0, 0), ShadeRow::Smooth(0));
+        assert_eq!(scalelight_shade(None, 0, 0, 10.0, 0), ShadeRow::Smooth(255));
+
+        // zlight: startmap 28.
+        // dist 0/16 clamp the scale subtraction to the brightest row 0.
+        assert_eq!(zlight_shade(None, 0, 128, 0.0), ShadeRow::Smooth(0));
+        assert_eq!(zlight_shade(None, 0, 128, 16.0), ShadeRow::Smooth(0));
+        // dist 240 -> j=15, scale=10, row=23 -> level round(23*255/31)=189.
+        assert_eq!(zlight_shade(None, 0, 128, 240.0), ShadeRow::Smooth(189));
+        // dist 4096 clamps j=127 -> scale=1.25, row=27.375 -> level 225.
+        assert_eq!(zlight_shade(None, 0, 128, 4096.0), ShadeRow::Smooth(225));
+        assert_eq!(zlight_shade(Some(1), 0, 0, 0.0), ShadeRow::Fixed(1));
+
+        // Psprites use j = 47: light 128 -> row 4.5 -> level 37.
+        assert_eq!(weapon_shade(None, 0, 128), ShadeRow::Smooth(37));
+        assert_eq!(weapon_shade(Some(32), 0, 128), ShadeRow::Invulnerable);
+        assert_eq!(weapon_shade(None, 0, 255), ShadeRow::Smooth(0));
+        assert_eq!(weapon_shade(None, 0, 0), ShadeRow::Smooth(255));
     }
 
     #[test]
@@ -2752,7 +2843,8 @@ mod tests {
         for c in 0..256usize {
             colormap[FUZZ_SHADE * 256 + c] = 255 - c as u8;
         }
-        let atlas = TextureAtlas::test_atlas(colormap);
+        let tables = test_color_tables(&colormap);
+        let pal_u32 = &tables.pal_u32;
         let view = ViewRect {
             x: 64,
             y: 48,
@@ -2760,20 +2852,24 @@ mod tests {
             height: 20,
         };
         let mut fb = Framebuffer::new(160, 100);
-        fb.clear(99);
+        fb.clear(pal_u32, 99);
         for y in view.y..view.y + view.height {
             for x in view.x..view.x + view.width {
-                fb.pixels[y * fb.width + x] = ((x + y) % 40) as u8;
+                fb.pixels[y * fb.width + x] = pal_u32[((x + y) % 40) as usize];
             }
         }
         // Out-of-view coordinates must be clipped, never leak into the border.
         let mut fuzzpos = 0usize;
-        fill_fuzz_run(&mut fb, &atlas, view, -4, 40, -2, 30, 4, &mut fuzzpos);
+        fill_fuzz_run(&mut fb, &tables, view, -4, 40, -2, 30, 4, &mut fuzzpos);
         for y in 0..fb.height {
             for x in 0..fb.width {
                 let inside = x >= 64 && x < 96 && y >= 48 && y < 68;
                 if !inside {
-                    assert_eq!(fb.pixels[y * fb.width + x], 99, "border pixel ({x},{y})");
+                    assert_eq!(
+                        fb.pixels[y * fb.width + x],
+                        pal_u32[99],
+                        "border pixel ({x},{y})"
+                    );
                 }
             }
         }
@@ -2791,23 +2887,23 @@ mod tests {
         let mut fb2 = Framebuffer::new(40, 20);
         for y in 0..20 {
             for x in 0..40 {
-                fb2.pixels[y * 40 + x] = (x + y) as u8 % 40;
+                fb2.pixels[y * 40 + x] = pal_u32[((x + y) % 40) as usize];
             }
         }
         let mut pos = 0usize;
         // Cell 1 samples row 4 at x 10 before any writes; cell 2 samples row 3
         // at x 10 after cell 1 has written its shaded sample across that row.
         let original_row4_x10 = fb2.pixels[4 * 40 + 10];
-        let expected1 = 255 - original_row4_x10;
-        let expected2 = 255 - expected1;
-        fill_fuzz_run(&mut fb2, &atlas, view2, 10, 12, 3, 5, 2, &mut pos);
+        let expected1 = tables.fuzz_shade(original_row4_x10);
+        let expected2 = tables.fuzz_shade(expected1);
+        fill_fuzz_run(&mut fb2, &tables, view2, 10, 12, 3, 5, 2, &mut pos);
         assert_eq!(pos, 2);
         assert_eq!(fb2.pixels[3 * 40 + 10], expected1);
         assert_eq!(fb2.pixels[3 * 40 + 11], expected1);
         assert_eq!(fb2.pixels[4 * 40 + 10], expected2);
         assert_eq!(fb2.pixels[4 * 40 + 11], expected2);
-        assert_eq!(fb2.pixels[3 * 40 + 9], 12);
-        assert_eq!(fb2.pixels[3 * 40 + 12], 15);
+        assert_eq!(fb2.pixels[3 * 40 + 9], pal_u32[12]);
+        assert_eq!(fb2.pixels[3 * 40 + 12], pal_u32[15]);
     }
 
     #[test]
@@ -2838,6 +2934,7 @@ mod tests {
         let sprite = *b"WEAP";
         let frame = 0u8;
         let identity: Vec<u8> = (0..33 * 256).map(|i| (i % 256) as u8).collect();
+        let tables = test_color_tables(&identity);
         let mut atlas = TextureAtlas::test_atlas(identity);
         let patch = test_solid_patch(2, 2, 0, 0, 7);
         atlas.insert_psprite_for_test(sprite, frame, patch);
@@ -2848,6 +2945,7 @@ mod tests {
         let mut fuzz_colheight = 0i32;
         draw_psprite(
             &mut fb,
+            &tables,
             &atlas,
             view,
             0,
@@ -2858,7 +2956,7 @@ mod tests {
             },
             100.0, // origin_x in virtual 320-wide coordinates
             100.0, // ps_sy: virtual center is 100, so top lands at view center
-            31,
+            ShadeRow::Fixed(0),
             None,
             false,
             &mut fuzzpos,
@@ -2869,7 +2967,7 @@ mod tests {
         for y in 0..400 {
             for x in 0..640 {
                 let inside = (200..204).contains(&x) && (200..204).contains(&y);
-                let expected = if inside { 7 } else { 0 };
+                let expected = if inside { tables.pal_u32[7] } else { 0 };
                 assert_eq!(fb.pixels[y * 640 + x], expected, "pixel ({x},{y})");
             }
         }

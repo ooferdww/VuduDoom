@@ -574,6 +574,12 @@ impl TextureAtlas {
         self.fx_sprites.get(&(sprite, frame)).map(|v| v.as_slice())
     }
 
+    /// Raw `COLORMAP` lump loaded from the WAD stack (authoritative source for
+    /// the gamma-baked `ColorTables` lighting rows).
+    pub fn colormap_lump(&self) -> &[u8] {
+        &self.colormap
+    }
+
     pub fn get_texture(&self, raw_name: &[u8; 8]) -> Option<&WallTexture> {
         if raw_name[0] == 0 || raw_name[0] == b'-' {
             return None;
@@ -632,9 +638,11 @@ impl TextureAtlas {
         self.flats.get(&key)
     }
 
-    /// Map a palette index through Vanilla `COLORMAP`:
-    /// `0` (brightest) .. `31` (darkest), and `32` (`INVERSECOLORMAP` for invulnerability).
+    /// Map a palette index through Vanilla `COLORMAP` in index space (kept for
+    /// texture/index-space callers and tests). The 32-bit renderer resolves
+    /// pixels through `ColorTables` instead.
     #[inline]
+    #[allow(dead_code)]
     pub fn shade(&self, color: u8, light_index: usize) -> u8 {
         let idx = light_index.min(32) * 256 + (color as usize);
         self.colormap.get(idx).copied().unwrap_or(color)

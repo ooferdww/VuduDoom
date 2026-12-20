@@ -35,8 +35,8 @@ pub struct ScreenWipe {
     m_rnd_index: u8,
     width: usize,
     height: usize,
-    start_pixels: Vec<u8>,
-    end_pixels: Vec<u8>,
+    start_pixels: Vec<u32>,
+    end_pixels: Vec<u32>,
     y: Vec<i32>,
 }
 
@@ -59,7 +59,7 @@ impl ScreenWipe {
     }
 
     /// Initialize a melt wipe from `start` to `end` (`f_wipe.c`: `wipe_initMelt`).
-    pub fn init_melt(&mut self, width: usize, height: usize, start: &[u8], end: &[u8]) {
+    pub fn init_melt(&mut self, width: usize, height: usize, start: &[u32], end: &[u32]) {
         self.width = width;
         self.height = height;
         let total = width * height;
@@ -181,10 +181,10 @@ mod tests {
     #[test]
     fn melt_covers_right_edge_and_completes_to_end_image() {
         for (w, h) in [(320usize, 200usize), (640, 400), (1024, 768), (1440, 1080)] {
-            let start = vec![1u8; w * h];
-            let end = vec![2u8; w * h];
+            let start = vec![1u32; w * h];
+            let end = vec![2u32; w * h];
             let mut fb = Framebuffer::new(w, h);
-            fb.clear(0);
+            fb.clear_u32(0);
             let mut wipe = ScreenWipe::new();
             wipe.init_melt(w, h, &start, &end);
             let steps = run_to_completion(&mut wipe, &mut fb);
@@ -197,13 +197,13 @@ mod tests {
 
     #[test]
     fn melt_column_delays_do_not_depend_on_native_resolution() {
-        let start = vec![0u8; 320 * 200];
-        let end = vec![0u8; 320 * 200];
+        let start = vec![0u32; 320 * 200];
+        let end = vec![0u32; 320 * 200];
 
         // Initial delays use the same fixed M_Random stream and 160 virtual
         // columns regardless of runtime framebuffer dimensions.
-        let start2 = vec![0u8; 640 * 400];
-        let end2 = vec![0u8; 640 * 400];
+        let start2 = vec![0u32; 640 * 400];
+        let end2 = vec![0u32; 640 * 400];
         let mut w1 = ScreenWipe::new();
         let mut w2 = ScreenWipe::new();
         w1.init_melt(320, 200, &start, &end);
@@ -215,12 +215,12 @@ mod tests {
 
     #[test]
     fn step_melt_ignores_mismatched_framebuffer() {
-        let start = vec![1u8; 320 * 200];
-        let end = vec![2u8; 320 * 200];
+        let start = vec![1u32; 320 * 200];
+        let end = vec![2u32; 320 * 200];
         let mut wipe = ScreenWipe::new();
         wipe.init_melt(320, 200, &start, &end);
         let mut wrong = Framebuffer::new(640, 400);
-        wrong.clear(7);
+        wrong.clear_u32(7);
         assert!(wipe.step_melt(&mut wrong));
         assert!(wrong.pixels.iter().all(|&p| p == 7));
     }

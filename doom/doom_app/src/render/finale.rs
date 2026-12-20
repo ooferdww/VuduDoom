@@ -236,28 +236,34 @@ impl FinaleRenderer {
     }
 
     /// Vanilla `F_Drawer` (`f_finale.c:715-738`).
-    pub fn draw(&self, fb: &mut Framebuffer, fin: &Finale, atlas: &TextureAtlas) {
+    pub fn draw(
+        &self,
+        fb: &mut Framebuffer,
+        pal_u32: &[u32; 256],
+        fin: &Finale,
+        atlas: &TextureAtlas,
+    ) {
         if fin.stage == 2 {
-            self.draw_cast(fb, fin, atlas);
+            self.draw_cast(fb, pal_u32, fin, atlas);
             return;
         }
         if fin.mode == GameMode::Doom1 && fin.stage == 1 {
-            fb.clear(0);
+            fb.clear(pal_u32, 0);
             match fin.episode {
                 1 => {
                     if let Some(p) = self.credit.as_deref().or(self.help2.as_deref()) {
-                        fb.draw_patch(0, 0, p);
+                        fb.draw_patch(pal_u32, 0, 0, p);
                     }
                 }
                 2 => {
                     if let Some(p) = self.victory2.as_deref() {
-                        fb.draw_patch(0, 0, p);
+                        fb.draw_patch(pal_u32, 0, 0, p);
                     }
                 }
-                3 => self.draw_bunny_scroll(fb, fin.count),
+                3 => self.draw_bunny_scroll(fb, pal_u32, fin.count),
                 4 => {
                     if let Some(p) = self.endpic.as_deref() {
-                        fb.draw_patch(0, 0, p);
+                        fb.draw_patch(pal_u32, 0, 0, p);
                     }
                 }
                 _ => {}
@@ -289,9 +295,9 @@ impl FinaleRenderer {
         if let Some(src) = flat.filter(|b| b.len() >= 64 * 64) {
             let mut arr = [0u8; 4096];
             arr.copy_from_slice(&src[..4096]);
-            fb.fill_flat_64(&arr);
+            fb.fill_flat_64(pal_u32, &arr);
         } else {
-            fb.clear(0);
+            fb.clear(pal_u32, 0);
         }
 
         // Typewriter text reveal (`f_finale.c:293-326`).
@@ -316,7 +322,7 @@ impl FinaleRenderer {
                 if cx + w > VIRTUAL_WIDTH as i32 {
                     break;
                 }
-                fb.draw_patch(cx, cy, glyph);
+                fb.draw_patch(pal_u32, cx, cy, glyph);
                 cx += w;
             } else {
                 cx += 4;
@@ -325,14 +331,19 @@ impl FinaleRenderer {
     }
 
     /// Vanilla `F_BunnyScroll` (`f_finale.c:644-712`).
-    fn draw_bunny_scroll(&self, fb: &mut Framebuffer, finalecount: i32) {
+    fn draw_bunny_scroll(
+        &self,
+        fb: &mut Framebuffer,
+        pal_u32: &[u32; 256],
+        finalecount: i32,
+    ) {
         let scrolled = (320 - (finalecount - 230) / 2).clamp(0, 320);
 
         if let Some(p2) = self.pfub2.as_deref() {
-            fb.draw_patch(-scrolled, 0, p2);
+            fb.draw_patch(pal_u32, -scrolled, 0, p2);
         }
         if let Some(p1) = self.pfub1.as_deref() {
-            fb.draw_patch(320 - scrolled, 0, p1);
+            fb.draw_patch(pal_u32, 320 - scrolled, 0, p1);
         }
 
         if finalecount >= 1130 {
@@ -342,13 +353,13 @@ impl FinaleRenderer {
                 ((finalecount - 1180) / 5).min(6) as usize
             };
             if let Some(Some(p)) = self.end_frames.get(stage) {
-                fb.draw_patch((VIRTUAL_WIDTH as i32 - 13 * 8) / 2, (VIRTUAL_HEIGHT as i32 - 8 * 8) / 2, p);
+                fb.draw_patch(pal_u32, (VIRTUAL_WIDTH as i32 - 13 * 8) / 2, (VIRTUAL_HEIGHT as i32 - 8 * 8) / 2, p);
             }
         }
     }
 
     /// Vanilla `F_CastPrint` (`f_finale.c:559-592`): centered HU_FONT string at `y = 180`.
-    fn draw_cast_print(&self, fb: &mut Framebuffer, text: &str) {
+    fn draw_cast_print(&self, fb: &mut Framebuffer, pal_u32: &[u32; 256], text: &str) {
         let mut width: i32 = 0;
         for ch in text.bytes() {
             let upper = ch.to_ascii_uppercase();
@@ -372,7 +383,7 @@ impl FinaleRenderer {
             }
             let idx = (upper - HU_FONTSTART) as usize;
             if let Some(glyph) = self.hu_font.get(idx).and_then(|g| g.as_deref()) {
-                fb.draw_patch(cx, 180, glyph);
+                fb.draw_patch(pal_u32, cx, 180, glyph);
                 cx += patch_width(glyph);
             } else {
                 cx += 4;
@@ -381,24 +392,30 @@ impl FinaleRenderer {
     }
 
     /// Vanilla `F_CastDrawer` (`f_finale.c:599-622`).
-    fn draw_cast(&self, fb: &mut Framebuffer, fin: &Finale, atlas: &TextureAtlas) {
+    fn draw_cast(
+        &self,
+        fb: &mut Framebuffer,
+        pal_u32: &[u32; 256],
+        fin: &Finale,
+        atlas: &TextureAtlas,
+    ) {
         if let Some(bg) = self.bossback.as_deref() {
-            fb.draw_patch(0, 0, bg);
+            fb.draw_patch(pal_u32, 0, 0, bg);
         } else {
-            fb.clear(0);
+            fb.clear(pal_u32, 0);
         }
 
         if let Some(&(name, _)) = CAST_ORDER.get(fin.cast_num) {
-            self.draw_cast_print(fb, name);
+            self.draw_cast_print(fb, pal_u32, name);
         }
 
         let st = &STATES[fin.cast_state as usize];
         let frame = (st.frame & 0x7fff) as u8;
         if let Some((patch, flip)) = atlas.get_sprite(st.sprite, frame, 0) {
             if flip {
-                fb.draw_patch_flipped(160, 170, patch);
+                fb.draw_patch_flipped(pal_u32, 160, 170, patch);
             } else {
-                fb.draw_patch(160, 170, patch);
+                fb.draw_patch(pal_u32, 160, 170, patch);
             }
         }
     }

@@ -185,9 +185,61 @@ fn half(v: Fixed) -> Fixed {
     Fixed(v.0 / 2)
 }
 
+/// Automap colors pre-resolved from the active gamma-baked base palette.
+/// Constant colors stay in `u32` form and are refreshed only when the base
+/// palette changes (gamma change); dynamic `base + lightlev` colors use the
+/// stored palette lookup at draw time.
+struct AutomapColors {
+    wall: u32,
+    teleporter: u32,
+    secret_wall: u32,
+    fd_wall: u32,
+    cd_wall: u32,
+    ts_wall: u32,
+    thing: u32,
+    your: u32,
+    grid: u32,
+    crosshair: u32,
+    background: u32,
+    unseen: u32,
+    player: [u32; MAXPLAYERS],
+    invisible_player: u32,
+}
+
+impl AutomapColors {
+    fn from_palette(pal_u32: &[u32; 256]) -> Self {
+        let color = |index: i32| pal_u32[(index as u8) as usize];
+        Self {
+            wall: color(WALLCOLORS),
+            teleporter: color(WALLCOLORS + WALLRANGE / 2),
+            secret_wall: color(SECRETWALLCOLORS),
+            fd_wall: color(FDWALLCOLORS),
+            cd_wall: color(CDWALLCOLORS),
+            ts_wall: color(TSWALLCOLORS),
+            thing: color(THINGCOLORS),
+            your: color(YOURCOLORS),
+            grid: color(GRIDCOLORS),
+            crosshair: color(XHAIRCOLORS),
+            background: color(BACKGROUND),
+            unseen: color(GRAYS + 3),
+            player: [
+                color(GREENS),
+                color(GRAYS),
+                color(BROWNS),
+                color(REDS),
+            ],
+            invisible_player: color(246),
+        }
+    }
+}
+
 /// Vanilla automap state and drawing (`am_map.c`).
 pub struct Automap {
     active: bool,
+
+    // Base palette snapshot and pre-resolved constant colors (gamma-aware).
+    palette: [u32; 256],
+    colors: AutomapColors,
 
     // Window rectangle on screen (`f_x/f_y/f_w/f_h`).
     f_x: i32,
@@ -261,8 +313,11 @@ pub struct Automap {
 
 impl Automap {
     pub fn new() -> Self {
+        let zero_palette = [0u32; 256];
         Self {
             active: false,
+            palette: zero_palette,
+            colors: AutomapColors::from_palette(&zero_palette),
             f_x: 0,
             f_y: 0,
             f_w: FINIT_WIDTH,
@@ -982,8 +1037,37 @@ impl Automap {
         Some(fl)
     }
 
+    /// Refresh pre-resolved automap colors only when the gamma-baked base
+    /// palette changed.
+    fn sync_palette(&mut self, pal_u32: &[u32; 256]) -> bool {
+        if self.palette == *pal_u32 {
+            return false;
+        }
+        self.palette = *pal_u32;
+        self.colors = AutomapColors::from_palette(pal_u32);
+        true
+    }
+
+    /// Resolve a dynamic `base + lightlev` palette index against the active
+    /// base palette.
     #[inline]
-    fn put_fb(fb: &mut Framebuffer, f_x: i32, f_y: i32, x: i32, y: i32, color: u8) {
+    fn light_color(&self, index: i32) -> u32 {
+        self.palette[(index as u8) as usize]
+    }
+
+    /// Use the pre-resolved constant for the normal `lightlev == 0` case and
+    /// fall back to the palette lookup only when the light level shifts.
+    #[inline]
+    fn shaded_color(&self, base: i32, resolved: u32) -> u32 {
+        if self.lightlev == 0 {
+            resolved
+        } else {
+            self.light_color(base + self.lightlev)
+        }
+    }
+
+    #[inline]
+    fn put_fb(fb: &mut Framebuffer, f_x: i32, f_y: i32, x: i32, y: i32, color: u32) {
         let sx = f_x + x;
         let sy = f_y + y;
         if sx >= 0
@@ -996,7 +1080,7 @@ impl Automap {
     }
 
     /// Vanilla `AM_drawFline`: classic Bresenham.
-    fn draw_fline(&self, fb: &mut Framebuffer, fl: &FLine, color: u8) {
+    fn draw_fline(&self, fb: &mut Framebuffer, fl: &FLine, color: u32) {
         if fl.a.x < 0
             || fl.a.x >= self.f_w
             || fl.a.y < 0
@@ -1051,13 +1135,13 @@ impl Automap {
         }
     }
 
-    fn draw_mline(&self, fb: &mut Framebuffer, ml: &MLine, color: i32) {
+    fn draw_mline(&self, fb: &mut Framebuffer, ml: &MLine, color: u32) {
         if let Some(fl) = self.clip_mline(ml) {
-            self.draw_fline(fb, &fl, color as u8);
+            self.draw_fline(fb, &fl, color);
         }
     }
 
-    fn clear_fb(&self, fb: &mut Framebuffer, color: u8) {
+    fn clear_fb(&self, fb: &mut Framebuffer, color: u32) {
         let x0 = self.f_x.max(0) as usize;
         let y0 = self.f_y.max(0) as usize;
         let x1 = ((self.f_x + self.f_w).max(0) as usize).min(fb.width);
@@ -1071,7 +1155,7 @@ impl Automap {
         }
     }
 
-    fn draw_grid(&self, fb: &mut Framebuffer, level: &Level, color: i32) {
+    fn draw_grid(&self, fb: &mut Framebuffer, level: &Level, color: u32) {
         let bmaporgx = level.blockmap.orgx;
         let bmaporgy = level.blockmap.orgy;
 
@@ -1122,7 +1206,13 @@ impl Automap {
         }
     }
 
-    fn draw_walls(&self, fb: &mut Framebuffer, level: &Level, body: &PlayerBody, mapped: &[bool]) {
+    fn draw_walls(
+        &self,
+        fb: &mut Framebuffer,
+        level: &Level,
+        body: &PlayerBody,
+        mapped: &[bool],
+    ) {
         for (i, line) in level.lines.iter().enumerate() {
             let ml = MLine {
                 a: MPoint {
@@ -1142,40 +1232,72 @@ impl Automap {
                     continue;
                 }
                 if line.back_sector.is_none() {
-                    self.draw_mline(fb, &ml, WALLCOLORS + self.lightlev);
+                    self.draw_mline(
+                        fb,
+                        &ml,
+                        self.shaded_color(WALLCOLORS, self.colors.wall),
+                    );
                 } else if line.special == 39 {
                     // Teleporters.
-                    self.draw_mline(fb, &ml, WALLCOLORS + WALLRANGE / 2);
+                    self.draw_mline(fb, &ml, self.colors.teleporter);
                 } else if (line.flags & ML_SECRET) != 0 {
                     // Secret door.
                     if self.cheating != 0 {
-                        self.draw_mline(fb, &ml, SECRETWALLCOLORS + self.lightlev);
+                        self.draw_mline(
+                            fb,
+                            &ml,
+                            self.shaded_color(SECRETWALLCOLORS, self.colors.secret_wall),
+                        );
                     } else {
-                        self.draw_mline(fb, &ml, WALLCOLORS + self.lightlev);
+                        self.draw_mline(
+                            fb,
+                            &ml,
+                            self.shaded_color(WALLCOLORS, self.colors.wall),
+                        );
                     }
                 } else {
                     let (Some(front), Some(back)) = (line.front_sector, line.back_sector)
                     else {
-                        self.draw_mline(fb, &ml, WALLCOLORS + self.lightlev);
+                        self.draw_mline(
+                            fb,
+                            &ml,
+                            self.shaded_color(WALLCOLORS, self.colors.wall),
+                        );
                         continue;
                     };
                     let (Some(fs), Some(bs)) =
                         (level.sectors.get(front), level.sectors.get(back))
                     else {
-                        self.draw_mline(fb, &ml, WALLCOLORS + self.lightlev);
+                        self.draw_mline(
+                            fb,
+                            &ml,
+                            self.shaded_color(WALLCOLORS, self.colors.wall),
+                        );
                         continue;
                     };
                     if bs.floor_height != fs.floor_height {
-                        self.draw_mline(fb, &ml, FDWALLCOLORS + self.lightlev);
+                        self.draw_mline(
+                            fb,
+                            &ml,
+                            self.shaded_color(FDWALLCOLORS, self.colors.fd_wall),
+                        );
                     } else if bs.ceiling_height != fs.ceiling_height {
-                        self.draw_mline(fb, &ml, CDWALLCOLORS + self.lightlev);
+                        self.draw_mline(
+                            fb,
+                            &ml,
+                            self.shaded_color(CDWALLCOLORS, self.colors.cd_wall),
+                        );
                     } else if self.cheating != 0 {
-                        self.draw_mline(fb, &ml, TSWALLCOLORS + self.lightlev);
+                        self.draw_mline(
+                            fb,
+                            &ml,
+                            self.shaded_color(TSWALLCOLORS, self.colors.ts_wall),
+                        );
                     }
                 }
             } else if body.allmap_tics != 0 {
                 if (line.flags & ML_DONTDRAW) == 0 {
-                    self.draw_mline(fb, &ml, GRAYS + 3);
+                    self.draw_mline(fb, &ml, self.colors.unseen);
                 }
             }
         }
@@ -1196,7 +1318,7 @@ impl Automap {
         lineguy: &[MLine],
         scale: Fixed,
         angle: u32,
-        color: i32,
+        color: u32,
         x: Fixed,
         y: Fixed,
     ) {
@@ -1237,7 +1359,7 @@ impl Automap {
                     &CHEAT_PLAYER_ARROW,
                     Fixed::ZERO,
                     body.angle,
-                    YOURCOLORS,
+                    self.colors.your,
                     body.x,
                     body.y,
                 );
@@ -1247,7 +1369,7 @@ impl Automap {
                     &PLAYER_ARROW,
                     Fixed::ZERO,
                     body.angle,
-                    YOURCOLORS,
+                    self.colors.your,
                     body.x,
                     body.y,
                 );
@@ -1255,7 +1377,6 @@ impl Automap {
             return;
         }
 
-        let their_colors = [GREENS, GRAYS, BROWNS, REDS];
         for i in 0..MAXPLAYERS {
             if !level.playeringame.get(i).copied().unwrap_or(false) {
                 continue;
@@ -1266,9 +1387,9 @@ impl Automap {
             }
             let p = pbody(level, body, i);
             let color = if p.invisibility_tics > 0 {
-                246
+                self.colors.invisible_player
             } else {
-                their_colors[i.min(3)]
+                self.colors.player[i.min(MAXPLAYERS - 1)]
             };
             self.draw_line_character(
                 fb,
@@ -1282,7 +1403,8 @@ impl Automap {
         }
     }
 
-    fn draw_things(&self, fb: &mut Framebuffer, level: &Level, color: i32) {
+    fn draw_things(&self, fb: &mut Framebuffer, level: &Level) {
+        let color = self.shaded_color(THINGCOLORS, self.colors.thing);
         for sector in &level.sectors {
             let mut t = sector.thinglist;
             let mut guard = 0usize;
@@ -1299,7 +1421,7 @@ impl Automap {
                     &THIN_TRIANGLE,
                     Fixed(16 << FRACBITS),
                     mobj.angle,
-                    color + self.lightlev,
+                    color,
                     mobj.x,
                     mobj.y,
                 );
@@ -1308,7 +1430,7 @@ impl Automap {
         }
     }
 
-    fn draw_marks(&self, fb: &mut Framebuffer) {
+    fn draw_marks(&self, fb: &mut Framebuffer, pal_u32: &[u32; 256]) {
         // Vanilla mark patches are 5x6 virtual pixels (`am_map.c:1315-1316`).
         // Scale their bounds and drawing to the native automap pixels.
         let w = 5;
@@ -1332,24 +1454,25 @@ impl Automap {
                             / fb.width.max(1) as i64) as i32;
                         let vy = (fy as i64 * VIRTUAL_HEIGHT as i64
                             / fb.height.max(1) as i64) as i32;
-                        fb.draw_patch(vx, vy, patch);
+                        fb.draw_patch(pal_u32, vx, vy, patch);
                     }
                 }
             }
         }
     }
 
-    fn draw_crosshair(&self, fb: &mut Framebuffer, color: i32) {
+    fn draw_crosshair(&self, fb: &mut Framebuffer) {
         let idx = self.f_w * (self.f_h + 1) / 2;
         let x = idx % self.f_w;
         let y = idx / self.f_w;
-        Self::put_fb(fb, self.f_x, self.f_y, x, y, color as u8);
+        Self::put_fb(fb, self.f_x, self.f_y, x, y, self.colors.crosshair);
     }
 
     /// Vanilla `AM_Drawer` in native framebuffer coordinates.
     pub fn draw(
         &mut self,
         fb: &mut Framebuffer,
+        pal_u32: &[u32; 256],
         level: &Level,
         body: &PlayerBody,
         mapped_lines: &[bool],
@@ -1362,17 +1485,19 @@ impl Automap {
             self.init_variables(body);
         }
 
-        self.clear_fb(fb, BACKGROUND as u8);
+        self.sync_palette(pal_u32);
+
+        self.clear_fb(fb, self.colors.background);
         if self.grid {
-            self.draw_grid(fb, level, GRIDCOLORS);
+            self.draw_grid(fb, level, self.colors.grid);
         }
         self.draw_walls(fb, level, body, mapped_lines);
         self.draw_players(fb, level, body);
         if self.cheating == 2 {
-            self.draw_things(fb, level, THINGCOLORS);
+            self.draw_things(fb, level);
         }
-        self.draw_crosshair(fb, XHAIRCOLORS);
-        self.draw_marks(fb);
+        self.draw_crosshair(fb);
+        self.draw_marks(fb, pal_u32);
     }
 }
 
@@ -1394,6 +1519,28 @@ mod tests {
             Fixed::from_int(128),
             0,
         )
+    }
+
+    #[test]
+    fn automap_colors_follow_gamma_palette() {
+        let mut pal_a = [0u32; 256];
+        let mut pal_b = [0u32; 256];
+        for i in 0..256 {
+            pal_a[i] = 0x0001_0000 | i as u32;
+            pal_b[i] = 0x0002_0000 | (255 - i as u32);
+        }
+
+        let mut am = Automap::new();
+        assert!(am.sync_palette(&pal_a));
+        assert_eq!(am.colors.background, pal_a[BACKGROUND as u8 as usize]);
+        assert_eq!(am.colors.wall, pal_a[WALLCOLORS as u8 as usize]);
+        assert_eq!(am.light_color(THINGCOLORS + 3), pal_a[(THINGCOLORS + 3) as u8 as usize]);
+        assert!(!am.sync_palette(&pal_a));
+
+        assert!(am.sync_palette(&pal_b));
+        assert_eq!(am.colors.background, pal_b[BACKGROUND as u8 as usize]);
+        assert_eq!(am.colors.grid, pal_b[GRIDCOLORS as u8 as usize]);
+        assert_eq!(am.light_color(WALLCOLORS + 5), pal_b[(WALLCOLORS + 5) as u8 as usize]);
     }
 
     #[test]
