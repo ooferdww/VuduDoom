@@ -9,6 +9,11 @@ use crate::{Key, KeyState, MouseButton, PlatformError, WindowConfig};
 pub struct Win32Window;
 
 #[cfg(not(target_os = "windows"))]
+pub fn primary_window_client_area() -> Option<(usize, usize)> {
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
 impl Win32Window {
     pub fn open(_config: WindowConfig) -> Result<Self, PlatformError> {
         Err(PlatformError::UnsupportedBackend("win32"))
@@ -75,6 +80,7 @@ mod imp {
     const WS_CAPTION: u32 = 0x00C0_0000;
     const WS_SYSMENU: u32 = 0x0008_0000;
     const WS_MINIMIZEBOX: u32 = 0x0002_0000;
+    const WINDOW_STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     const SW_SHOWNORMAL: i32 = 1;
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
@@ -522,6 +528,49 @@ mod imp {
         bmi: BitmapInfo,
     }
 
+    /// Largest client area `(width, height)` fitting the primary work area
+    /// with the standard decorated window frame removed.
+    pub fn primary_window_client_area() -> Option<(usize, usize)> {
+        // SAFETY: Read-only Win32 metric queries with stack-owned RECT.
+        unsafe {
+            let mut work: Rect = zeroed();
+            let (avail_w, avail_h) = if SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                (&mut work as *mut Rect) as *mut c_void,
+                0,
+            ) != 0
+                && work.right > work.left
+                && work.bottom > work.top
+            {
+                (work.right - work.left, work.bottom - work.top)
+            } else {
+                let w = GetSystemMetrics(SM_CXSCREEN);
+                let h = GetSystemMetrics(SM_CYSCREEN);
+                if w <= 0 || h <= 0 {
+                    return None;
+                }
+                (w, h)
+            };
+            let mut frame = Rect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            AdjustWindowRectEx(&mut frame, WINDOW_STYLE, 0, 0);
+            let frame_w = frame.right - frame.left;
+            let frame_h = frame.bottom - frame.top;
+            let client_w = avail_w - frame_w;
+            let client_h = avail_h - frame_h;
+            if client_w > 0 && client_h > 0 {
+                Some((client_w as usize, client_h as usize))
+            } else {
+                None
+            }
+        }
+    }
+
     impl Win32Window {
         pub fn open(config: WindowConfig) -> Result<Self, PlatformError> {
             let scaler = Scaler::new(config.width, config.height, config.scale, config.aspect_mode)
@@ -560,7 +609,7 @@ mod imp {
                 // Ignore "already registered" error if opening a second window.
                 RegisterClassExW(&wc);
 
-                let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+                let style = WINDOW_STYLE;
                 let mut rc = Rect {
                     left: 0,
                     top: 0,
@@ -1084,4 +1133,4 @@ mod imp {
 }
 
 #[cfg(target_os = "windows")]
-pub use imp::Win32Window;
+pub use imp::{primary_window_client_area, Win32Window};

@@ -423,6 +423,28 @@ pub struct X11Window {
     wheel_delta: i32,
 }
 
+/// Largest client area on the primary X11 screen. Window-manager decorations
+/// are not known here, so the full screen dimensions are reported.
+pub fn primary_window_client_area() -> Option<(usize, usize)> {
+    // SAFETY: Standard X11 display query with null checks; display is closed
+    // before returning.
+    unsafe {
+        let display = XOpenDisplay(ptr::null());
+        if display.is_null() {
+            return None;
+        }
+        let screen = XDefaultScreen(display);
+        let width = XDisplayWidth(display, screen);
+        let height = XDisplayHeight(display, screen);
+        XCloseDisplay(display);
+        if width > 0 && height > 0 {
+            Some((width as usize, height as usize))
+        } else {
+            None
+        }
+    }
+}
+
 impl X11Window {
     pub fn open(config: WindowConfig) -> Result<Self, PlatformError> {
         let scaler = Scaler::new(config.width, config.height, config.scale, config.aspect_mode)

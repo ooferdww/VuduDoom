@@ -1,4 +1,4 @@
-use crate::render::{Framebuffer, VIEW_HEIGHT};
+use crate::render::{Framebuffer, VIRTUAL_VIEW_HEIGHT};
 use doom_sim::player::PlayerBody;
 use doom_sim::rng::RNDTABLE;
 use doom_sim::tables::{point_to_angle2, ANG180, ANG45};
@@ -155,8 +155,10 @@ impl StatusBar {
                     // being attacked by external source
                     self.priority = 7;
 
-                    // Vanilla bug (`st_stuff.c:807`): `health - oldhealth > 20` instead of `oldhealth - health > 20`!
-                    if body.health - self.old_health > ST_MUCHPAIN {
+                    // Fixed Vanilla reversed subtraction (`st_stuff.c:807`):
+                    // `oldhealth - health > ST_MUCHPAIN` reveals the ouch face
+                    // on a large health loss.
+                    if self.old_health - body.health > ST_MUCHPAIN {
                         self.face_count = ST_TURNCOUNT;
                         self.face_index = Self::calc_pain_offset(body.health) + ST_OUCHOFFSET;
                     } else {
@@ -190,8 +192,10 @@ impl StatusBar {
         if self.priority < 7 {
             // getting hurt because of your own damn stupidity (slime, barrel, self-rocket)
             if body.damagecount > 0 {
-                // Vanilla bug (`st_stuff.c:860`): `health - oldhealth > 20` instead of `oldhealth - health > 20`!
-                if body.health - self.old_health > ST_MUCHPAIN {
+                // Fixed Vanilla reversed subtraction (`st_stuff.c:860`):
+                // `oldhealth - health > ST_MUCHPAIN` reveals the ouch face
+                // on a large health loss.
+                if self.old_health - body.health > ST_MUCHPAIN {
                     self.priority = 7;
                     self.face_count = ST_TURNCOUNT;
                     self.face_index = Self::calc_pain_offset(body.health) + ST_OUCHOFFSET;
@@ -245,7 +249,7 @@ impl StatusBar {
     /// Draw the full status bar into `fb` (`st_stuff.c` coordinates).
     pub fn draw(&self, fb: &mut Framebuffer, body: &PlayerBody) {
         // Background bar & arms panel
-        fb.draw_patch(0, VIEW_HEIGHT as i32, &self.sbar);
+        fb.draw_patch(0, VIRTUAL_VIEW_HEIGHT as i32, &self.sbar);
         fb.draw_patch(104, 168, &self.armsbg);
 
         // Ready weapon ammo (right-aligned at x=44, y=171)
@@ -357,5 +361,55 @@ mod tests {
         body.invulnerability_tics = INVULNTICS;
         sbar.tick(&body);
         assert_eq!(sbar.face_index, ST_GODFACE);
+    }
+
+    #[test]
+    fn ouch_face_requires_health_loss_above_muchpain() {
+        let mut sbar = StatusBar::load(|_| None);
+        let mut body = test_body();
+        body.health = 100;
+        sbar.old_health = 100;
+
+        // Self-damage at exactly ST_MUCHPAIN is not enough for the ouch face.
+        body.attacker_pos = None;
+        body.damagecount = 1;
+        body.health = 80;
+        sbar.priority = 0;
+        sbar.tick(&body);
+        assert_eq!(sbar.priority, 6);
+        assert_eq!(sbar.face_index % ST_FACESTRIDE, ST_RAMPAGEOFFSET);
+
+        // One more point of loss reveals the ouch face.
+        sbar.old_health = 100;
+        sbar.priority = 0;
+        body.health = 79;
+        sbar.tick(&body);
+        assert_eq!(sbar.priority, 7);
+        assert_eq!(sbar.face_index % ST_FACESTRIDE, ST_OUCHOFFSET);
+        assert_eq!(
+            sbar.face_index,
+            StatusBar::calc_pain_offset(79) + ST_OUCHOFFSET
+        );
+
+        // External attacker path uses the same corrected subtraction.
+        body.attacker_pos = Some((Fixed::ZERO, Fixed::ZERO));
+        sbar.old_health = 100;
+        sbar.priority = 0;
+        body.health = 70;
+        sbar.tick(&body);
+        assert_eq!(sbar.priority, 7);
+        assert_eq!(sbar.face_index % ST_FACESTRIDE, ST_OUCHOFFSET);
+        assert_eq!(
+            sbar.face_index,
+            StatusBar::calc_pain_offset(70) + ST_OUCHOFFSET
+        );
+
+        // Small external hit still turns/rampages instead of ouching.
+        sbar.old_health = 100;
+        sbar.priority = 0;
+        body.health = 90;
+        sbar.tick(&body);
+        assert_eq!(sbar.priority, 7);
+        assert_ne!(sbar.face_index % ST_FACESTRIDE, ST_OUCHOFFSET);
     }
 }

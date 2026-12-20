@@ -1,14 +1,14 @@
 use doom_sim::intermission::{GameMode, Intermission, WiPhase};
 use doom_wad::stack::WadStack;
 
-use crate::render::{Framebuffer, SCREEN_HEIGHT, SCREEN_WIDTH};
+use crate::render::{Framebuffer, VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
 
 // Vanilla `wi_stuff.c` layout constants
 const WI_TITLEY: i32 = 2;
 const SP_STATSX: i32 = 50;
 const SP_STATSY: i32 = 50;
 const SP_TIMEX: i32 = 16;
-const SP_TIMEY: i32 = (SCREEN_HEIGHT as i32) - 32;
+const SP_TIMEY: i32 = (VIRTUAL_HEIGHT as i32) - 32;
 
 /// Vanilla `lnodes[3][9]` (`wi_stuff.c:177-218`): level node positions on `WIMAP0`..`WIMAP2`.
 const LNODES: [[(i32, i32); 9]; 3] = [
@@ -288,7 +288,7 @@ impl IntermissionRenderer {
             let top = ny - patch_topoffset(p);
             let right = left + patch_width(p);
             let bottom = top + patch_height(p);
-            if left >= 0 && right < SCREEN_WIDTH as i32 && top >= 0 && bottom < SCREEN_HEIGHT as i32
+            if left >= 0 && right < VIRTUAL_WIDTH as i32 && top >= 0 && bottom < VIRTUAL_HEIGHT as i32
             {
                 fb.draw_patch(nx, ny, p);
                 return;
@@ -304,12 +304,12 @@ impl IntermissionRenderer {
     fn draw_lf(&self, fb: &mut Framebuffer, wi: &Intermission) {
         let mut y = WI_TITLEY;
         if let Some(lname) = self.level_name_patch(wi, wi.current_map) {
-            let x = (SCREEN_WIDTH as i32 - patch_width(lname)) / 2;
+            let x = (VIRTUAL_WIDTH as i32 - patch_width(lname)) / 2;
             fb.draw_patch(x, y, lname);
             y += (5 * patch_height(lname)) / 4;
         }
         if let Some(fin) = &self.finished {
-            let x = (SCREEN_WIDTH as i32 - patch_width(fin)) / 2;
+            let x = (VIRTUAL_WIDTH as i32 - patch_width(fin)) / 2;
             fb.draw_patch(x, y, fin);
         }
     }
@@ -318,12 +318,12 @@ impl IntermissionRenderer {
     fn draw_el(&self, fb: &mut Framebuffer, wi: &Intermission) {
         let mut y = WI_TITLEY;
         if let Some(ent) = &self.entering {
-            let x = (SCREEN_WIDTH as i32 - patch_width(ent)) / 2;
+            let x = (VIRTUAL_WIDTH as i32 - patch_width(ent)) / 2;
             fb.draw_patch(x, y, ent);
         }
         if let Some(lname) = self.level_name_patch(wi, wi.next_map) {
             y += (5 * patch_height(lname)) / 4;
-            let x = (SCREEN_WIDTH as i32 - patch_width(lname)) / 2;
+            let x = (VIRTUAL_WIDTH as i32 - patch_width(lname)) / 2;
             fb.draw_patch(x, y, lname);
         }
     }
@@ -421,19 +421,19 @@ impl IntermissionRenderer {
         if let Some(p) = &self.kills {
             fb.draw_patch(SP_STATSX, SP_STATSY, p);
         }
-        self.draw_percent(fb, SCREEN_WIDTH as i32 - SP_STATSX, SP_STATSY, wi.cnt_kills());
+        self.draw_percent(fb, VIRTUAL_WIDTH as i32 - SP_STATSX, SP_STATSY, wi.cnt_kills());
 
         if let Some(p) = &self.items {
             fb.draw_patch(SP_STATSX, SP_STATSY + lh, p);
         }
-        self.draw_percent(fb, SCREEN_WIDTH as i32 - SP_STATSX, SP_STATSY + lh, wi.cnt_items());
+        self.draw_percent(fb, VIRTUAL_WIDTH as i32 - SP_STATSX, SP_STATSY + lh, wi.cnt_items());
 
         if let Some(p) = &self.sp_secret {
             fb.draw_patch(SP_STATSX, SP_STATSY + 2 * lh, p);
         }
         self.draw_percent(
             fb,
-            SCREEN_WIDTH as i32 - SP_STATSX,
+            VIRTUAL_WIDTH as i32 - SP_STATSX,
             SP_STATSY + 2 * lh,
             wi.cnt_secret(),
         );
@@ -441,12 +441,12 @@ impl IntermissionRenderer {
         if let Some(p) = &self.time {
             fb.draw_patch(SP_TIMEX, SP_TIMEY, p);
         }
-        self.draw_time(fb, (SCREEN_WIDTH as i32) / 2 - SP_TIMEX, SP_TIMEY, wi.cnt_time());
+        self.draw_time(fb, (VIRTUAL_WIDTH as i32) / 2 - SP_TIMEX, SP_TIMEY, wi.cnt_time());
 
         if let Some(p) = &self.par {
-            fb.draw_patch((SCREEN_WIDTH as i32) / 2 + SP_TIMEX, SP_TIMEY, p);
+            fb.draw_patch((VIRTUAL_WIDTH as i32) / 2 + SP_TIMEX, SP_TIMEY, p);
         }
-        self.draw_time(fb, SCREEN_WIDTH as i32 - SP_TIMEX, SP_TIMEY, wi.cnt_par());
+        self.draw_time(fb, VIRTUAL_WIDTH as i32 - SP_TIMEX, SP_TIMEY, wi.cnt_par());
     }
 
     /// Vanilla `WI_drawNoState` / `WI_drawShowNextLoc` (`wi_stuff.c:771-816`).

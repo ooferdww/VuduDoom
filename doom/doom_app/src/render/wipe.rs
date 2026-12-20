@@ -1,4 +1,4 @@
-use crate::render::{Framebuffer, SCREEN_HEIGHT, SCREEN_WIDTH};
+use crate::render::{Framebuffer, VIRTUAL_WIDTH};
 
 /// Vanilla Doom `rndtable[256]` (`doom_og/m_random.c`), used exclusively by
 /// `M_Random()` for visual effects like the melt screen wipe.
@@ -26,23 +26,29 @@ const RNDTABLE: [u8; 256] = [
     120, 163, 236, 249,
 ];
 
-const WIPE_COLS: usize = SCREEN_WIDTH / 2; // 160 two-pixel columns (`f_wipe.c`)
+/// Vanilla's 160 two-pixel virtual columns; scaled to native column spans at melt time.
+const WIPE_COLS: usize = VIRTUAL_WIDTH / 2;
 
-/// Vanilla Doom melt screen wipe (`doom_og/f_wipe.c`: `wipe_initMelt` / `wipe_doMelt`).
+/// Vanilla Doom melt screen wipe (`doom_og/f_wipe.c`: `wipe_initMelt` / `wipe_doMelt`),
+/// scaled to the runtime native framebuffer.
 pub struct ScreenWipe {
     m_rnd_index: u8,
+    width: usize,
+    height: usize,
     start_pixels: Vec<u8>,
     end_pixels: Vec<u8>,
-    y: [i32; WIPE_COLS],
+    y: Vec<i32>,
 }
 
 impl ScreenWipe {
     pub fn new() -> Self {
         Self {
             m_rnd_index: 0,
-            start_pixels: vec![0u8; SCREEN_WIDTH * SCREEN_HEIGHT],
-            end_pixels: vec![0u8; SCREEN_WIDTH * SCREEN_HEIGHT],
-            y: [0i32; WIPE_COLS],
+            width: 0,
+            height: 0,
+            start_pixels: Vec::new(),
+            end_pixels: Vec::new(),
+            y: vec![0i32; WIPE_COLS],
         }
     }
 
@@ -53,18 +59,24 @@ impl ScreenWipe {
     }
 
     /// Initialize a melt wipe from `start` to `end` (`f_wipe.c`: `wipe_initMelt`).
-    pub fn init_melt(&mut self, start: &[u8], end: &[u8]) {
-        let len = (SCREEN_WIDTH * SCREEN_HEIGHT).min(start.len()).min(end.len());
+    pub fn init_melt(&mut self, width: usize, height: usize, start: &[u8], end: &[u8]) {
+        self.width = width;
+        self.height = height;
+        let total = width * height;
+        self.start_pixels.resize(total, 0);
+        self.end_pixels.resize(total, 0);
+        let len = total.min(start.len()).min(end.len());
         self.start_pixels[..len].copy_from_slice(&start[..len]);
         self.end_pixels[..len].copy_from_slice(&end[..len]);
 
         // Initial column delays (negative = waiting before scrolling down).
         // Vanilla allocates `width` entries and initializes `0..width`, then
-        // `wipe_doMelt` uses `0..width/2`. We advance `m_random()` for all
-        // `SCREEN_WIDTH` entries to match `M_Random()` consumption 1:1.
+        // `wipe_doMelt` uses `0..width/2`. We advance `m_random()` for all 320
+        // virtual entries to match `M_Random()` consumption 1:1.
+        self.y.fill(0);
         let mut prev = -(self.m_random() % 16);
         self.y[0] = prev;
-        for i in 1..SCREEN_WIDTH {
+        for i in 1..VIRTUAL_WIDTH {
             let r = (self.m_random() % 3) - 1;
             let mut v = prev + r;
             if v > 0 {
@@ -82,15 +94,25 @@ impl ScreenWipe {
     /// Advance the melt wipe by 1 tic (35Hz) and composite into `fb` (`f_wipe.c`: `wipe_doMelt`).
     /// Returns `true` when all columns have finished melting.
     pub fn step_melt(&mut self, fb: &mut Framebuffer) -> bool {
+        if self.width != fb.width || self.height != fb.height || self.width == 0 {
+            return true;
+        }
         let mut done = true;
-        let height = SCREEN_HEIGHT as i32;
+        let height = self.height as i32;
+        let height_usize = self.height;
+        // Vanilla 8px/tick at 200 rows; DSDA-style scaling to keep melt duration.
+        let max_step = (self.height as i32 / 25).max(1);
 
         for i in 0..WIPE_COLS {
             if self.y[i] < 0 {
                 self.y[i] += 1;
                 done = false;
             } else if self.y[i] < height {
-                let mut dy = if self.y[i] < 16 { self.y[i] + 1 } else { 8 };
+                let mut dy = if self.y[i] < 16 {
+                    self.y[i] + 1
+                } else {
+                    max_step
+                };
                 if self.y[i] + dy >= height {
                     dy = height - self.y[i];
                 }
@@ -98,28 +120,108 @@ impl ScreenWipe {
                 done = false;
             }
 
-            // Composite this 2-pixel column into `fb`.
+            // Composite this column's scaled native span into `fb`.
             let split = self.y[i].clamp(0, height) as usize;
-            let x0 = i * 2;
-            let x1 = x0 + 1;
+            let x0 = i * self.width / WIPE_COLS;
+            let x1 = (i + 1) * self.width / WIPE_COLS;
+            if x1 <= x0 {
+                continue;
+            }
+            let span = x1 - x0;
 
             // Top part: revealed `end_pixels` [0..split]
             for row in 0..split {
-                let idx = row * SCREEN_WIDTH + x0;
-                fb.pixels[idx] = self.end_pixels[idx];
-                fb.pixels[idx + 1] = self.end_pixels[idx + 1];
+                let idx = row * self.width + x0;
+                fb.pixels[idx..idx + span].copy_from_slice(&self.end_pixels[idx..idx + span]);
             }
             // Bottom part: `start_pixels` shifted down by `split`
-            for row in split..SCREEN_HEIGHT {
+            for row in split..height_usize {
                 let src_row = row - split;
-                let dst_idx = row * SCREEN_WIDTH + x0;
-                let src_idx = src_row * SCREEN_WIDTH + x0;
-                fb.pixels[dst_idx] = self.start_pixels[src_idx];
-                fb.pixels[dst_idx + 1] = self.start_pixels[src_idx + 1];
-                let _ = x1;
+                let dst_idx = row * self.width + x0;
+                let src_idx = src_row * self.width + x0;
+                fb.pixels[dst_idx..dst_idx + span]
+                    .copy_from_slice(&self.start_pixels[src_idx..src_idx + span]);
             }
         }
 
         done
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_to_completion(wipe: &mut ScreenWipe, fb: &mut Framebuffer) -> usize {
+        let mut steps = 0usize;
+        while !wipe.step_melt(fb) {
+            steps += 1;
+            assert!(steps < 1000, "melt wipe did not finish");
+        }
+        steps + 1
+    }
+
+    #[test]
+    fn native_column_spans_cover_every_width_without_gaps() {
+        for width in [320usize, 321, 640, 1024, 1440] {
+            let mut covered = vec![0u32; width];
+            for i in 0..WIPE_COLS {
+                let x0 = i * width / WIPE_COLS;
+                let x1 = (i + 1) * width / WIPE_COLS;
+                if x1 > x0 {
+                    for c in covered.iter_mut().take(x1).skip(x0) {
+                        *c += 1;
+                    }
+                }
+            }
+            assert!(covered.iter().all(|&c| c == 1), "width {width}");
+        }
+    }
+
+    #[test]
+    fn melt_covers_right_edge_and_completes_to_end_image() {
+        for (w, h) in [(320usize, 200usize), (640, 400), (1024, 768), (1440, 1080)] {
+            let start = vec![1u8; w * h];
+            let end = vec![2u8; w * h];
+            let mut fb = Framebuffer::new(w, h);
+            fb.clear(0);
+            let mut wipe = ScreenWipe::new();
+            wipe.init_melt(w, h, &start, &end);
+            let steps = run_to_completion(&mut wipe, &mut fb);
+            assert!(steps > 1);
+            assert!(fb.pixels.iter().all(|&p| p == 2), "end image at {w}x{h}");
+            // Rightmost native column is part of the last wipe span.
+            assert_eq!(fb.pixels[h / 2 * w + (w - 1)], 2);
+        }
+    }
+
+    #[test]
+    fn melt_column_delays_do_not_depend_on_native_resolution() {
+        let start = vec![0u8; 320 * 200];
+        let end = vec![0u8; 320 * 200];
+
+        // Initial delays use the same fixed M_Random stream and 160 virtual
+        // columns regardless of runtime framebuffer dimensions.
+        let start2 = vec![0u8; 640 * 400];
+        let end2 = vec![0u8; 640 * 400];
+        let mut w1 = ScreenWipe::new();
+        let mut w2 = ScreenWipe::new();
+        w1.init_melt(320, 200, &start, &end);
+        w2.init_melt(640, 400, &start2, &end2);
+        assert_eq!(w1.y, w2.y);
+        assert_eq!(w1.y.len(), WIPE_COLS);
+        assert!(w1.y.iter().any(|&v| v != 0));
+    }
+
+    #[test]
+    fn step_melt_ignores_mismatched_framebuffer() {
+        let start = vec![1u8; 320 * 200];
+        let end = vec![2u8; 320 * 200];
+        let mut wipe = ScreenWipe::new();
+        wipe.init_melt(320, 200, &start, &end);
+        let mut wrong = Framebuffer::new(640, 400);
+        wrong.clear(7);
+        assert!(wipe.step_melt(&mut wrong));
+        assert!(wrong.pixels.iter().all(|&p| p == 7));
     }
 }

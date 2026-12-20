@@ -7,6 +7,18 @@ pub mod win32;
 
 use crate::{Key, KeyState, MouseButton, PlatformError, WindowConfig};
 
+/// Largest client area that a standard window can occupy on the primary display.
+pub fn primary_window_client_area() -> Option<(usize, usize)> {
+    #[cfg(target_os = "linux")]
+    {
+        x11::primary_window_client_area()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        win32::primary_window_client_area()
+    }
+}
+
 /// Active native window backend for the current target OS.
 #[cfg(target_os = "linux")]
 pub enum NativeWindow {

@@ -4,6 +4,11 @@ use crate::{Key, KeyState, MouseButton, PlatformError, WindowConfig};
 
 pub struct WaylandWindow;
 
+/// Wayland does not expose a global display size to clients.
+pub fn primary_window_client_area() -> Option<(usize, usize)> {
+    None
+}
+
 impl WaylandWindow {
     #[allow(dead_code)]
     pub fn open(_config: WindowConfig) -> Result<Self, PlatformError> {

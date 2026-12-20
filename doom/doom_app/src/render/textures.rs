@@ -117,6 +117,38 @@ fn name_to_str(name: &[u8; 8]) -> &str {
     std::str::from_utf8(&name[..len]).unwrap_or("")
 }
 
+/// DeePsea true tall-patch cumulative `topdelta` rule
+/// (`prboom2/src/r_patch.c:500-508` / `r_patch.c:711-719`):
+/// when a post's `topdelta` does not exceed the previous post's top, it is a
+/// cumulative delta from that top; otherwise it is an absolute top (standard
+/// Doom patches have strictly increasing absolute topdeltas, so are unchanged).
+#[inline]
+pub(crate) fn next_patch_post_top(prev_top: &mut i32, topdelta: u8) -> i32 {
+    let delta = topdelta as i32;
+    if delta <= *prev_top {
+        *prev_top += delta;
+    } else {
+        *prev_top = delta;
+    }
+    *prev_top
+}
+
+/// Clip a patch post to the patch's declared height, mirroring PrBoom's
+/// `rpatch` column construction (`prboom2/src/r_patch.c:510-515`).
+#[inline]
+pub(crate) fn clip_patch_post_length(patch_height: i32, top: i32, length: usize) -> usize {
+    if top < 0 {
+        return 0;
+    }
+    if patch_height <= 0 {
+        return length;
+    }
+    if top >= patch_height {
+        return 0;
+    }
+    length.min((patch_height - top) as usize)
+}
+
 /// Blit a Doom patch column-by-column into a column-major `WallTexture`.
 ///
 /// Vanilla `R_GenerateLookup` (`doom_og/r_data.c:166-175, 310-375`) points single-patch columns
@@ -134,6 +166,7 @@ fn blit_patch_into_texture(
         return;
     }
     let width = i16::from_le_bytes([patch[0], patch[1]]) as i32;
+    let patch_height = i16::from_le_bytes([patch[2], patch[3]]) as i32;
     if width <= 0 {
         return;
     }
@@ -157,6 +190,7 @@ fn blit_patch_into_texture(
             patch[ofs_pos + 2],
             patch[ofs_pos + 3],
         ]) as usize;
+        let mut prev_top = -1i32;
 
         while pos < patch.len() {
             let topdelta = patch[pos];
@@ -166,14 +200,16 @@ fn blit_patch_into_texture(
             if pos + 3 >= patch.len() {
                 break;
             }
-            let length = patch[pos + 1] as usize;
+            let raw_length = patch[pos + 1] as usize;
             let data_start = pos + 3;
-            let data_end = data_start + length;
+            let data_end = data_start + raw_length;
             if data_end > patch.len() {
                 break;
             }
+            let abs_top = next_patch_post_top(&mut prev_top, topdelta);
+            let length = clip_patch_post_length(patch_height, abs_top, raw_length);
             for row in 0..length {
-                let ty = eff_origin_y + (topdelta as i32) + (row as i32);
+                let ty = eff_origin_y + abs_top + (row as i32);
                 if ty >= 0 && ty < tex.height as i32 {
                     let idx = (tx as usize) * tex.height + (ty as usize);
                     tex.columns[idx] = patch[data_start + row];
@@ -602,5 +638,182 @@ impl TextureAtlas {
     pub fn shade(&self, color: u8, light_index: usize) -> u8 {
         let idx = light_index.min(32) * 256 + (color as usize);
         self.colormap.get(idx).copied().unwrap_or(color)
+    }
+}
+
+#[cfg(test)]
+impl TextureAtlas {
+    /// Minimal empty atlas for renderer unit tests (optional test colormap).
+    pub(crate) fn test_atlas(colormap: Vec<u8>) -> Self {
+        Self {
+            textures: HashMap::new(),
+            texture_names: Vec::new(),
+            texture_index: HashMap::new(),
+            texture_anim: Vec::new(),
+            flats: HashMap::new(),
+            flat_names: Vec::new(),
+            flat_index: HashMap::new(),
+            flat_anim: Vec::new(),
+            anims: Vec::new(),
+            colormap,
+            psprite_patches: HashMap::new(),
+            fx_sprites: HashMap::new(),
+            sprite_lumps: Vec::new(),
+            sprites: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn insert_psprite_for_test(
+        &mut self,
+        sprite: [u8; 4],
+        frame: u8,
+        patch: Vec<u8>,
+    ) {
+        self.psprite_patches.insert((sprite, frame), patch);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_patch(width: i16, height: i16, cols: &[&[(u8, u8, u8)]]) -> Vec<u8> {
+        let mut patch = vec![0u8; 8 + width as usize * 4];
+        patch[0..2].copy_from_slice(&width.to_le_bytes());
+        patch[2..4].copy_from_slice(&height.to_le_bytes());
+        for (ci, posts) in cols.iter().enumerate() {
+            let ofs = patch.len() as u32;
+            patch[8 + ci * 4..8 + ci * 4 + 4].copy_from_slice(&ofs.to_le_bytes());
+            for &(topdelta, length, color) in posts.iter() {
+                patch.push(topdelta);
+                patch.push(length);
+                patch.push(0);
+                patch.extend(std::iter::repeat(color).take(length as usize));
+                patch.push(0);
+            }
+            patch.push(0xff);
+        }
+        patch
+    }
+
+    #[test]
+    fn wall_texture_composition_clips_posts_to_patch_height() {
+        let patch = make_patch(1, 20, &[&[(5, 30, 7)]]);
+        let mut tex = WallTexture {
+            width: 1,
+            height: 64,
+            columns: vec![0; 64],
+            opaque: vec![false; 64],
+        };
+        blit_patch_into_texture(&mut tex, 0, 0, &patch, &[1]);
+        assert!(!tex.opaque[4]);
+        assert!(tex.opaque[5..20].iter().all(|&o| o));
+        assert!(tex.opaque[20..].iter().all(|&o| !o));
+        assert!(tex.columns[5..20].iter().all(|&c| c == 7));
+    }
+
+    #[test]
+    fn multi_patch_masked_columns_composite_without_medusa_gaps() {
+        let patch_a = make_patch(2, 8, &[&[(2, 2, 10)], &[(0, 1, 20)]]);
+        let patch_b = make_patch(2, 8, &[&[(6, 2, 30)], &[(4, 2, 40)]]);
+        let mut tex = WallTexture {
+            width: 2,
+            height: 8,
+            columns: vec![0; 16],
+            opaque: vec![false; 16],
+        };
+        blit_patch_into_texture(&mut tex, 0, 0, &patch_a, &[2, 2]);
+        blit_patch_into_texture(&mut tex, 0, 0, &patch_b, &[2, 2]);
+
+        // Both patches composite per column; gaps remain transparent and
+        // sample_masked wraps horizontally without tiling vertically.
+        assert_eq!(tex.sample_masked(0, 2), Some(10));
+        assert_eq!(tex.sample_masked(0, 6), Some(30));
+        assert_eq!(tex.sample_masked(0, 4), None);
+        assert_eq!(tex.sample_masked(3, 0), Some(20));
+        assert_eq!(tex.sample_masked(-1, 0), Some(20));
+        assert_eq!(tex.sample_masked(1, 4), Some(40));
+        assert_eq!(tex.sample_masked(0, 8), None);
+        assert_eq!(tex.sample_masked(0, -1), None);
+    }
+
+    #[test]
+    fn patch_post_tops_handle_absolute_and_deepsea_cumulative() {
+        let mut prev = -1;
+        assert_eq!(next_patch_post_top(&mut prev, 10), 10);
+        assert_eq!(next_patch_post_top(&mut prev, 40), 40);
+        // Standard increasing topdeltas remain absolute.
+        assert_eq!(next_patch_post_top(&mut prev, 80), 80);
+
+        // Once a post would exceed 254 px, DeePsea uses a cumulative delta.
+        let mut prev = 250;
+        assert_eq!(next_patch_post_top(&mut prev, 5), 255);
+        assert_eq!(next_patch_post_top(&mut prev, 10), 265);
+        assert_eq!(next_patch_post_top(&mut prev, 20), 285);
+    }
+
+    #[test]
+    fn patch_post_clipping_bounds_declared_height() {
+        assert_eq!(clip_patch_post_length(300, 250, 60), 50);
+        assert_eq!(clip_patch_post_length(300, 300, 10), 0);
+        assert_eq!(clip_patch_post_length(300, 310, 10), 0);
+        assert_eq!(clip_patch_post_length(300, -1, 10), 0);
+        assert_eq!(clip_patch_post_length(0, 10, 60), 60);
+    }
+
+    #[test]
+    fn wall_texture_composition_handles_deepsea_tall_patch() {
+        // One-column 300px patch: post at top 200 len 4, then cumulative
+        // topdelta 50 -> absolute top 250 len 50. Column has one patch, so
+        // single-patch origin_y stays 0 (Vanilla R_GenerateLookup behavior).
+        let mut patch = vec![0u8; 12];
+        patch[0..2].copy_from_slice(&1i16.to_le_bytes());
+        patch[2..4].copy_from_slice(&300i16.to_le_bytes());
+        patch[8..12].copy_from_slice(&12u32.to_le_bytes());
+        patch.push(200);
+        patch.push(4);
+        patch.push(0);
+        patch.extend([3u8; 4]);
+        patch.push(0);
+        patch.push(50);
+        patch.push(50);
+        patch.push(0);
+        patch.extend([5u8; 50]);
+        patch.push(0);
+        patch.push(0xff);
+
+        let mut tex = WallTexture {
+            width: 1,
+            height: 300,
+            columns: vec![0; 300],
+            opaque: vec![false; 300],
+        };
+        blit_patch_into_texture(&mut tex, 0, 0, &patch, &[1]);
+        assert!(tex.opaque[199..200].iter().all(|&o| !o));
+        assert!(tex.opaque[200..204].iter().all(|&o| o));
+        assert!(tex.opaque[204..250].iter().all(|&o| !o));
+        assert!(tex.opaque[250..300].iter().all(|&o| o));
+        assert_eq!(tex.columns[200], 3);
+        assert_eq!(tex.columns[203], 3);
+        assert_eq!(tex.columns[250], 5);
+        assert_eq!(tex.columns[299], 5);
+    }
+
+    #[test]
+    fn wall_texture_samples_tile_non_power_of_two_and_mask_vertical() {
+        let tex = WallTexture {
+            width: 3,
+            height: 5,
+            columns: (0..15).map(|i| i as u8).collect(),
+            opaque: vec![true; 15],
+        };
+        assert_eq!(tex.sample(3, 0), tex.sample(0, 0));
+        assert_eq!(tex.sample(-1, 0), tex.sample(2, 0));
+        assert_eq!(tex.sample(0, 5), tex.sample(0, 0));
+        assert_eq!(tex.sample(0, -1), tex.sample(0, 4));
+        // Masked mids do not tile vertically and return None outside height.
+        assert_eq!(tex.sample_masked(0, 5), None);
+        assert_eq!(tex.sample_masked(-1, 4), Some(14));
+        assert!(tex.sample_masked(3, 1).is_some());
     }
 }

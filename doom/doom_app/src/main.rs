@@ -28,7 +28,7 @@ use doom_sim::weapons::BT_WEAPONSHIFT;
 use doom_sim::rng::DoomRng;
 use doom_wad::map::MapLumps;
 use doom_wad::stack::WadStack;
-use vudu_platform::{DisplayWindow, Key, MouseButton, WindowConfig};
+use vudu_platform::{AspectMode, DisplayWindow, Key, MouseButton, WindowConfig};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RefRow {
@@ -348,7 +348,9 @@ fn run_screen_wipe(
     allow_escape_abort: bool,
     menu: Option<&render::menu::Menu>,
 ) -> bool {
-    wipe.init_melt(start_pixels, end_pixels);
+    let fb_w = fb.width;
+    let fb_h = fb.height;
+    wipe.init_melt(fb_w, fb_h, start_pixels, end_pixels);
     *next_tic = Instant::now();
     loop {
         window.poll_events();
@@ -360,7 +362,7 @@ fn run_screen_wipe(
             m.draw(fb);
         }
         fb.to_rgb_buffer(pal, rgb);
-        window.present_argb(rgb, render::SCREEN_WIDTH, render::SCREEN_HEIGHT);
+        window.present_argb(rgb, fb_w, fb_h);
         *next_tic += tic_dur;
         let now = Instant::now();
         if *next_tic > now {
@@ -477,13 +479,11 @@ fn run_interactive_map(
     } else {
         "Vudu Doom".to_string()
     };
-    let mut window = DisplayWindow::open(WindowConfig::new(
-        title,
-        render::SCREEN_WIDTH,
-        render::SCREEN_HEIGHT,
-        2,
-    ))
-    .unwrap_or_else(|e| {
+    let avail = vudu_platform::primary_window_client_area().unwrap_or((640, 480));
+    let (fb_width, fb_height) = render::fit_4x3_framebuffer(avail.0, avail.1);
+    let mut window_config = WindowConfig::new(title, fb_width, fb_height, 1);
+    window_config.aspect_mode = AspectMode::SquarePixels;
+    let mut window = DisplayWindow::open(window_config).unwrap_or_else(|e| {
         eprintln!("Failed to open window: {}", e);
         process::exit(1);
     });
@@ -522,11 +522,11 @@ fn run_interactive_map(
         episode,
         current_map,
     );
-    let mut fb = render::Framebuffer::new();
+    let mut fb = render::Framebuffer::new(fb_width, fb_height);
     let mut vp_renderer = render::viewport::ViewportRenderer::new();
     vp_renderer.reset_mapped(&mut level);
     let mut automap = render::am_map::Automap::load(stack);
-    let mut rgb = vec![0u32; render::SCREEN_WIDTH * render::SCREEN_HEIGHT];
+    let mut rgb = vec![0u32; fb_width * fb_height];
     let sf_path = if cfg.soundfont.is_empty() {
         None
     } else {
@@ -891,6 +891,8 @@ fn run_interactive_map(
                         &body,
                         level.deathmatch != 0,
                         iddt_allowed,
+                        fb.width,
+                        fb.height,
                     );
                     if let Some(msg) = automap.take_message() {
                         hud.push_message(msg, false);
@@ -1708,10 +1710,7 @@ fn run_interactive_map(
                     }
                 } else {
                     if screenblocks < 10 {
-                        view_border.draw(
-                            &mut fb,
-                            render::viewport::ViewRect::from_screenblocks(screenblocks),
-                        );
+                        view_border.draw(&mut fb, screenblocks);
                     }
                     render::viewport::render_viewport(
                         &mut fb,
@@ -1729,7 +1728,7 @@ fn run_interactive_map(
                     hud.draw(&mut fb, false);
                     if paused {
                         if let Some(patch) = pause_patch.as_deref() {
-                            let view = render::viewport::ViewRect::from_screenblocks(screenblocks);
+                            let view = render::viewport::virtual_view_rect(screenblocks);
                             let px = view.x as i32 + (view.width as i32 - 68) / 2;
                             let py = view.y as i32 + 4;
                             fb.draw_patch(px, py, patch);
@@ -1781,7 +1780,7 @@ fn run_interactive_map(
                 0
             };
             fb.to_rgb_buffer_with_palette(&pal, pal_idx, &mut rgb);
-            window.present_argb(&rgb, render::SCREEN_WIDTH, render::SCREEN_HEIGHT);
+            window.present_argb(&rgb, fb.width, fb.height);
             next_tic += tic_dur;
             let now = Instant::now();
             if next_tic > now {

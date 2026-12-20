@@ -8,7 +8,7 @@
 
 use doom_wad::stack::WadStack;
 
-use super::{Framebuffer, SCREEN_WIDTH};
+use super::{Framebuffer, VIRTUAL_WIDTH};
 
 const HU_FONTSTART: u8 = b'!'; // 33
 const HU_FONTEND: u8 = b'_'; // 95
@@ -333,7 +333,7 @@ impl HudMessenger {
     }
 
     /// `HUlib_drawTextLine`: uppercase each character, draw `!`..`_` patches, advance 4px
-    /// for spaces/other characters, and clip at `SCREEN_WIDTH`.
+    /// for spaces/other characters, and clip at `VIRTUAL_WIDTH`.
     fn draw_text_line(&self, fb: &mut Framebuffer, mut x: i32, y: i32, text: &str) {
         for ch in text.bytes() {
             let c = ch.to_ascii_uppercase();
@@ -342,7 +342,7 @@ impl HudMessenger {
                 if let Some(patch) = &self.font[idx] {
                     if patch.len() >= 2 {
                         let w = i16::from_le_bytes([patch[0], patch[1]]) as i32;
-                        if x + w > SCREEN_WIDTH as i32 {
+                        if x + w > VIRTUAL_WIDTH as i32 {
                             break;
                         }
                         fb.draw_patch(x, y, patch);
@@ -352,7 +352,7 @@ impl HudMessenger {
                 }
             }
             x += 4;
-            if x >= SCREEN_WIDTH as i32 {
+            if x >= VIRTUAL_WIDTH as i32 {
                 break;
             }
         }

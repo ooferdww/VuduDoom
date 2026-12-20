@@ -20,6 +20,14 @@ pub fn executable_dir() -> Option<std::path::PathBuf> {
     exe.parent().map(std::path::Path::to_path_buf)
 }
 
+/// Largest client area `(width, height)` that a standard Vudu window can occupy
+/// on the primary display without extending past the usable work area (window
+/// decoration is accounted for). Used by games to pick a native framebuffer
+/// resolution without touching OS display APIs directly.
+pub fn primary_window_client_area() -> Option<(usize, usize)> {
+    backend::primary_window_client_area()
+}
+
 /// Configuration for opening a native Vudu display window.
 #[derive(Debug, Clone)]
 pub struct WindowConfig {

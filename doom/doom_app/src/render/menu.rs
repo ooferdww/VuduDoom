@@ -9,7 +9,7 @@ use doom_sim::savegame::SAVESTRINGSIZE;
 use doom_wad::stack::WadStack;
 use vudu_platform::Key;
 
-use crate::render::{Framebuffer, SCREEN_WIDTH};
+use crate::render::{Framebuffer, VIRTUAL_WIDTH};
 use crate::save_io::{SlotSummary, SAVE_SLOT_COUNT};
 
 const SKULL_X_OFF: i32 = -32;
@@ -1192,7 +1192,7 @@ impl Menu {
                 } else {
                     4
                 };
-                if cx + w > SCREEN_WIDTH as i32 {
+                if cx + w > VIRTUAL_WIDTH as i32 {
                     break;
                 }
                 fb.draw_patch(cx, cy, p);

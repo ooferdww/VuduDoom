@@ -3,7 +3,7 @@ use doom_sim::intermission::{CAST_ORDER, Finale, GameMode};
 use doom_wad::stack::WadStack;
 
 use crate::render::textures::TextureAtlas;
-use crate::render::{Framebuffer, SCREEN_HEIGHT, SCREEN_WIDTH};
+use crate::render::{Framebuffer, VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
 
 const TEXTSPEED: i32 = 3;
 const HU_FONTSTART: u8 = b'!'; // 33
@@ -285,15 +285,11 @@ impl FinaleRenderer {
             }
         };
 
-        // Tile 64x64 flat across the 320x200 framebuffer (`f_finale.c:273-289`).
+        // Tile 64x64 flat across the full native framebuffer (`f_finale.c:273-289`).
         if let Some(src) = flat.filter(|b| b.len() >= 64 * 64) {
-            for y in 0..SCREEN_HEIGHT {
-                let src_row = &src[((y & 63) << 6)..(((y & 63) << 6) + 64)];
-                let dst_row = &mut fb.pixels[y * SCREEN_WIDTH..(y + 1) * SCREEN_WIDTH];
-                for x in 0..SCREEN_WIDTH {
-                    dst_row[x] = src_row[x & 63];
-                }
-            }
+            let mut arr = [0u8; 4096];
+            arr.copy_from_slice(&src[..4096]);
+            fb.fill_flat_64(&arr);
         } else {
             fb.clear(0);
         }
@@ -317,7 +313,7 @@ impl FinaleRenderer {
             let idx = (upper - HU_FONTSTART) as usize;
             if let Some(glyph) = self.hu_font.get(idx).and_then(|g| g.as_deref()) {
                 let w = patch_width(glyph);
-                if cx + w > SCREEN_WIDTH as i32 {
+                if cx + w > VIRTUAL_WIDTH as i32 {
                     break;
                 }
                 fb.draw_patch(cx, cy, glyph);
@@ -346,7 +342,7 @@ impl FinaleRenderer {
                 ((finalecount - 1180) / 5).min(6) as usize
             };
             if let Some(Some(p)) = self.end_frames.get(stage) {
-                fb.draw_patch((SCREEN_WIDTH as i32 - 13 * 8) / 2, (SCREEN_HEIGHT as i32 - 8 * 8) / 2, p);
+                fb.draw_patch((VIRTUAL_WIDTH as i32 - 13 * 8) / 2, (VIRTUAL_HEIGHT as i32 - 8 * 8) / 2, p);
             }
         }
     }
@@ -367,7 +363,7 @@ impl FinaleRenderer {
                 width += 4;
             }
         }
-        let mut cx = (SCREEN_WIDTH as i32) / 2 - width / 2;
+        let mut cx = (VIRTUAL_WIDTH as i32) / 2 - width / 2;
         for ch in text.bytes() {
             let upper = ch.to_ascii_uppercase();
             if upper < HU_FONTSTART || upper > HU_FONTEND {

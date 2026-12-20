@@ -14,7 +14,9 @@ use vudu_platform::Key;
 
 use crate::cheats::{key_to_doom_byte, CheatSeq};
 
-use super::{Framebuffer, SCREEN_HEIGHT, SCREEN_WIDTH};
+use super::{
+    virtual_to_native_boundary, Framebuffer, VIRTUAL_HEIGHT, VIRTUAL_VIEW_HEIGHT, VIRTUAL_WIDTH,
+};
 
 // Vanilla automap color table (`am_map.c:52-85`). Colors are palette indices.
 const REDS: i32 = 256 - 5 * 16;
@@ -46,8 +48,21 @@ const M_ZOOMIN: Fixed = Fixed(66846); // (int)(1.02 * FRACUNIT)
 const M_ZOOMOUT: Fixed = Fixed(64250); // (int)(FRACUNIT / 1.02)
 const LEVEL_INIT_SCALE_DIV: Fixed = Fixed(45875); // (int)(0.7 * FRACUNIT)
 
-const FINIT_WIDTH: i32 = SCREEN_WIDTH as i32;
-const FINIT_HEIGHT: i32 = (SCREEN_HEIGHT as i32) - 32;
+// Default virtual-window fallback until `start`/`draw` configure the native
+// framebuffer window (native width, height above the scaled status bar).
+const FINIT_WIDTH: i32 = VIRTUAL_WIDTH as i32;
+const FINIT_HEIGHT: i32 = VIRTUAL_VIEW_HEIGHT as i32;
+
+/// Native automap window height above the scaled status bar. Matches the
+/// virtual `168/200` viewport boundary that `StatusBar::draw` paints from.
+#[inline]
+fn native_map_height(fb_height: usize) -> i32 {
+    virtual_to_native_boundary(
+        VIRTUAL_VIEW_HEIGHT as i32,
+        fb_height,
+        VIRTUAL_HEIGHT,
+    ) as i32
+}
 
 const PLAYERRADIUS: i32 = 16 * FRACUNIT;
 const MAPBLOCKUNITS: i32 = 128;
@@ -376,6 +391,20 @@ impl Automap {
         self.markpointnum = (self.markpointnum + 1) % AM_NUMMARKPOINTS;
     }
 
+    /// Native-window zoom bounds (`AM_LevelInit`): map extent -> screen scale.
+    /// Both bounds derive from the native map window (`f_w`, `f_h`) so the
+    /// opening zoom (`min_scale / 0.7`) and maximum zoom stay consistent across
+    /// resolutions.
+    #[inline]
+    fn map_scale_bounds(f_w: i32, f_h: i32, max_w: Fixed, max_h: Fixed) -> (Fixed, Fixed) {
+        let a = Fixed(f_w.wrapping_shl(FRACBITS as u32)).div(max_w);
+        let b = Fixed(f_h.wrapping_shl(FRACBITS as u32)).div(max_h);
+        let min_scale_mtof = if a < b { a } else { b };
+        let max_scale_mtof = Fixed(f_h.wrapping_shl(FRACBITS as u32))
+            .div(Fixed(2 * PLAYERRADIUS));
+        (min_scale_mtof, max_scale_mtof)
+    }
+
     fn find_min_max_boundaries(&mut self, level: &Level) {
         let mut min_x = Fixed(MAXINT);
         let mut min_y = Fixed(MAXINT);
@@ -422,20 +451,31 @@ impl Automap {
         self.min_w = Fixed(2 * PLAYERRADIUS);
         self.min_h = Fixed(2 * PLAYERRADIUS);
 
-        let a = Fixed(self.f_w.wrapping_shl(FRACBITS as u32)).div(max_w);
-        let b = Fixed(self.f_h.wrapping_shl(FRACBITS as u32)).div(max_h);
-        self.min_scale_mtof = if a < b { a } else { b };
-        self.max_scale_mtof = Fixed(self.f_h.wrapping_shl(FRACBITS as u32))
-            .div(Fixed(2 * PLAYERRADIUS));
+        let (min_scale_mtof, max_scale_mtof) =
+            Self::map_scale_bounds(self.f_w, self.f_h, max_w, max_h);
+        self.min_scale_mtof = min_scale_mtof;
+        self.max_scale_mtof = max_scale_mtof;
+    }
+
+    /// Configure the native automap window (`f_x = f_y = 0`, full native width,
+    /// native height above the scaled status bar). Returns `true` when the
+    /// window dimensions changed.
+    fn set_window_size(&mut self, fb_width: usize, fb_height: usize) -> bool {
+        let f_w = fb_width.max(1) as i32;
+        let f_h = native_map_height(fb_height).max(1);
+        if self.f_x != 0 || self.f_y != 0 || self.f_w != f_w || self.f_h != f_h {
+            self.f_x = 0;
+            self.f_y = 0;
+            self.f_w = f_w;
+            self.f_h = f_h;
+            true
+        } else {
+            false
+        }
     }
 
     /// Vanilla `AM_LevelInit`.
     fn level_init(&mut self, level: &Level) {
-        self.f_x = 0;
-        self.f_y = 0;
-        self.f_w = FINIT_WIDTH;
-        self.f_h = FINIT_HEIGHT;
-
         self.clear_marks();
         self.find_min_max_boundaries(level);
 
@@ -503,10 +543,24 @@ impl Automap {
         self.old_m_h = self.m_h;
     }
 
-    /// Vanilla `AM_Start`.
-    pub fn start(&mut self, episode: u8, map: u8, level: &Level, body: &PlayerBody) {
+    /// Vanilla `AM_Start`, with the native framebuffer dimensions so the map
+    /// window and zoom bounds follow the runtime resolution.
+    pub fn start(
+        &mut self,
+        episode: u8,
+        map: u8,
+        level: &Level,
+        body: &PlayerBody,
+        fb_width: usize,
+        fb_height: usize,
+    ) {
         if self.active {
             self.stop();
+        }
+        if self.set_window_size(fb_width, fb_height) {
+            // Recompute level bounds/zoom for the new native window.
+            self.last_level = -1;
+            self.last_episode = -1;
         }
         if self.last_level != map as i32 || self.last_episode != episode as i32 {
             self.level_init(level);
@@ -710,6 +764,8 @@ impl Automap {
         body: &PlayerBody,
         deathmatch: bool,
         cheats_allowed: bool,
+        fb_width: usize,
+        fb_height: usize,
     ) -> bool {
         let Some(byte) = key_to_doom_byte(key) else {
             return false;
@@ -717,7 +773,7 @@ impl Automap {
 
         if !self.active {
             if byte == KEY_TAB {
-                self.start(episode, map, level, body);
+                self.start(episode, map, level, body, fb_width, fb_height);
                 true
             } else {
                 false
@@ -1002,18 +1058,16 @@ impl Automap {
     }
 
     fn clear_fb(&self, fb: &mut Framebuffer, color: u8) {
-        for row in 0..self.f_h {
-            let y = self.f_y + row;
-            if y < 0 || (y as usize) >= fb.height {
-                continue;
-            }
-            for col in 0..self.f_w {
-                let x = self.f_x + col;
-                if x < 0 || (x as usize) >= fb.width {
-                    continue;
-                }
-                fb.pixels[(y as usize) * fb.width + (x as usize)] = color;
-            }
+        let x0 = self.f_x.max(0) as usize;
+        let y0 = self.f_y.max(0) as usize;
+        let x1 = ((self.f_x + self.f_w).max(0) as usize).min(fb.width);
+        let y1 = ((self.f_y + self.f_h).max(0) as usize).min(fb.height);
+        if x1 <= x0 {
+            return;
+        }
+        for y in y0..y1 {
+            let row = y * fb.width;
+            fb.pixels[row + x0..row + x1].fill(color);
         }
     }
 
@@ -1255,19 +1309,30 @@ impl Automap {
     }
 
     fn draw_marks(&self, fb: &mut Framebuffer) {
+        // Vanilla mark patches are 5x6 virtual pixels (`am_map.c:1315-1316`).
+        // Scale their bounds and drawing to the native automap pixels.
+        let w = 5;
+        let h = 6;
+        let mark_w = (w as i64 * fb.width as i64 / VIRTUAL_WIDTH as i64) as i32;
+        let mark_h = (h as i64 * fb.height as i64 / VIRTUAL_HEIGHT as i64) as i32;
         for i in 0..AM_NUMMARKPOINTS {
             if self.markpoints[i].x != Fixed(-1) {
-                let w = 5;
-                let h = 6;
                 let fx = self.cxmtof(self.markpoints[i].x);
                 let fy = self.cymtof(self.markpoints[i].y);
                 if fx >= self.f_x
-                    && fx <= self.f_w - w
+                    && fx <= self.f_x + self.f_w - mark_w
                     && fy >= self.f_y
-                    && fy <= self.f_h - h
+                    && fy <= self.f_y + self.f_h - mark_h
                 {
                     if let Some(patch) = &self.marknums[i] {
-                        fb.draw_patch(fx, fy, patch);
+                        // Convert the native map anchor back to the virtual 2D
+                        // coordinate space; `draw_patch` scales the patch pixels
+                        // to the native framebuffer.
+                        let vx = (fx as i64 * VIRTUAL_WIDTH as i64
+                            / fb.width.max(1) as i64) as i32;
+                        let vy = (fy as i64 * VIRTUAL_HEIGHT as i64
+                            / fb.height.max(1) as i64) as i32;
+                        fb.draw_patch(vx, vy, patch);
                     }
                 }
             }
@@ -1281,9 +1346,9 @@ impl Automap {
         Self::put_fb(fb, self.f_x, self.f_y, x, y, color as u8);
     }
 
-    /// Vanilla `AM_Drawer`.
+    /// Vanilla `AM_Drawer` in native framebuffer coordinates.
     pub fn draw(
-        &self,
+        &mut self,
         fb: &mut Framebuffer,
         level: &Level,
         body: &PlayerBody,
@@ -1291,6 +1356,10 @@ impl Automap {
     ) {
         if !self.active {
             return;
+        }
+        if self.set_window_size(fb.width, fb.height) {
+            self.level_init(level);
+            self.init_variables(body);
         }
 
         self.clear_fb(fb, BACKGROUND as u8);
@@ -1403,5 +1472,45 @@ mod tests {
             b: mp(2000 << FRACBITS, 10 << FRACBITS),
         };
         assert!(am.clip_mline(&far).is_none());
+    }
+
+    #[test]
+    fn set_window_size_tracks_native_framebuffer_and_status_bar() {
+        let mut am = Automap::new();
+        assert!(am.set_window_size(1440, 1080));
+        assert_eq!((am.f_x, am.f_y), (0, 0));
+        assert_eq!(am.f_w, 1440);
+        assert_eq!(am.f_h, 907);
+        assert_eq!(am.f_h, native_map_height(1080));
+        // Same dimensions keep the current pan/zoom window untouched.
+        am.m_x = Fixed::from_int(123);
+        assert!(!am.set_window_size(1440, 1080));
+        assert_eq!(am.m_x, Fixed::from_int(123));
+
+        assert!(am.set_window_size(640, 480));
+        assert_eq!((am.f_w, am.f_h), (640, 403));
+        assert!(am.set_window_size(320, 200));
+        assert_eq!((am.f_w, am.f_h), (320, 168));
+        // Degenerate size still yields a valid non-empty window.
+        assert!(am.set_window_size(0, 0));
+        assert_eq!((am.f_w, am.f_h), (1, 1));
+    }
+
+    #[test]
+    fn map_scale_bounds_follow_native_window_dimensions() {
+        for (f_w, f_h) in [(320i32, 168i32), (640, 403), (1440, 907)] {
+            let max_w = Fixed::from_int(100);
+            let max_h = Fixed::from_int(80);
+            let (min_scale, max_scale) = Automap::map_scale_bounds(f_w, f_h, max_w, max_h);
+            let a = Fixed(f_w.wrapping_shl(FRACBITS as u32)).div(max_w);
+            let b = Fixed(f_h.wrapping_shl(FRACBITS as u32)).div(max_h);
+            let expected_min = if a < b { a } else { b };
+            assert_eq!(min_scale, expected_min);
+            assert_eq!(
+                max_scale,
+                Fixed(f_h.wrapping_shl(FRACBITS as u32)).div(Fixed(2 * PLAYERRADIUS))
+            );
+            assert!(min_scale.0 > 0 && max_scale >= min_scale);
+        }
     }
 }
