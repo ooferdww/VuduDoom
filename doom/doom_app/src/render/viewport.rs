@@ -15,14 +15,52 @@ use crate::render::textures::{
     clip_patch_post_length, next_patch_post_top, TextureAtlas, WallTexture,
 };
 use crate::render::{
-    ColorTables, Framebuffer, ShadeRow, VIRTUAL_HEIGHT, VIRTUAL_VIEW_HEIGHT, VIRTUAL_WIDTH,
+    ColorTables, ContentRect, FrameLayout, Framebuffer, ShadeRow, BLACK_PIXEL, VIRTUAL_HEIGHT,
+    VIRTUAL_VIEW_HEIGHT, VIRTUAL_WIDTH,
 };
 
 /// Native vertical projection relative to horizontal projection for a 4:3
 /// square-pixel framebuffer. Vanilla Doom's 320x200 buffer was stretched 1.2x
-/// vertically on 4:3 CRTs, so `projectiony = projectionx * 1.2` at 4:3
-/// (PrBoom: `projectiony = cheight * centerx * 320 / 200 / SCREENWIDTH`).
-const PROJECTION_Y_ASPECT: f64 = 1.2;
+/// vertically on 4:3 CRTs, so `projectiony = projectionx * 1.2`.
+const PROJECTION_Y_ASPECT_4X3: f64 = 1.2;
+
+/// Perspective parameters for one 3D viewport. `focal_x_native`/`focal_y` are
+/// in native target pixels; `focal_x_render` is in render columns (after
+/// detail reduction). Horizontal framing is Hor+: the focal length is derived
+/// from the 4:3 content width so the central 4:3 region keeps the old angular
+/// framing while extra view width extends the horizontal field of view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(dead_code)] // Some fields are asserted directly by focused projection tests.
+struct ViewProjection {
+    focal_x_native: f64,
+    focal_x_render: f64,
+    focal_y: f64,
+    half_w: f64,
+    half_h: f64,
+    frustum_slope: f64,
+}
+
+fn view_projection(layout: &FrameLayout, view: ViewRect, detail_shift: usize) -> ViewProjection {
+    let target_w = layout.target_width.max(1) as f64;
+    let content_w = layout.content.width as f64;
+    let focal_x_native = (content_w * 0.5) * (view.width as f64 / target_w);
+    let render_width = view.width >> detail_shift;
+    let half_w = render_width as f64 * 0.5;
+    let focal_x_render = focal_x_native / (1usize << detail_shift) as f64;
+    let frustum_slope = if focal_x_render > 0.0 {
+        half_w / focal_x_render
+    } else {
+        1.0
+    };
+    ViewProjection {
+        focal_x_native,
+        focal_x_render,
+        focal_y: focal_x_native * PROJECTION_Y_ASPECT_4X3,
+        half_w,
+        half_h: view.height as f64 * 0.5,
+        frustum_slope,
+    }
+}
 
 /// Vanilla `MAXLIGHTSCALE` (`doom_og/r_main.h:72`).
 const MAXLIGHTSCALE: i32 = 48;
@@ -322,35 +360,56 @@ pub struct ViewRect {
 }
 
 impl ViewRect {
-    /// Map the virtual `R_ExecuteSetViewSize` rect onto the native framebuffer.
-    pub fn from_screenblocks(screenblocks: u8, fb_width: usize, fb_height: usize) -> Self {
+    /// Map the virtual `R_ExecuteSetViewSize` rect onto the full-width 3D
+    /// gameplay stage for `layout`.
+    pub fn from_layout(layout: FrameLayout, screenblocks: u8) -> Self {
+        let stage = layout.gameplay_stage(screenblocks);
+        let blocks = screenblocks.clamp(3, 11);
+        if blocks == 11 {
+            return Self {
+                x: stage.x,
+                y: stage.y,
+                width: stage.width,
+                height: stage.height,
+            };
+        }
         let v = virtual_view_rect(screenblocks);
-        let x0 = crate::render::virtual_to_native_boundary(
-            v.x as i32,
-            fb_width,
-            VIRTUAL_WIDTH,
-        );
-        let x1 = crate::render::virtual_to_native_boundary(
-            (v.x + v.width) as i32,
-            fb_width,
-            VIRTUAL_WIDTH,
-        );
-        let y0 = crate::render::virtual_to_native_boundary(
-            v.y as i32,
-            fb_height,
-            VIRTUAL_HEIGHT,
-        );
-        let y1 = crate::render::virtual_to_native_boundary(
-            (v.y + v.height) as i32,
-            fb_height,
-            VIRTUAL_HEIGHT,
-        );
+        let x0 = stage.x
+            + crate::render::virtual_to_native_boundary(
+                v.x as i32,
+                stage.width,
+                VIRTUAL_WIDTH,
+            );
+        let x1 = stage.x
+            + crate::render::virtual_to_native_boundary(
+                (v.x + v.width) as i32,
+                stage.width,
+                VIRTUAL_WIDTH,
+            );
+        let y0 = stage.y
+            + crate::render::virtual_to_native_boundary(
+                v.y as i32,
+                stage.height,
+                VIRTUAL_VIEW_HEIGHT,
+            );
+        let y1 = stage.y
+            + crate::render::virtual_to_native_boundary(
+                (v.y + v.height) as i32,
+                stage.height,
+                VIRTUAL_VIEW_HEIGHT,
+            );
         Self {
             x: x0,
             y: y0,
             width: x1.saturating_sub(x0),
             height: y1.saturating_sub(y0),
         }
+    }
+
+    /// Convenience wrapper for tests / callers with explicit target dimensions.
+    #[allow(dead_code)] // Used by focused view-rect tests.
+    pub fn from_screenblocks(screenblocks: u8, fb_width: usize, fb_height: usize) -> Self {
+        Self::from_layout(FrameLayout::new(fb_width, fb_height), screenblocks)
     }
 }
 
@@ -368,20 +427,9 @@ pub struct ViewBorder {
 }
 
 impl ViewBorder {
-    pub fn load(stack: &WadStack, mode: GameMode) -> Self {
-        let flat_name = match mode {
-            GameMode::Commercial => "GRNROCK",
-            GameMode::Doom1 => "FLOOR7_2",
-        };
-        let flat = stack.lump_data_by_name(flat_name).and_then(|d| {
-            if d.len() >= 4096 {
-                let mut arr = [0u8; 4096];
-                arr.copy_from_slice(&d[..4096]);
-                Some(arr)
-            } else {
-                None
-            }
-        });
+    /// Build the Vanilla border/backdrop using the same per-game flat loaded
+    /// once by `main.rs` via `render::load_backdrop_flat`.
+    pub fn load(stack: &WadStack, flat: Option<[u8; 4096]>) -> Self {
         let get = |name: &str| stack.lump_data_by_name(name).map(|b| b.to_vec());
         Self {
             flat,
@@ -397,52 +445,151 @@ impl ViewBorder {
     }
 
     pub fn draw(&self, fb: &mut Framebuffer, pal_u32: &[u32; 256], screenblocks: u8) {
-        let view = virtual_view_rect(screenblocks);
-        if view.width >= VIRTUAL_WIDTH {
+        let layout = fb.layout();
+        let stage = layout.gameplay_stage(screenblocks);
+        if screenblocks >= 10 {
             return;
         }
         if let Some(flat) = &self.flat {
-            fb.fill_flat_64(pal_u32, flat);
+            // Share the full-target-width gameplay flat grid with the
+            // statusbar wings so the backdrop scale stays continuous.
+            fb.fill_flat_64_virtual_grid(pal_u32, flat, &layout, stage);
         } else {
-            fb.clear(pal_u32, 0);
+            fb.fill_rect_u32(stage, BLACK_PIXEL);
         }
 
-        let vx = view.x as i32;
-        let vy = view.y as i32;
-        let vw = view.width as i32;
-        let vh = view.height as i32;
+        let v = virtual_view_rect(screenblocks);
+        if v.width == 0 || v.height == 0 {
+            return;
+        }
+        // Vanilla `R_FillBackScreen`: draw the bevel patches at their Vanilla
+        // `320x168` view-area coordinates, mapped onto the full-width stage
+        // with the same grid as `ViewRect`. The patch's own width/height and
+        // negative top/left offsets keep the bevels 3 virtual pixels thick
+        // and hugging the view edges (never stretching into 8x8 blocks).
+        let mut draw = |patch: &Option<Vec<u8>>, vx: i32, vy: i32| {
+            if let Some(p) = patch {
+                fb.draw_patch_on_grid(
+                    pal_u32,
+                    vx,
+                    vy,
+                    p,
+                    false,
+                    stage,
+                    VIRTUAL_WIDTH,
+                    VIRTUAL_VIEW_HEIGHT,
+                    None,
+                );
+            }
+        };
+        let vx0 = v.x as i32;
+        let vy0 = v.y as i32;
+        let vw = v.width as i32;
+        let vh = v.height as i32;
 
-        if let Some(p) = &self.brdr_t {
-            for x in (0..vw).step_by(8) {
-                fb.draw_patch(pal_u32, vx + x, vy - 8, p);
+        let mut x = 0;
+        while x < vw {
+            draw(&self.brdr_t, vx0 + x, vy0 - 8);
+            draw(&self.brdr_b, vx0 + x, vy0 + vh);
+            x += 8;
+        }
+        let mut y = 0;
+        while y < vh {
+            draw(&self.brdr_l, vx0 - 8, vy0 + y);
+            draw(&self.brdr_r, vx0 + vw, vy0 + y);
+            y += 8;
+        }
+        draw(&self.brdr_tl, vx0 - 8, vy0 - 8);
+        draw(&self.brdr_tr, vx0 + vw, vy0 - 8);
+        draw(&self.brdr_bl, vx0 - 8, vy0 + vh);
+        draw(&self.brdr_br, vx0 + vw, vy0 + vh);
+    }
+
+    /// At the maximum screen size with a visible status bar (`screenblocks ==
+    /// 10`), the 3D view fills the stage and its bottom edge meets the
+    /// statusbar row. Keep Vanilla `R_FillBackScreen`'s `BRDR_B` strip as the
+    /// upper part of the statusbar side wings, clipped to those wings so the
+    /// centered 4:3 STBAR panel remains on top and untouched.
+    pub fn draw_statusbar_wing_border(
+        &self,
+        fb: &mut Framebuffer,
+        pal_u32: &[u32; 256],
+        screenblocks: u8,
+    ) {
+        if screenblocks != 10 {
+            return;
+        }
+        let Some(patch) = &self.brdr_b else {
+            return;
+        };
+        let layout = fb.layout();
+        let content = layout.content;
+        let sb_top = layout.statusbar_top().min(fb.height);
+        let sb_bottom = layout.statusbar_bottom().min(fb.height);
+        if sb_top >= sb_bottom {
+            return;
+        }
+        let left_w = content.x.min(fb.width);
+        let right_x = content.right().min(fb.width);
+        let right_w = fb.width.saturating_sub(right_x);
+        if left_w == 0 && right_w == 0 {
+            return;
+        }
+
+        // Use the full-width statusbar/backdrop virtual grid (320 columns
+        // across the target width, 200 rows over the centered content height)
+        // so the strip aligns with the side-wing backdrop flat.
+        let grid = ContentRect {
+            x: 0,
+            y: content.y,
+            width: layout.target_width,
+            height: content.height,
+        };
+        let band_h = sb_bottom.saturating_sub(sb_top);
+        let left_clip = ContentRect {
+            x: 0,
+            y: sb_top,
+            width: left_w,
+            height: band_h,
+        };
+        let right_clip = ContentRect {
+            x: right_x,
+            y: sb_top,
+            width: right_w,
+            height: band_h,
+        };
+        let v = virtual_view_rect(screenblocks);
+        let y = (v.y + v.height) as i32;
+        let mut x = v.x as i32;
+        let x_end = (v.x + v.width) as i32;
+        while x < x_end {
+            if left_w > 0 {
+                fb.draw_patch_on_grid(
+                    pal_u32,
+                    x,
+                    y,
+                    patch,
+                    false,
+                    grid,
+                    VIRTUAL_WIDTH,
+                    VIRTUAL_HEIGHT,
+                    Some(left_clip),
+                );
             }
-        }
-        if let Some(p) = &self.brdr_b {
-            for x in (0..vw).step_by(8) {
-                fb.draw_patch(pal_u32, vx + x, vy + vh, p);
+            if right_w > 0 {
+                fb.draw_patch_on_grid(
+                    pal_u32,
+                    x,
+                    y,
+                    patch,
+                    false,
+                    grid,
+                    VIRTUAL_WIDTH,
+                    VIRTUAL_HEIGHT,
+                    Some(right_clip),
+                );
             }
-        }
-        if let Some(p) = &self.brdr_l {
-            for y in (0..vh).step_by(8) {
-                fb.draw_patch(pal_u32, vx - 8, vy + y, p);
-            }
-        }
-        if let Some(p) = &self.brdr_r {
-            for y in (0..vh).step_by(8) {
-                fb.draw_patch(pal_u32, vx + vw, vy + y, p);
-            }
-        }
-        if let Some(p) = &self.brdr_tl {
-            fb.draw_patch(pal_u32, vx - 8, vy - 8, p);
-        }
-        if let Some(p) = &self.brdr_tr {
-            fb.draw_patch(pal_u32, vx + vw, vy - 8, p);
-        }
-        if let Some(p) = &self.brdr_bl {
-            fb.draw_patch(pal_u32, vx - 8, vy + vh, p);
-        }
-        if let Some(p) = &self.brdr_br {
-            fb.draw_patch(pal_u32, vx + vw, vy + vh, p);
+            x += 8;
         }
     }
 }
@@ -765,6 +912,10 @@ struct RenderCtx<'a> {
     extralight: i32,
     fixed_colormap: Option<usize>,
     sky_vscale: f64,
+    focal_x_render: f64,
+    focal_y: f64,
+    frustum_slope: f64,
+    fuzz_ref_height: usize,
     ceiling_clip: Vec<i32>,
     floor_clip: Vec<i32>,
     solid_cols: usize,
@@ -830,6 +981,7 @@ impl<'a> RenderCtx<'a> {
         }
         let corners = [(left, top), (right, top), (left, bottom), (right, bottom)];
         let half_w = (self.render_width as f64) * 0.5;
+        let focal_x = self.focal_x_render;
         let mut any_in_front = false;
         let mut any_behind = false;
         let mut min_sx = f64::INFINITY;
@@ -852,7 +1004,7 @@ impl<'a> RenderCtx<'a> {
                 return true;
             }
             let tx = dx * self.sin_a - dy * self.cos_a;
-            let sx = half_w + (tx * half_w) / tz;
+            let sx = half_w + (tx * focal_x) / tz;
             if sx < min_sx {
                 min_sx = sx;
             }
@@ -1212,17 +1364,19 @@ impl<'a> RenderCtx<'a> {
         let mut u1 = seg.u_start + scroll;
         let mut u2 = seg.u_end + scroll;
 
-        // Clip against left frustum plane (tx + tz >= 0), right frustum plane (tz - tx >= 0),
-        // and a tiny near epsilon (tz >= 0.05) to prevent dropping 2-sided segs when crossing
-        // linedefs and to avoid off-screen precision loss in perspective interpolation.
+        // Clip against the horizontal frustum planes and a tiny near epsilon
+        // (tz >= 0.05). The frustum slope is `half_w / focal_x` (90 degrees at
+        // 4:3, wider on widescreen targets) so geometry reaching the side bars
+        // is not clipped at the old 4:3 90-degree frustum.
+        let slope = self.frustum_slope;
         const NEAR: f64 = 0.05;
         if tz1 < NEAR && tz2 < NEAR {
             return;
         }
-        // Left plane: tx + tz >= 0
+        // Left plane: tx + slope * tz >= 0
         {
-            let d1 = tx1 + tz1;
-            let d2 = tx2 + tz2;
+            let d1 = tx1 + slope * tz1;
+            let d2 = tx2 + slope * tz2;
             if d1 < 0.0 && d2 < 0.0 {
                 return;
             }
@@ -1238,10 +1392,10 @@ impl<'a> RenderCtx<'a> {
                 u2 += t * (u1 - u2);
             }
         }
-        // Right plane: tz - tx >= 0
+        // Right plane: slope * tz - tx >= 0
         {
-            let d1 = tz1 - tx1;
-            let d2 = tz2 - tx2;
+            let d1 = slope * tz1 - tx1;
+            let d2 = slope * tz2 - tx2;
             if d1 < 0.0 && d2 < 0.0 {
                 return;
             }
@@ -1275,10 +1429,8 @@ impl<'a> RenderCtx<'a> {
 
         let half_w = (self.render_width as f64) * 0.5;
         let half_h = (self.view.height as f64) * 0.5;
-        let focal_x = half_w;
-        // Aspect-corrected vertical focal in native view rows: at 4:3 this is
-        // 1.2x the native horizontal focal (`view.width / 2`).
-        let focal_y = (self.view.width as f64) * 0.5 * PROJECTION_Y_ASPECT;
+        let focal_x = self.focal_x_render;
+        let focal_y = self.focal_y;
 
         let sx1 = half_w + (tx1 * focal_x) / tz1;
         let sx2 = half_w + (tx2 * focal_x) / tz2;
@@ -1647,7 +1799,7 @@ impl<'a> RenderCtx<'a> {
         let tables = self.tables;
         if let Some(sky) = sky_tex {
             let half_w = (self.render_width as f64) * 0.5;
-            let focal_x = half_w;
+            let focal_x = self.focal_x_render.max(1e-9);
             let col_angle = self.angle_rad - (((x as f64) - half_w) / focal_x).atan();
             let u = ((col_angle / std::f64::consts::TAU) * 1024.0).floor() as i32;
             let centery = (self.view.height as f64) * 0.5;
@@ -1693,8 +1845,9 @@ impl<'a> RenderCtx<'a> {
         }
         let half_w = (self.render_width as f64) * 0.5;
         let half_h = (self.view.height as f64) * 0.5;
-        let focal_y = (self.view.width as f64) * 0.5 * PROJECTION_Y_ASPECT;
-        let rx = ((x as f64) - half_w) / half_w;
+        let focal_x = self.focal_x_render.max(1e-9);
+        let focal_y = self.focal_y;
+        let rx = ((x as f64) - half_w) / focal_x;
         let dir_x = self.cos_a + rx * self.sin_a;
         let dir_y = self.sin_a - rx * self.cos_a;
 
@@ -1771,7 +1924,7 @@ impl<'a> RenderCtx<'a> {
         };
 
         let half_h = (self.view.height as f64) * 0.5;
-        let focal_y = (self.view.width as f64) * 0.5 * PROJECTION_Y_ASPECT;
+        let focal_y = self.focal_y;
         let ds_x1 = self.drawsegs[ds_idx].x1;
         let ds_x2 = self.drawsegs[ds_idx].x2;
         let rx1 = x1.max(ds_x1);
@@ -1832,8 +1985,8 @@ impl<'a> RenderCtx<'a> {
 
         let half_w = (self.render_width as f64) * 0.5;
         let half_h = (self.view.height as f64) * 0.5;
-        let focal_x = half_w;
-        let focal_y = (self.view.width as f64) * 0.5 * PROJECTION_Y_ASPECT;
+        let focal_x = self.focal_x_render;
+        let focal_y = self.focal_y;
 
         let mut vis: Vec<(SpriteSrc, f64, f64)> = Vec::new();
         for (ti, th) in self.level.things.iter().enumerate() {
@@ -1904,7 +2057,7 @@ impl<'a> RenderCtx<'a> {
         vis.sort_by(|a, b| b.1.total_cmp(&a.1));
 
         const ANG45: u32 = 0x2000_0000;
-        let fuzz_cell_h = fuzz_cell_size(self.fb.height);
+        let fuzz_cell_h = fuzz_cell_size(self.fuzz_ref_height);
         let fuzz_cell_w = fuzz_cell_h.max(1usize << self.detail_shift);
         let mut fuzzpos = *self.fuzzpos;
         let mut fuzz_colheight = *self.fuzz_colheight;
@@ -2312,6 +2465,7 @@ fn draw_psprite(
     fb: &mut Framebuffer,
     tables: &ColorTables,
     atlas: &TextureAtlas,
+    layout: FrameLayout,
     view: ViewRect,
     detail_shift: usize,
     frame: doom_sim::weapons::PspriteFrame,
@@ -2337,19 +2491,22 @@ fn draw_psprite(
         return;
     }
 
-    // Native psprite scales (PrBoom `R_ExecuteSetViewSize`):
-    //   pspritexscale = viewwidth / 320
-    //   pspriteyscale = viewwidth / 320 * (framebuffer_height / 200)
-    //                   / (framebuffer_width / 320)
-    // At exact 4:3 the vertical factor is 1.2x the horizontal factor.
+    // Psprites keep the 4:3 content-derived scale on every target aspect,
+    // anchored at the center of the 3D view (matching DSDA's full-screen-
+    // centered weapon) so the weapon does not stretch on widescreen displays.
+    // Vanilla `pspritescale = viewwidth / SCREENWIDTH` also shrinks the weapon
+    // with reduced `screenblocks` 3..=9 views; the virtual view-width fraction
+    // equals `view.width / target_width` on the full-width stage grid.
     // In the virtual 320x200 space the base is `BASEYCENTER` (100) with
     // PrBoom's high-res fix (no vanilla `+FRACUNIT/2` bias).
-    let scale_x = (view.width as f64) / (VIRTUAL_WIDTH as f64);
+    let view_scale = view.width as f64 / layout.target_width.max(1) as f64;
+    let scale_x =
+        (layout.content.width as f64) / (VIRTUAL_WIDTH as f64) * view_scale;
     let inv_scale_x = 1.0 / scale_x;
-    let vertical_factor = (fb.height as f64 / VIRTUAL_HEIGHT as f64)
-        / (fb.width.max(1) as f64 / VIRTUAL_WIDTH as f64);
-    let scale_y = scale_x * vertical_factor;
+    let scale_y =
+        (layout.content.height as f64) / (VIRTUAL_HEIGHT as f64) * view_scale;
     let inv_scale_y = 1.0 / scale_y;
+    let center_x = (view.width as f64) * 0.5;
     let center_y = (view.height as f64) * 0.5;
     let origin_x = ps_sx - (left_offset as f64);
 
@@ -2362,7 +2519,7 @@ fn draw_psprite(
     };
     let shade_row = tables.row(shade);
 
-    let fuzz_cell_h = fuzz_cell_size(fb.height);
+    let fuzz_cell_h = fuzz_cell_size(layout.content.height);
     let fuzz_cell_w = fuzz_cell_h.max(1usize << detail_shift);
     if fuzzy {
         // Psprites use the same PrBoom scaled-fuzz cell grid as world
@@ -2371,9 +2528,10 @@ fn draw_psprite(
         reset_fuzz_col(fuzzpos, *fuzz_colheight, fuzz_cell_h);
         let abs_view_x0 = view.x as i32;
         let abs_view_x1 = (view.x + view.width) as i32;
-        let sprite_abs_start = abs_view_x0 + (origin_x * scale_x).ceil() as i32;
+        let sprite_abs_start =
+            abs_view_x0 + (center_x + (origin_x - 160.0) * scale_x).ceil() as i32;
         let sprite_abs_end =
-            abs_view_x0 + ((origin_x + width as f64) * scale_x).ceil() as i32;
+            abs_view_x0 + (center_x + (origin_x + width as f64 - 160.0) * scale_x).ceil() as i32;
         let cell = fuzz_cell_w as i32;
         let max_y = (view.height as i32) - 1;
         let mut cell_start = abs_view_x0.div_euclid(cell) * cell;
@@ -2390,7 +2548,8 @@ fn draw_psprite(
             {
                 let local_native = right_x - abs_view_x0;
                 let vx = (local_native >> detail_shift) << detail_shift;
-                let col = (((vx as f64) * inv_scale_x) - origin_x).floor() as i32;
+                let virtual_x = 160.0 + ((vx as f64) - center_x) * inv_scale_x;
+                let col = (virtual_x - origin_x).floor() as i32;
                 if col >= 0 && col < width {
                     let ofs_pos = 8 + (col as usize) * 4;
                     if ofs_pos + 4 <= patch.len() {
@@ -2465,7 +2624,8 @@ fn draw_psprite(
     let render_w = view.width >> detail_shift;
     for col_idx in 0..render_w {
         let vx = col_idx << detail_shift;
-        let col = (((vx as f64) * inv_scale_x) - origin_x).floor() as i32;
+        let virtual_x = 160.0 + ((vx as f64) - center_x) * inv_scale_x;
+        let col = (virtual_x - origin_x).floor() as i32;
         if col < 0 || col >= width {
             continue;
         }
@@ -2538,6 +2698,7 @@ fn draw_player_sprites(
     body: &PlayerBody,
     level: &Level,
     atlas: &TextureAtlas,
+    layout: FrameLayout,
     view: ViewRect,
     detail_shift: usize,
     fixed_colormap: Option<usize>,
@@ -2565,6 +2726,7 @@ fn draw_player_sprites(
             fb,
             tables,
             atlas,
+            layout,
             view,
             detail_shift,
             frame,
@@ -2582,6 +2744,7 @@ fn draw_player_sprites(
             fb,
             tables,
             atlas,
+            layout,
             view,
             detail_shift,
             frame,
@@ -2609,7 +2772,8 @@ pub fn render_viewport(
     screenblocks: u8,
     detail_level: u8,
 ) {
-    let view = ViewRect::from_screenblocks(screenblocks, fb.width, fb.height);
+    let layout = fb.layout();
+    let view = ViewRect::from_layout(layout, screenblocks);
     if view.width == 0 || view.height == 0 {
         return;
     }
@@ -2618,9 +2782,11 @@ pub fn render_viewport(
     if render_width == 0 {
         return;
     }
+    let projection = view_projection(&layout, view, detail_shift);
     // Vanilla `skyiscale = (200 << FRACBITS) / SCREENHEIGHT`:
-    // one virtual sky texel per virtual y row independent of view width.
-    let sky_vscale = VIRTUAL_HEIGHT as f64 / fb.height as f64;
+    // one virtual sky texel per virtual y row, referenced to the 4:3
+    // content height (not target H on tall/letterboxed targets).
+    let sky_vscale = VIRTUAL_HEIGHT as f64 / layout.content.height.max(1) as f64;
     let fb_width = fb.width;
     let clear_color = tables.pal_u32[0];
     for vy in 0..view.height {
@@ -2675,6 +2841,10 @@ pub fn render_viewport(
         extralight: body.extralight,
         fixed_colormap,
         sky_vscale,
+        focal_x_render: projection.focal_x_render,
+        focal_y: projection.focal_y,
+        frustum_slope: projection.frustum_slope,
+        fuzz_ref_height: layout.content.height,
         ceiling_clip,
         floor_clip,
         solid_cols: 0,
@@ -2702,6 +2872,7 @@ pub fn render_viewport(
         body,
         level,
         atlas,
+        layout,
         view,
         detail_shift,
         fixed_colormap,
@@ -2734,6 +2905,82 @@ mod tests {
     }
 
     #[test]
+    fn hor_plus_projection_preserves_vertical_fov_and_widens_horizontally() {
+        // (target W, target H, expected full-width focal_x, expected horizontal
+        // half-angle tan). `focal_x = (cw / 2) * (vw / W)` = cw / 2 when the
+        // view spans the full target width. Vertical focal stays 1.2x and the
+        // fullscreen vertical half-angle tan stays 0.625 on every aspect.
+        let cases = [
+            (1440usize, 1080usize, 720.0_f64, 1.0_f64),
+            (1920, 1200, 800.0, 1.2),
+            (1920, 1080, 720.0, 960.0 / 720.0),
+            (2560, 1080, 720.0, 1280.0 / 720.0),
+            (1280, 1024, 640.0, 1.0),
+        ];
+        for (w, h, expected_focal, expected_h_tan) in cases {
+            let layout = FrameLayout::new(w, h);
+            let view = ViewRect::from_layout(layout, 11);
+            let p = view_projection(&layout, view, 0);
+            assert!((p.focal_x_native - expected_focal).abs() < 1e-9, "{w}x{h}");
+            assert!((p.focal_x_render - expected_focal).abs() < 1e-9, "{w}x{h}");
+            assert!((p.focal_y - expected_focal * 1.2).abs() < 1e-9, "{w}x{h}");
+            let h_tan = p.half_w / p.focal_x_render;
+            assert!((h_tan - expected_h_tan).abs() < 1e-9, "{w}x{h}");
+            let v_tan = p.half_h / p.focal_y;
+            assert!((v_tan - 0.625).abs() < 1e-9, "vertical FOV drifted at {w}x{h}: {v_tan}");
+            assert_eq!(p.half_w, view.width as f64 * 0.5);
+            assert_eq!(p.half_h, view.height as f64 * 0.5);
+        }
+    }
+
+    #[test]
+    fn hor_plus_projection_scales_focal_with_screenblock_view_width() {
+        // Screenblocks 3..=9 preserve the wider target FOV while mapping the
+        // Vanilla border layout onto the full-width stage; the focal length
+        // scales with the active view width.
+        let layout = FrameLayout::new(1920, 1080);
+        let full = ViewRect::from_layout(layout, 10);
+        let full_proj = view_projection(&layout, full, 0);
+        assert!((full_proj.focal_x_native - 720.0).abs() < 1e-9);
+        for blocks in 3..=9 {
+            let view = ViewRect::from_layout(layout, blocks);
+            let p = view_projection(&layout, view, 0);
+            let expected_focal = 720.0 * view.width as f64 / 1920.0;
+            assert!((p.focal_x_native - expected_focal).abs() < 1e-9, "blocks {blocks}");
+            assert!((p.focal_y - expected_focal * 1.2).abs() < 1e-9, "blocks {blocks}");
+            let h_tan = p.half_w / p.focal_x_render;
+            assert!((h_tan - 1920.0 / 1440.0).abs() < 1e-9, "blocks {blocks}: {h_tan}");
+            assert!(p.half_w < full_proj.half_w);
+            assert!(p.half_h < full_proj.half_h);
+            assert!(p.frustum_slope > 1.0);
+        }
+        // Low detail halves horizontal render columns and the horizontal focal
+        // in render columns, while the native vertical focal is unchanged.
+        let low = view_projection(&layout, full, 1);
+        assert!((low.focal_x_render - 360.0).abs() < 1e-9);
+        assert!((low.focal_y - full_proj.focal_y).abs() < 1e-9);
+        assert!((low.frustum_slope - full_proj.frustum_slope).abs() < 1e-9);
+    }
+
+    #[test]
+    fn lighting_normalization_is_invariant_across_target_aspects() {
+        // Wall/plane/weapon lighting is anchored to the 320-wide reference and
+        // never uses full target width, so equal world distances shade
+        // identically on 4:3, 16:9 and 21:9 targets.
+        let baseline = scalelight_shade(None, 0, 128, 100.0, 0);
+        let z_baseline = zlight_shade(None, 0, 128, 240.0);
+        let w_baseline = weapon_shade(None, 0, 128);
+        for (w, h) in [(1440usize, 1080usize), (1920, 1080), (2560, 1080), (1280, 1024)] {
+            let layout = FrameLayout::new(w, h);
+            let view = ViewRect::from_layout(layout, 11);
+            let _projection = view_projection(&layout, view, 0);
+            assert_eq!(scalelight_shade(None, 0, 128, 100.0, 0), baseline, "{w}x{h}");
+            assert_eq!(zlight_shade(None, 0, 128, 240.0), z_baseline, "{w}x{h}");
+            assert_eq!(weapon_shade(None, 0, 128), w_baseline, "{w}x{h}");
+        }
+    }
+
+    #[test]
     fn view_rect_maps_virtual_canvas_into_native_framebuffer() {
         let full = ViewRect::from_screenblocks(11, 1440, 1080);
         assert_eq!((full.x, full.y, full.width, full.height), (0, 0, 1440, 1080));
@@ -2741,32 +2988,66 @@ mod tests {
         let reduced = ViewRect::from_screenblocks(8, 640, 480);
         assert_eq!((reduced.x, reduced.y, reduced.width, reduced.height), (64, 48, 512, 307));
 
-        // Every screenblock layout stays inside the native framebuffer and
+        // Every screenblock layout stays inside the full-width 3D stage and
         // matches the shared virtual boundary mapping used by 2D patches.
+        let layout = FrameLayout::new(1440, 1080);
         for blocks in 3..=11 {
             let v = virtual_view_rect(blocks);
-            let r = ViewRect::from_screenblocks(blocks, 1440, 1080);
-            let x0 = crate::render::virtual_to_native_boundary(v.x as i32, 1440, VIRTUAL_WIDTH);
-            let x1 = crate::render::virtual_to_native_boundary(
-                (v.x + v.width) as i32,
-                1440,
-                VIRTUAL_WIDTH,
-            );
-            let y0 = crate::render::virtual_to_native_boundary(v.y as i32, 1080, VIRTUAL_HEIGHT);
-            let y1 = crate::render::virtual_to_native_boundary(
-                (v.y + v.height) as i32,
-                1080,
-                VIRTUAL_HEIGHT,
-            );
+            let r = ViewRect::from_layout(layout, blocks);
+            let stage = layout.gameplay_stage(blocks);
+            if blocks == 11 {
+                assert_eq!(
+                    (r.x, r.y, r.width, r.height),
+                    (stage.x, stage.y, stage.width, stage.height)
+                );
+                continue;
+            }
+            let x0 = stage.x
+                + crate::render::virtual_to_native_boundary(v.x as i32, stage.width, VIRTUAL_WIDTH);
+            let x1 = stage.x
+                + crate::render::virtual_to_native_boundary(
+                    (v.x + v.width) as i32,
+                    stage.width,
+                    VIRTUAL_WIDTH,
+                );
+            let y0 = stage.y
+                + crate::render::virtual_to_native_boundary(
+                    v.y as i32,
+                    stage.height,
+                    VIRTUAL_VIEW_HEIGHT,
+                );
+            let y1 = stage.y
+                + crate::render::virtual_to_native_boundary(
+                    (v.y + v.height) as i32,
+                    stage.height,
+                    VIRTUAL_VIEW_HEIGHT,
+                );
             assert_eq!((r.x, r.width), (x0, x1.saturating_sub(x0)));
             assert_eq!((r.y, r.height), (y0, y1.saturating_sub(y0)));
             assert!(r.x + r.width <= 1440 && r.y + r.height <= 1080);
         }
+
+        // 16:9 widescreen stage: reduced views stay full-stage-width-relative
+        // with the Vanilla border preserved proportionally, not pillarboxed.
+        let wide = FrameLayout::new(1920, 1080);
+        let wide10 = ViewRect::from_layout(wide, 10);
+        assert_eq!((wide10.x, wide10.y, wide10.width, wide10.height), (0, 0, 1920, 907));
+        let wide8 = ViewRect::from_layout(wide, 8);
+        assert!(wide8.x > 0 && wide8.x + wide8.width < 1920);
+        assert!(wide8.width > 1440);
     }
 
     #[test]
     fn visplane_and_clip_buffers_scale_with_render_width() {
-        for (render_width, view_height) in [(320usize, 168usize), (640, 400), (1440, 1080)] {
+        for (render_width, view_height) in [
+            (320usize, 168usize),
+            (640, 400),
+            (1440, 1080),
+            (1920, 907),
+            (2560, 907),
+            (3440, 1440),
+            (3840, 2160),
+        ] {
             assert_eq!(visplane_buffer_len(render_width), render_width + 2);
             let (ceiling, floor) = initial_clip_arrays(render_width, view_height);
             assert_eq!(ceiling.len(), render_width);
@@ -2939,14 +3220,18 @@ mod tests {
         let patch = test_solid_patch(2, 2, 0, 0, 7);
         atlas.insert_psprite_for_test(sprite, frame, patch);
 
-        let mut fb = Framebuffer::new(640, 400);
-        let view = ViewRect::from_screenblocks(11, 640, 400);
+        let mut fb = Framebuffer::new(640, 480);
+        let layout = fb.layout();
+        assert_eq!((layout.content.x, layout.content.y), (0, 0));
+        assert_eq!((layout.content.width, layout.content.height), (640, 480));
+        let view = ViewRect::from_layout(layout, 11);
         let mut fuzzpos = 0usize;
         let mut fuzz_colheight = 0i32;
         draw_psprite(
             &mut fb,
             &tables,
             &atlas,
+            layout,
             view,
             0,
             PspriteFrame {
@@ -2962,14 +3247,266 @@ mod tests {
             &mut fuzzpos,
             &mut fuzz_colheight,
         );
-        // At 640x400 each virtual pixel is 2x2 native pixels; the 2x2 patch
-        // starting at (100,100) covers native x/y [200,204).
-        for y in 0..400 {
+        // 4:3 content 640x480: scale_x = 2, scale_y = 2.4. The 2x2 patch at
+        // virtual x=100 anchors at native x=320+(100-160)*2=200 (4 columns),
+        // and its top at view center y=240 spans ceil(2*2.4)=5 rows.
+        for y in 0..480 {
             for x in 0..640 {
-                let inside = (200..204).contains(&x) && (200..204).contains(&y);
+                let inside = (200..204).contains(&x) && (240..245).contains(&y);
                 let expected = if inside { tables.pal_u32[7] } else { 0 };
                 assert_eq!(fb.pixels[y * 640 + x], expected, "pixel ({x},{y})");
             }
+        }
+
+        // Widescreen target: psprites keep their 4:3 content scale and anchor
+        // at the center of the full 1920-wide view (not stretched to 1920/320).
+        let mut wide_fb = Framebuffer::new(1920, 1080);
+        let wide_layout = wide_fb.layout();
+        assert_eq!(wide_layout.content.x, 240);
+        assert_eq!(wide_layout.content.width, 1440);
+        let wide_view = ViewRect::from_layout(wide_layout, 11);
+        let mut fuzzpos = 0usize;
+        let mut fuzz_colheight = 0i32;
+        draw_psprite(
+            &mut wide_fb,
+            &tables,
+            &atlas,
+            wide_layout,
+            wide_view,
+            0,
+            PspriteFrame {
+                sprite,
+                frame,
+                fullbright: true,
+            },
+            100.0,
+            100.0,
+            ShadeRow::Fixed(0),
+            None,
+            false,
+            &mut fuzzpos,
+            &mut fuzz_colheight,
+        );
+        // scale_x = 1440/320 = 4.5, center_x = 960:
+        // left edge = 960 + (100 - 160) * 4.5 = 690, width 2*4.5 = 9 px.
+        // scale_y = 1080/200 = 5.4, top at center_y 540, height 2*5.4 = 10.8
+        // -> ceil boundaries [540, 551).
+        let mut lit = Vec::new();
+        for y in 0..1080 {
+            for x in 0..1920 {
+                if wide_fb.pixels[y * 1920 + x] == tables.pal_u32[7] {
+                    lit.push((x, y));
+                }
+            }
+        }
+        assert!(!lit.is_empty());
+        let min_x = lit.iter().map(|p| p.0).min().unwrap();
+        let max_x = lit.iter().map(|p| p.0).max().unwrap();
+        let min_y = lit.iter().map(|p| p.1).min().unwrap();
+        let max_y = lit.iter().map(|p| p.1).max().unwrap();
+        assert_eq!((min_x, max_x), (690, 698));
+        assert_eq!((min_y, max_y), (540, 550));
+
+        // Reduced screenblocks (7): Vanilla `pspritescale = viewwidth / 320`
+        // shrinks the weapon with the smaller virtual view (224/320 = 0.7),
+        // still anchored at the view center. scale_x = 4.5*0.7 = 3.15,
+        // scale_y = 5.4*0.7 = 3.78.
+        let mut small_fb = Framebuffer::new(1920, 1080);
+        let small_view = ViewRect::from_layout(wide_layout, 7);
+        assert_eq!((small_view.x, small_view.y), (288, 151));
+        assert_eq!((small_view.width, small_view.height), (1344, 605));
+        let mut fuzzpos = 0usize;
+        let mut fuzz_colheight = 0i32;
+        draw_psprite(
+            &mut small_fb,
+            &tables,
+            &atlas,
+            wide_layout,
+            small_view,
+            0,
+            PspriteFrame {
+                sprite,
+                frame,
+                fullbright: true,
+            },
+            100.0,
+            100.0,
+            ShadeRow::Fixed(0),
+            None,
+            false,
+            &mut fuzzpos,
+            &mut fuzz_colheight,
+        );
+        let mut lit = Vec::new();
+        for y in 0..1080 {
+            for x in 0..1920 {
+                if small_fb.pixels[y * 1920 + x] == tables.pal_u32[7] {
+                    lit.push((x, y));
+                }
+            }
+        }
+        assert!(!lit.is_empty());
+        let min_x = lit.iter().map(|p| p.0).min().unwrap();
+        let max_x = lit.iter().map(|p| p.0).max().unwrap();
+        let min_y = lit.iter().map(|p| p.1).min().unwrap();
+        let max_y = lit.iter().map(|p| p.1).max().unwrap();
+        assert_eq!((min_x, max_x), (771, 777));
+        assert_eq!((min_y, max_y), (454, 461));
+    }
+
+    #[test]
+    fn view_border_bevels_follow_full_width_stage_grid_at_reduced_screenblocks() {
+        let mut stack = WadStack::new();
+        // Vanilla bevel lump headers/offsets from the IWADs.
+        stack.add_single_lump("BRDR_T", test_solid_patch(8, 3, 0, -5, 10));
+        stack.add_single_lump("BRDR_B", test_solid_patch(8, 3, 0, 0, 11));
+        stack.add_single_lump("BRDR_L", test_solid_patch(3, 8, -5, 0, 12));
+        stack.add_single_lump("BRDR_R", test_solid_patch(3, 8, 0, 0, 13));
+        stack.add_single_lump("BRDR_TL", test_solid_patch(3, 3, -5, -5, 14));
+        stack.add_single_lump("BRDR_TR", test_solid_patch(3, 3, 0, -5, 15));
+        stack.add_single_lump("BRDR_BL", test_solid_patch(3, 3, -5, 0, 16));
+        stack.add_single_lump("BRDR_BR", test_solid_patch(3, 3, 0, 0, 18));
+        let flat = [17u8; 4096];
+        let border = ViewBorder::load(&stack, Some(flat));
+
+        let identity: Vec<u8> = (0..33 * 256).map(|i| (i % 256) as u8).collect();
+        let tables = test_color_tables(&identity);
+        let pal_u32 = &tables.pal_u32;
+        let (fb_w, fb_h) = (1920usize, 1080usize);
+        let layout = FrameLayout::new(fb_w, fb_h);
+        let stage = layout.gameplay_stage(7);
+        let v = virtual_view_rect(7);
+        let view = ViewRect::from_layout(layout, 7);
+        let mut fb = Framebuffer::new(fb_w, fb_h);
+        fb.clear_u32(0x00CAFEB0);
+        border.draw(&mut fb, pal_u32, 7);
+
+        let bx = |vx: i32| -> usize {
+            stage.x + crate::render::virtual_to_native_boundary(vx, stage.width, VIRTUAL_WIDTH)
+        };
+        let by = |vy: i32| -> usize {
+            stage.y
+                + crate::render::virtual_to_native_boundary(vy, stage.height, VIRTUAL_VIEW_HEIGHT)
+        };
+        assert_eq!(
+            (view.x, view.y, view.width, view.height),
+            (
+                bx(v.x as i32),
+                by(v.y as i32),
+                bx((v.x + v.width) as i32) - bx(v.x as i32),
+                by((v.y + v.height) as i32) - by(v.y as i32),
+            )
+        );
+
+        let check = |x0: usize, x1: usize, y0: usize, y1: usize, color: u8, label: &str| {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    assert_eq!(
+                        fb.pixels[y * fb_w + x],
+                        pal_u32[color as usize],
+                        "{label} pixel ({x},{y})"
+                    );
+                }
+            }
+        };
+
+        let vx0 = v.x as i32;
+        let vy0 = v.y as i32;
+        let vx1 = vx0 + v.width as i32;
+        let vy1 = vy0 + v.height as i32;
+        // Bevels are 3 virtual units thick and hug the view edges exactly
+        // (no 8x8 stretched blocks and nothing painted inside the view).
+        check(bx(vx0), bx(vx1), by(vy0 - 3), by(vy0), 10, "top");
+        check(bx(vx0), bx(vx1), by(vy1), by(vy1 + 3), 11, "bottom");
+        check(bx(vx0 - 3), bx(vx0), by(vy0), by(vy1), 12, "left");
+        check(bx(vx1), bx(vx1 + 3), by(vy0), by(vy1), 13, "right");
+        check(bx(vx0 - 3), bx(vx0), by(vy0 - 3), by(vy0), 14, "top-left");
+        check(bx(vx1), bx(vx1 + 3), by(vy0 - 3), by(vy0), 15, "top-right");
+        check(bx(vx0 - 3), bx(vx0), by(vy1), by(vy1 + 3), 16, "bottom-left");
+        check(bx(vx1), bx(vx1 + 3), by(vy1), by(vy1 + 3), 18, "bottom-right");
+
+        // View interior stays backdrop flat, and rows/columns beyond the thin
+        // bevels return to the backdrop instead of the old huge bands.
+        check(view.x, view.x + view.width, view.y, view.y + view.height, 17, "view");
+        check(
+            bx(vx0),
+            bx(vx1),
+            by(vy1 + 3),
+            by(vy1 + 3) + 1,
+            17,
+            "below bottom bevel",
+        );
+        check(
+            bx(vx1 + 3),
+            bx(vx1 + 3) + 1,
+            by(vy0),
+            by(vy1),
+            17,
+            "right of right bevel",
+        );
+        // The statusbar band is not part of ViewBorder.
+        assert_eq!(fb.pixels[layout.statusbar_top() * fb_w + 10], 0x00CAFEB0);
+    }
+
+    #[test]
+    fn statusbar_wing_border_stays_under_stbar_at_max_statusbar_screenblocks() {
+        let mut stack = WadStack::new();
+        stack.add_single_lump("BRDR_B", test_solid_patch(8, 3, 0, 0, 11));
+        let border = ViewBorder::load(&stack, None);
+        let identity: Vec<u8> = (0..33 * 256).map(|i| (i % 256) as u8).collect();
+        let tables = test_color_tables(&identity);
+        let pal_u32 = &tables.pal_u32;
+        let sentinel = 0x00CAFEB0;
+
+        for (fb_w, fb_h) in [(1920usize, 1080usize), (2560, 1080)] {
+            let layout = FrameLayout::new(fb_w, fb_h);
+            let y0 = layout.statusbar_top();
+            let y1 = layout.content.y
+                + crate::render::virtual_to_native_boundary(
+                    171,
+                    layout.content.height,
+                    VIRTUAL_HEIGHT,
+                );
+            let mut fb = Framebuffer::new(fb_w, fb_h);
+            fb.clear_u32(sentinel);
+            border.draw_statusbar_wing_border(&mut fb, pal_u32, 10);
+            for y in 0..fb_h {
+                for x in 0..fb_w {
+                    let in_wings = x < layout.content.x || x >= layout.content.right();
+                    let expected = if (y0..y1).contains(&y) && in_wings {
+                        pal_u32[11]
+                    } else {
+                        sentinel
+                    };
+                    assert_eq!(
+                        fb.pixels[y * fb_w + x],
+                        expected,
+                        "{fb_w}x{fb_h} pixel ({x},{y})"
+                    );
+                }
+            }
+            // The centered 4:3 STBAR span is never touched.
+            for y in y0..layout.statusbar_bottom().min(fb_h) {
+                for x in layout.content.x..layout.content.right() {
+                    assert_eq!(fb.pixels[y * fb_w + x], sentinel);
+                }
+            }
+        }
+
+        // Fullscreen without a statusbar, 4:3, and 5:4 targets without side
+        // wings draw nothing.
+        for (screenblocks, fb_w, fb_h) in [
+            (11u8, 1920usize, 1080usize),
+            (10, 640, 480),
+            (10, 1280, 1024),
+        ] {
+            let mut fb = Framebuffer::new(fb_w, fb_h);
+            fb.clear_u32(sentinel);
+            border.draw_statusbar_wing_border(&mut fb, pal_u32, screenblocks);
+            assert!(
+                fb.pixels.iter().all(|&p| p == sentinel),
+                "unexpected border at {screenblocks} / {fb_w}x{fb_h}"
+            );
         }
     }
 }

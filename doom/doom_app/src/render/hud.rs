@@ -8,7 +8,7 @@
 
 use doom_wad::stack::WadStack;
 
-use super::{Framebuffer, VIRTUAL_WIDTH};
+use super::{ContentRect, Framebuffer, VIRTUAL_WIDTH};
 
 const HU_FONTSTART: u8 = b'!'; // 33
 const HU_FONTEND: u8 = b'_'; // 95
@@ -341,6 +341,7 @@ impl HudMessenger {
         mut x: i32,
         y: i32,
         text: &str,
+        canvas: ContentRect,
     ) {
         for ch in text.bytes() {
             let c = ch.to_ascii_uppercase();
@@ -352,7 +353,7 @@ impl HudMessenger {
                         if x + w > VIRTUAL_WIDTH as i32 {
                             break;
                         }
-                        fb.draw_patch(pal_u32, x, y, patch);
+                        fb.draw_patch_in_canvas(pal_u32, x, y, patch, canvas);
                         x += w;
                         continue;
                     }
@@ -365,15 +366,127 @@ impl HudMessenger {
         }
     }
 
-    /// Draw the active message at `(HU_MSGX, HU_MSGY)` and, while the automap is
-    /// active, the map title at `(HU_TITLEX, HU_TITLEY)` (`HU_Drawer` / `HUlib_drawTextLine`).
+    /// Draw the active message at `(HU_MSGX, HU_MSGY)` anchored at the target's
+    /// top-left gameplay edge (outside the centered 4:3 content box) and, while
+    /// the automap is active, the map title at `(HU_TITLEX, HU_TITLEY)` in the
+    /// centered 4:3 content (`HU_Drawer` / `HUlib_drawTextLine`).
     pub fn draw(&self, fb: &mut Framebuffer, pal_u32: &[u32; 256], automap_active: bool) {
+        let layout = fb.layout();
         if self.message_on && !self.message.is_empty() {
-            self.draw_text_line(fb, pal_u32, HU_MSGX, HU_MSGY, &self.message);
+            // Keep the 4:3 content pixel scale but start at target x=0 (the
+            // gameplay stage's left edge) instead of `content.x`.
+            let message_canvas = ContentRect {
+                x: 0,
+                y: layout.content.y,
+                width: layout.content.width,
+                height: layout.content.height,
+            };
+            self.draw_text_line(
+                fb,
+                pal_u32,
+                HU_MSGX,
+                HU_MSGY,
+                &self.message,
+                message_canvas,
+            );
         }
         if automap_active && !self.title.is_empty() {
             let y = HU_TITLEY_BASE - self.font_height();
-            self.draw_text_line(fb, pal_u32, HU_TITLEX, y, &self.title);
+            self.draw_text_line(
+                fb,
+                pal_u32,
+                HU_TITLEX,
+                y,
+                &self.title,
+                layout.content,
+            );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::{test_solid_patch, FrameLayout};
+
+    fn test_pal_u32() -> [u32; 256] {
+        let mut pal = [0u32; 256];
+        for (i, slot) in pal.iter_mut().enumerate().skip(1) {
+            *slot = 0x0001_0000 | ((i as u32) << 8) | (255 - i as u32);
+        }
+        pal
+    }
+
+    fn assert_region(
+        fb: &Framebuffer,
+        region: (usize, usize, usize, usize),
+        color: u32,
+        sentinel: u32,
+    ) {
+        let (x0, x1, y0, y1) = region;
+        for y in 0..fb.height {
+            for x in 0..fb.width {
+                let expected = if x >= x0 && x < x1 && y >= y0 && y < y1 {
+                    color
+                } else {
+                    sentinel
+                };
+                assert_eq!(fb.pixels[y * fb.width + x], expected, "pixel ({x},{y})");
+            }
+        }
+    }
+
+    #[test]
+    fn hud_message_anchors_to_target_top_left_while_title_stays_in_content() {
+        let mut stack = WadStack::new();
+        stack.add_single_lump("STCFN065", test_solid_patch(4, 8, 0, 0, 7));
+        let mut hud = HudMessenger::load(&stack);
+        let pal = test_pal_u32();
+        let (fb_w, fb_h) = (1920usize, 1080usize);
+        let layout = FrameLayout::new(fb_w, fb_h);
+        let sentinel = 0x00CAFEB0;
+
+        // Message at virtual (HU_MSGX=0, HU_MSGY=0) keeps the 4:3 content
+        // glyph scale but anchors at the target's top-left gameplay edge
+        // (x=0) rather than inside the centered 4:3 content box (x=240).
+        hud.message = "A".to_string();
+        hud.message_on = true;
+        let mut fb = Framebuffer::new(fb_w, fb_h);
+        fb.clear_u32(sentinel);
+        hud.draw(&mut fb, &pal, false);
+        let region = (
+            0usize,
+            crate::render::virtual_to_native_boundary(4, layout.content.width, VIRTUAL_WIDTH),
+            layout.content.y,
+            layout.content.y
+                + crate::render::virtual_to_native_boundary(
+                    8,
+                    layout.content.height,
+                    crate::render::VIRTUAL_HEIGHT,
+                ),
+        );
+        assert_region(&fb, region, pal[7], sentinel);
+        assert_eq!(region.0, 0);
+        assert!(region.1 <= layout.content.width);
+        assert!(region.0 < layout.content.x, "message must leave the 4:3 box");
+        assert!(region.2 >= layout.content.y && region.3 <= layout.content.bottom());
+
+        // Automap title stays on the centered 4:3 canvas near the bottom of
+        // the map area (virtual y = 167 - font height), never the side bars.
+        hud.message_on = false;
+        hud.title = "A".to_string();
+        let mut title_fb = Framebuffer::new(fb_w, fb_h);
+        title_fb.clear_u32(sentinel);
+        hud.draw(&mut title_fb, &pal, true);
+        let title_y = HU_TITLEY_BASE - hud.font_height();
+        let region = (
+            layout.virtual_x_to_target(HU_TITLEX),
+            layout.virtual_x_to_target(HU_TITLEX + 4),
+            layout.virtual_y_to_target(title_y),
+            layout.virtual_y_to_target(title_y + 8),
+        );
+        assert_region(&title_fb, region, pal[7], sentinel);
+        assert!(region.0 >= layout.content.x && region.1 <= layout.content.right());
+        assert!(region.2 >= layout.content.y && region.3 <= layout.content.bottom());
     }
 }

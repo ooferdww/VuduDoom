@@ -1,4 +1,6 @@
-use crate::render::{Framebuffer, VIRTUAL_VIEW_HEIGHT};
+use crate::render::{
+    ContentRect, Framebuffer, BLACK_PIXEL, VIRTUAL_VIEW_HEIGHT,
+};
 use doom_sim::player::PlayerBody;
 use doom_sim::rng::RNDTABLE;
 use doom_sim::tables::{point_to_angle2, ANG180, ANG45};
@@ -29,6 +31,9 @@ const ST_MUCHPAIN: i32 = 20;
 
 /// Cached WAD patches & face state machine for the 320x32 Vanilla status bar (`st_stuff.c`).
 pub struct StatusBar {
+    /// Per-game 64x64 backdrop flat (`GRNROCK` Commercial / `FLOOR7_2`
+    /// Doom 1). `None` falls back to opaque black in the wings.
+    backdrop: Option<[u8; 4096]>,
     sbar: Vec<u8>,
     armsbg: Vec<u8>,
     tallnum: [Vec<u8>; 10],
@@ -80,6 +85,7 @@ impl StatusBar {
         faces.push(load(&mut get_lump, "STFDEAD0"));
 
         Self {
+            backdrop: None,
             sbar: load(&mut get_lump, "STBAR"),
             armsbg: load(&mut get_lump, "STARMS"),
             tallnum,
@@ -97,6 +103,12 @@ impl StatusBar {
             priority: 0,
             m_rnd_index: 0,
         }
+    }
+
+    /// Share the game backdrop flat loaded for the active WAD stack/mode
+    /// (`ViewBorder` receives the same flat from `main.rs`).
+    pub fn set_backdrop(&mut self, backdrop: Option<[u8; 4096]>) {
+        self.backdrop = backdrop;
     }
 
     /// Vanilla `ST_Start` / `ST_initData` (`st_stuff.c:1249-1278`): reset face state on level start.
@@ -247,7 +259,28 @@ impl StatusBar {
     }
 
     /// Draw the full status bar into `fb` (`st_stuff.c` coordinates).
+    ///
+    /// The full-width statusbar band is filled first with the game backdrop
+    /// flat tiled on the gameplay virtual grid (320 columns across the full
+    /// target width, 200 rows over the centered 4:3 content height); the 4:3
+    /// STBAR/widgets are then drawn centered over it via the normal content
+    /// mapping. At 4:3 targets there are no wings, so this matches Vanilla.
     pub fn draw(&self, fb: &mut Framebuffer, pal_u32: &[u32; 256], body: &PlayerBody) {
+        let layout = fb.layout();
+        let sb_top = layout.statusbar_top().min(fb.height);
+        let sb_bottom = layout.statusbar_bottom().min(fb.height);
+        let band = ContentRect {
+            x: 0,
+            y: sb_top,
+            width: fb.width,
+            height: sb_bottom.saturating_sub(sb_top),
+        };
+        if let Some(flat) = &self.backdrop {
+            fb.fill_flat_64_virtual_grid(pal_u32, flat, &layout, band);
+        } else {
+            fb.fill_rect_u32(band, BLACK_PIXEL);
+        }
+
         // Background bar & arms panel
         fb.draw_patch(pal_u32, 0, VIRTUAL_VIEW_HEIGHT as i32, &self.sbar);
         fb.draw_patch(pal_u32, 104, 168, &self.armsbg);
@@ -353,6 +386,207 @@ mod tests {
 
     fn test_body() -> PlayerBody {
         PlayerBody::spawn(Fixed::ZERO, Fixed::ZERO, Fixed::ZERO, Fixed::from_int(128), 0)
+    }
+
+    fn test_pal_u32() -> [u32; 256] {
+        let mut pal = [0u32; 256];
+        for (i, slot) in pal.iter_mut().enumerate().skip(1) {
+            *slot = 0x0001_0000 | ((i as u32) << 8) | (255 - i as u32);
+        }
+        pal
+    }
+
+    fn test_flat() -> [u8; 4096] {
+        let mut flat = [0u8; 4096];
+        for y in 0..64 {
+            for x in 0..64 {
+                // Unique-ish non-black palette indices so tile phase and
+                // wraparound mistakes show up immediately.
+                flat[y * 64 + x] = (((x * 7 + y * 13) % 251) + 1) as u8;
+            }
+        }
+        flat
+    }
+
+    fn test_statusbar(backdrop: Option<[u8; 4096]>) -> StatusBar {
+        use crate::render::test_solid_patch;
+        use std::collections::HashMap;
+
+        let mut patches: HashMap<&str, Vec<u8>> = HashMap::new();
+        patches.insert("STBAR", test_solid_patch(320, 32, 0, 0, 5));
+        let mut sbar = StatusBar::load(|name| patches.get(name).map(|v| v.as_slice()));
+        sbar.set_backdrop(backdrop);
+        sbar
+    }
+
+    fn expected_wing_tile_index(layout: &crate::render::FrameLayout, x: usize, y: usize) -> usize {
+        use crate::render::{VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
+        // Horizontal virtual grid spans the full target width (320 columns),
+        // while vertical 200 rows span the centered 4:3 content height.
+        let vx = ((x as i64 * VIRTUAL_WIDTH as i64).div_euclid(layout.target_width as i64))
+            .rem_euclid(64);
+        let vy = (((y as i64 - layout.content.y as i64) * VIRTUAL_HEIGHT as i64)
+            .div_euclid(layout.content.height as i64))
+        .rem_euclid(64);
+        (vy * 64 + vx) as usize
+    }
+
+    #[test]
+    fn statusbar_without_backdrop_uses_black_wings_and_keeps_content_band() {
+        use crate::render::FrameLayout;
+
+        let pal = test_pal_u32();
+        let sbar = test_statusbar(None);
+        let body = test_body();
+        let sentinel = 0x00CAFEB0;
+
+        for (fb_w, fb_h) in [(1920usize, 1080usize), (1280, 1024)] {
+            let layout = FrameLayout::new(fb_w, fb_h);
+            let mut fb = Framebuffer::new(fb_w, fb_h);
+            fb.clear_u32(sentinel);
+            sbar.draw(&mut fb, &pal, &body);
+            for y in 0..fb_h {
+                for x in 0..fb_w {
+                    let in_content_x =
+                        x >= layout.content.x && x < layout.content.right();
+                    let in_band = y >= layout.statusbar_top()
+                        && y < layout.statusbar_bottom();
+                    let expected = if in_band && in_content_x {
+                        pal[5]
+                    } else if in_band {
+                        BLACK_PIXEL
+                    } else {
+                        sentinel
+                    };
+                    assert_eq!(
+                        fb.pixels[y * fb_w + x],
+                        expected,
+                        "{fb_w}x{fb_h} pixel ({x},{y})"
+                    );
+                }
+            }
+            // 5:4 has a 32px bottom letterbox below content; ensure it stays
+            // untouched along with any side bars.
+            if fb_h > layout.content.height {
+                assert_eq!(fb.pixels[(fb_h - 1) * fb_w], sentinel);
+            }
+        }
+    }
+
+    #[test]
+    fn statusbar_wings_tile_backdrop_across_full_width_on_virtual_grid() {
+        use crate::render::FrameLayout;
+
+        let pal = test_pal_u32();
+        let flat = test_flat();
+        let sbar = test_statusbar(Some(flat));
+        let body = test_body();
+        let sentinel = 0x00CAFEB0;
+
+        for (fb_w, fb_h) in [
+            (640usize, 480usize),   // 4:3: no wings
+            (1920, 1080),           // 16:9
+            (2560, 1080),           // 21:9
+            (3440, 1440),           // ultrawide
+            (1280, 1024),           // 5:4 letterboxed, no side wings
+        ] {
+            // Sanity-pin the reference scale at 1080p: the backdrop uses 6px
+            // horizontal texels (full 1920/320 grid), not the 4.5px content
+            // grid that made wing rocks too small.
+            if (fb_w, fb_h) == (1920, 1080) {
+                let layout = FrameLayout::new(fb_w, fb_h);
+                let top = layout.statusbar_top();
+                let base = expected_wing_tile_index(&layout, 0, top);
+                assert_eq!(base % 64, 0);
+                assert_eq!(expected_wing_tile_index(&layout, 5, top), base);
+                assert_eq!(expected_wing_tile_index(&layout, 6, top), base + 1);
+            }
+            let layout = FrameLayout::new(fb_w, fb_h);
+            let mut fb = Framebuffer::new(fb_w, fb_h);
+            fb.clear_u32(sentinel);
+            sbar.draw(&mut fb, &pal, &body);
+
+            let mut wing_pixels = 0usize;
+            let mut first_wing_color = None;
+            for y in 0..fb_h {
+                for x in 0..fb_w {
+                    let in_content_x =
+                        x >= layout.content.x && x < layout.content.right();
+                    let in_band = y >= layout.statusbar_top()
+                        && y < layout.statusbar_bottom();
+                    let expected = if in_band && in_content_x {
+                        // STBAR content stays in the centered 4:3 band and is
+                        // not stretched across the wings.
+                        pal[5]
+                    } else if in_band {
+                        wing_pixels += 1;
+                        let idx = expected_wing_tile_index(&layout, x, y);
+                        first_wing_color.get_or_insert(pal[flat[idx] as usize]);
+                        pal[flat[idx] as usize]
+                    } else {
+                        sentinel
+                    };
+                    assert_eq!(
+                        fb.pixels[y * fb_w + x],
+                        expected,
+                        "{fb_w}x{fb_h} pixel ({x},{y})"
+                    );
+                }
+            }
+            if layout.content.width < fb_w {
+                assert!(wing_pixels > 0, "expected wings at {fb_w}x{fb_h}");
+                assert_ne!(
+                    first_wing_color,
+                    Some(pal[0]),
+                    "wings must not fall back to black at {fb_w}x{fb_h}"
+                );
+            } else {
+                assert_eq!(wing_pixels, 0, "unexpected wings at {fb_w}x{fb_h}");
+            }
+        }
+    }
+
+    #[test]
+    fn statusbar_wings_follow_palette_gamma() {
+        use crate::render::{
+            ColorTables, FrameLayout, Palette, NUM_GAMMA_LEVELS, NUM_PALETTES,
+        };
+
+        let mut playpal = vec![0u8; NUM_PALETTES * 768];
+        for i in 0..256usize {
+            playpal[i * 3] = i as u8;
+            playpal[i * 3 + 1] = (255 - i) as u8;
+            playpal[i * 3 + 2] = ((i * 3) % 256) as u8;
+        }
+        let palette = Palette::from_playpal(&playpal);
+        let gamma0 = ColorTables::build(&palette, &[], 0);
+        let gamma_last = ColorTables::build(&palette, &[], NUM_GAMMA_LEVELS - 1);
+        let flat = test_flat();
+        let sbar = test_statusbar(Some(flat));
+        let body = test_body();
+        let (fb_w, fb_h) = (1280usize, 720usize);
+        let layout = FrameLayout::new(fb_w, fb_h);
+        let sample_x = 8usize;
+        let sample_y = layout.statusbar_top() + 4;
+        let idx = expected_wing_tile_index(&layout, sample_x, sample_y);
+        assert!(sample_x < layout.content.x, "sample must be in left wing");
+
+        let mut wing_colors = [0u32; 2];
+        for (g, tables) in [&gamma0, &gamma_last].into_iter().enumerate() {
+            let mut fb = Framebuffer::new(fb_w, fb_h);
+            fb.clear_u32(0);
+            sbar.draw(&mut fb, &tables.pal_u32, &body);
+            assert_eq!(
+                fb.pixels[sample_y * fb_w + sample_x],
+                tables.pal_u32[flat[idx] as usize],
+                "gamma table {g} wing resolution"
+            );
+            wing_colors[g] = fb.pixels[sample_y * fb_w + sample_x];
+        }
+        assert_ne!(
+            wing_colors[0], wing_colors[1],
+            "wings must resolve through the active gamma-baked palette"
+        );
     }
 
     #[test]

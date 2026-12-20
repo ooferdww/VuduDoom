@@ -3,13 +3,20 @@
 //! Zero external crates; all Win32 FFI is isolated here.
 
 #[cfg(not(target_os = "windows"))]
-use crate::{Key, KeyState, MouseButton, PlatformError, WindowConfig};
+use crate::{
+    Key, KeyState, MonitorBounds, MouseButton, PlatformError, PresentFit, WindowConfig, WindowMode,
+};
 
 #[cfg(not(target_os = "windows"))]
 pub struct Win32Window;
 
 #[cfg(not(target_os = "windows"))]
 pub fn primary_window_client_area() -> Option<(usize, usize)> {
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn primary_monitor_bounds() -> Option<MonitorBounds> {
     None
 }
 
@@ -50,18 +57,48 @@ impl Win32Window {
     pub fn has_focus(&self) -> bool {
         false
     }
+    pub fn window_mode(&self) -> WindowMode {
+        WindowMode::Windowed
+    }
+    pub fn present_fit(&self) -> PresentFit {
+        PresentFit::Fill
+    }
+    pub fn client_size(&self) -> (usize, usize) {
+        (0, 0)
+    }
+    pub fn current_monitor_bounds(&self) -> Option<MonitorBounds> {
+        None
+    }
+    pub fn windowed_client_area(&self) -> Option<(usize, usize)> {
+        None
+    }
+    pub fn resize_windowed_client(
+        &mut self,
+        _width: usize,
+        _height: usize,
+    ) -> Result<(), PlatformError> {
+        Ok(())
+    }
+    pub fn set_window_mode(&mut self, _mode: WindowMode) -> Result<(), PlatformError> {
+        Ok(())
+    }
     pub fn present_argb(&mut self, _pixels: &[u32], _width: usize, _height: usize) {}
 }
 
 #[cfg(target_os = "windows")]
 mod imp {
     use std::collections::HashSet;
-    use std::ffi::c_void;
+    use std::ffi::{c_char, c_void};
     use std::mem::{size_of, zeroed};
     use std::ptr;
+    use std::sync::Once;
 
+    use crate::present::{compose_present_argb, BLACK_PIXEL};
     use crate::scaler::Scaler;
-    use crate::{Key, KeyState, MouseButton, PlatformError, WindowConfig};
+    use crate::{
+        DisplayRect, Key, KeyState, MonitorBounds, MouseButton, PlatformError, PresentFit,
+        WindowConfig, WindowMode,
+    };
 
     type Hwnd = *mut c_void;
     type Hdc = *mut c_void;
@@ -71,26 +108,39 @@ mod imp {
     type Hicon = *mut c_void;
     type Hmenu = *mut c_void;
     type Hrawinput = *mut c_void;
+    type Hmonitor = *mut c_void;
     type Wparam = usize;
     type Lparam = isize;
     type Lresult = isize;
 
     const CS_OWNDC: u32 = 0x0020;
     const WS_OVERLAPPED: u32 = 0x0000_0000;
+    const WS_POPUP: u32 = 0x8000_0000;
     const WS_CAPTION: u32 = 0x00C0_0000;
     const WS_SYSMENU: u32 = 0x0008_0000;
     const WS_MINIMIZEBOX: u32 = 0x0002_0000;
+    const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
+    const WS_CLIPCHILDREN: u32 = 0x0200_0000;
     const WINDOW_STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     const SW_SHOWNORMAL: i32 = 1;
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
     const SWP_SHOWWINDOW: u32 = 0x0040;
     const SPI_GETWORKAREA: u32 = 0x0030;
     const SM_CXSCREEN: i32 = 0;
     const SM_CYSCREEN: i32 = 1;
+    const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    const MONITORINFOF_PRIMARY: u32 = 1;
     const IDC_ARROW: *const u16 = 32512 as *const u16;
+    const GWL_STYLE: i32 = -16;
+    const GWL_EXSTYLE: i32 = -20;
     const GWLP_USERDATA: i32 = -21;
     const PM_REMOVE: u32 = 0x0001;
+    const WM_DISPLAYCHANGE: u32 = 0x007E;
 
     const WM_DESTROY: u32 = 0x0002;
     const WM_SETFOCUS: u32 = 0x0007;
@@ -144,11 +194,20 @@ mod imp {
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct Rect {
         left: i32,
         top: i32,
         right: i32,
         bottom: i32,
+    }
+
+    #[repr(C)]
+    struct MonitorInfo {
+        cb_size: u32,
+        rc_monitor: Rect,
+        rc_work: Rect,
+        dw_flags: u32,
     }
 
     #[repr(C)]
@@ -234,6 +293,7 @@ mod imp {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(name: *const u16) -> Hinstance;
+        fn GetProcAddress(module: Hinstance, name: *const c_char) -> *mut c_void;
         fn GetCurrentThreadId() -> u32;
     }
 
@@ -280,6 +340,7 @@ mod imp {
             header_size: u32,
         ) -> u32;
         fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+        fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
         fn ClientToScreen(hwnd: Hwnd, pt: *mut Point) -> i32;
         fn SetCapture(hwnd: Hwnd) -> Hwnd;
         fn ReleaseCapture() -> i32;
@@ -313,6 +374,11 @@ mod imp {
             vparam: *mut c_void,
             win_ini: u32,
         ) -> i32;
+        fn MonitorFromWindow(hwnd: Hwnd, flags: u32) -> Hmonitor;
+        fn MonitorFromPoint(pt: Point, flags: u32) -> Hmonitor;
+        fn MonitorFromRect(rect: *const Rect, flags: u32) -> Hmonitor;
+        fn GetMonitorInfoW(monitor: Hmonitor, info: *mut MonitorInfo) -> i32;
+        fn SetProcessDPIAware() -> i32;
     }
 
     #[link(name = "gdi32")]
@@ -355,6 +421,11 @@ mod imp {
         // the activation click cannot start or stick in-game firing.
         suppressed_buttons: HashSet<MouseButton>,
         wheel_delta: i32,
+        window_mode: WindowMode,
+        windowed_rect: Option<Rect>,
+        windowed_client_size: Option<(i32, i32)>,
+        windowed_style: Option<isize>,
+        pinned_monitor: Option<MonitorBounds>,
     }
 
     impl Win32State {
@@ -517,6 +588,130 @@ mod imp {
         unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
     }
 
+    static DPI_AWARENESS: Once = Once::new();
+
+    /// Enable per-monitor DPI awareness (V2) before creating/measuring windows.
+    /// `SetProcessDpiAwarenessContext` is resolved dynamically from user32 so
+    /// older Windows versions fall back to `SetProcessDPIAware`.
+    fn ensure_dpi_awareness() {
+        DPI_AWARENESS.call_once(|| unsafe {
+            let user32_name: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+            let user32 = GetModuleHandleW(user32_name.as_ptr());
+            if !user32.is_null() {
+                let proc_name = b"SetProcessDpiAwarenessContext\0";
+                let proc = GetProcAddress(user32, proc_name.as_ptr() as *const c_char);
+                if !proc.is_null() {
+                    let set_context: unsafe extern "system" fn(*mut c_void) -> i32 =
+                        std::mem::transmute(proc);
+                    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 == (HANDLE)-4.
+                    if set_context((-4isize) as *mut c_void) != 0 {
+                        return;
+                    }
+                }
+            }
+            SetProcessDPIAware();
+        });
+    }
+
+    fn display_rect(rc: Rect) -> Option<DisplayRect> {
+        let width = rc.right.checked_sub(rc.left)?;
+        let height = rc.bottom.checked_sub(rc.top)?;
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        Some(DisplayRect {
+            x: rc.left,
+            y: rc.top,
+            width: width as usize,
+            height: height as usize,
+        })
+    }
+
+    fn monitor_bounds_from_handle(monitor: Hmonitor) -> Option<MonitorBounds> {
+        if monitor.is_null() {
+            return None;
+        }
+        let mut info = MonitorInfo {
+            cb_size: size_of::<MonitorInfo>() as u32,
+            rc_monitor: Rect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            rc_work: Rect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            dw_flags: 0,
+        };
+        // SAFETY: `monitor` came from a Win32 monitor query and `info` is a
+        // properly sized stack-owned MONITORINFO.
+        if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+            return None;
+        }
+        let full = display_rect(info.rc_monitor)?;
+        Some(MonitorBounds {
+            full,
+            work: display_rect(info.rc_work).unwrap_or(full),
+            primary: (info.dw_flags & MONITORINFOF_PRIMARY) != 0,
+        })
+    }
+
+    fn display_rect_to_rect(rect: DisplayRect) -> Rect {
+        Rect {
+            left: rect.x,
+            top: rect.y,
+            right: rect.x.saturating_add(rect.width as i32),
+            bottom: rect.y.saturating_add(rect.height as i32),
+        }
+    }
+
+    fn rect_intersects(a: Rect, b: Rect) -> bool {
+        a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+    }
+
+    fn center_outer_rect_in_work(
+        work: DisplayRect,
+        client_width: i32,
+        client_height: i32,
+        style: u32,
+        ex_style: u32,
+    ) -> Rect {
+        let mut rc = Rect {
+            left: 0,
+            top: 0,
+            right: client_width.max(1),
+            bottom: client_height.max(1),
+        };
+        // SAFETY: `rc` is a valid stack-owned RECT; metrics are read-only.
+        unsafe {
+            AdjustWindowRectEx(&mut rc, style, 0, ex_style);
+        }
+        let outer_w = (rc.right - rc.left).max(1);
+        let outer_h = (rc.bottom - rc.top).max(1);
+        let left = work.x + ((work.width as i32 - outer_w).max(0) / 2);
+        let top = work.y + ((work.height as i32 - outer_h).max(0) / 2);
+        Rect {
+            left,
+            top,
+            right: left.saturating_add(outer_w),
+            bottom: top.saturating_add(outer_h),
+        }
+    }
+
+    /// Bounds of the primary display monitor.
+    pub fn primary_monitor_bounds() -> Option<MonitorBounds> {
+        ensure_dpi_awareness();
+        // SAFETY: Standard monitor query with stack-owned POINT/MONITORINFO.
+        unsafe {
+            let monitor = MonitorFromPoint(Point { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            monitor_bounds_from_handle(monitor)
+        }
+    }
+
     pub struct Win32Window {
         hwnd: Hwnd,
         hdc: Hdc,
@@ -526,11 +721,14 @@ mod imp {
         out_width: usize,
         out_height: usize,
         bmi: BitmapInfo,
+        last_present_layout: Option<(usize, usize, usize, usize, PresentFit)>,
+        present_fit: PresentFit,
     }
 
     /// Largest client area `(width, height)` fitting the primary work area
     /// with the standard decorated window frame removed.
     pub fn primary_window_client_area() -> Option<(usize, usize)> {
+        ensure_dpi_awareness();
         // SAFETY: Read-only Win32 metric queries with stack-owned RECT.
         unsafe {
             let mut work: Rect = zeroed();
@@ -573,6 +771,9 @@ mod imp {
 
     impl Win32Window {
         pub fn open(config: WindowConfig) -> Result<Self, PlatformError> {
+            ensure_dpi_awareness();
+            let requested_mode = config.window_mode;
+            let present_fit = config.present_fit;
             let scaler = Scaler::new(config.width, config.height, config.scale, config.aspect_mode)
                 .ok_or(PlatformError::InvalidDimensions)?;
             let out_width = scaler.out_width();
@@ -696,6 +897,11 @@ mod imp {
                     pressed_buttons: HashSet::new(),
                     suppressed_buttons: HashSet::new(),
                     wheel_delta: 0,
+                    window_mode: WindowMode::Windowed,
+                    windowed_rect: None,
+                    windowed_client_size: None,
+                    windowed_style: None,
+                    pinned_monitor: None,
                 });
 
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *state as *mut Win32State) as isize);
@@ -780,7 +986,7 @@ mod imp {
                     bmi_colors: [0],
                 };
 
-                Ok(Self {
+                let mut win = Self {
                     hwnd,
                     hdc,
                     state,
@@ -789,7 +995,13 @@ mod imp {
                     out_width,
                     out_height,
                     bmi,
-                })
+                    last_present_layout: None,
+                    present_fit,
+                };
+                if requested_mode != WindowMode::Windowed {
+                    win.set_window_mode(requested_mode)?;
+                }
+                Ok(win)
             }
         }
 
@@ -893,14 +1105,361 @@ mod imp {
             self.state.focused
         }
 
+        pub fn window_mode(&self) -> WindowMode {
+            self.state.window_mode
+        }
+
+        pub fn present_fit(&self) -> PresentFit {
+            self.present_fit
+        }
+
+        pub fn client_size(&self) -> (usize, usize) {
+            // SAFETY: `self.hwnd` is valid while the window is open.
+            unsafe {
+                let mut rc: Rect = zeroed();
+                if GetClientRect(self.hwnd, &mut rc) != 0 {
+                    let w = (rc.right - rc.left).max(1) as usize;
+                    let h = (rc.bottom - rc.top).max(1) as usize;
+                    return (w, h);
+                }
+            }
+            (self.out_width, self.out_height)
+        }
+
+        pub fn current_monitor_bounds(&self) -> Option<MonitorBounds> {
+            if self.state.window_mode == WindowMode::BorderlessFullscreen {
+                if let Some(monitor) = self.state.pinned_monitor {
+                    return Some(monitor);
+                }
+            }
+            // SAFETY: `self.hwnd` is valid while the window is open.
+            unsafe {
+                let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+                monitor_bounds_from_handle(monitor)
+            }
+        }
+
+        pub fn windowed_client_area(&self) -> Option<(usize, usize)> {
+            if !self.state.open {
+                return None;
+            }
+            let bounds = self
+                .current_monitor_bounds()
+                .or_else(primary_monitor_bounds)?;
+            // While fullscreen, use the saved windowed style so the caller can
+            // size the restored window on the pinned monitor.
+            let style = self
+                .state
+                .windowed_style
+                .map(|s| s as u32)
+                .unwrap_or(WINDOW_STYLE);
+            // SAFETY: `self.hwnd` is valid while the window is open.
+            let ex_style = unsafe { GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32 };
+            let mut frame = Rect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            // SAFETY: `frame` is a valid stack-owned RECT; metrics are read-only.
+            unsafe {
+                AdjustWindowRectEx(&mut frame, style, 0, ex_style);
+            }
+            let frame_w = frame.right - frame.left;
+            let frame_h = frame.bottom - frame.top;
+            let work_w = i32::try_from(bounds.work.width).ok()?;
+            let work_h = i32::try_from(bounds.work.height).ok()?;
+            let client_w = work_w.checked_sub(frame_w)?;
+            let client_h = work_h.checked_sub(frame_h)?;
+            if client_w > 0 && client_h > 0 {
+                Some((client_w as usize, client_h as usize))
+            } else {
+                None
+            }
+        }
+
+        pub fn resize_windowed_client(
+            &mut self,
+            width: usize,
+            height: usize,
+        ) -> Result<(), PlatformError> {
+            if width == 0 || height == 0 || width > 16384 || height > 16384 {
+                return Err(PlatformError::InvalidDimensions);
+            }
+            if !self.state.open || self.state.window_mode != WindowMode::Windowed {
+                return Ok(());
+            }
+            let w = i32::try_from(width).map_err(|_| PlatformError::InvalidDimensions)?;
+            let h = i32::try_from(height).map_err(|_| PlatformError::InvalidDimensions)?;
+            let Some(bounds) = self
+                .current_monitor_bounds()
+                .or_else(primary_monitor_bounds)
+            else {
+                return Ok(());
+            };
+            // SAFETY: `self.hwnd` is valid while the window is open.
+            let (style, ex_style) = unsafe {
+                (
+                    GetWindowLongPtrW(self.hwnd, GWL_STYLE) as u32,
+                    GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32,
+                )
+            };
+            let outer = center_outer_rect_in_work(bounds.work, w, h, style, ex_style);
+            let outer_w = (outer.right - outer.left).max(1);
+            let outer_h = (outer.bottom - outer.top).max(1);
+            let had_focus = self.state.has_os_focus() || self.state.focused;
+            let had_capture = self.state.mouse_captured;
+            // SAFETY: resizing the live window in place on its current monitor.
+            unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    ptr::null_mut(),
+                    outer.left,
+                    outer.top,
+                    outer_w,
+                    outer_h,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+            self.sync_target_size();
+            if had_focus && !self.state.has_os_focus() {
+                self.state.restore_focus_for_capture();
+                self.state.focused = self.state.has_os_focus();
+            }
+            if had_capture && self.state.mouse_captured {
+                self.state.refresh_capture();
+            }
+            Ok(())
+        }
+
+        pub fn set_window_mode(&mut self, mode: WindowMode) -> Result<(), PlatformError> {
+            if !self.state.open {
+                return Ok(());
+            }
+            match mode {
+                WindowMode::Windowed => {
+                    if self.state.window_mode != WindowMode::Windowed {
+                        self.exit_fullscreen();
+                    }
+                }
+                WindowMode::BorderlessFullscreen => {
+                    if self.state.window_mode != WindowMode::BorderlessFullscreen {
+                        self.enter_fullscreen();
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn enter_fullscreen(&mut self) {
+            // SAFETY: All handles/ranges are queried from the live window/OS.
+            unsafe {
+                let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+                let Some(monitor_bounds) = monitor_bounds_from_handle(monitor) else {
+                    return;
+                };
+                let Some(width) = i32::try_from(monitor_bounds.full.width).ok() else {
+                    return;
+                };
+                let Some(height) = i32::try_from(monitor_bounds.full.height).ok() else {
+                    return;
+                };
+
+                let mut window_rect: Rect = zeroed();
+                if GetWindowRect(self.hwnd, &mut window_rect) == 0 {
+                    return;
+                }
+                let mut client_rect: Rect = zeroed();
+                let client_size = if GetClientRect(self.hwnd, &mut client_rect) != 0 {
+                    (
+                        (client_rect.right - client_rect.left).max(1),
+                        (client_rect.bottom - client_rect.top).max(1),
+                    )
+                } else {
+                    (self.out_width as i32, self.out_height as i32)
+                };
+                let old_style = GetWindowLongPtrW(self.hwnd, GWL_STYLE);
+
+                self.state.windowed_rect = Some(window_rect);
+                self.state.windowed_client_size = Some(client_size);
+                self.state.windowed_style = Some(old_style);
+
+                let had_focus = self.state.has_os_focus() || self.state.focused;
+                let had_capture = self.state.mouse_captured;
+
+                let popup_style = (WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN) as isize;
+                SetWindowLongPtrW(self.hwnd, GWL_STYLE, popup_style);
+                SetWindowPos(
+                    self.hwnd,
+                    ptr::null_mut(), // HWND_TOP
+                    monitor_bounds.full.x,
+                    monitor_bounds.full.y,
+                    width,
+                    height,
+                    SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                );
+                self.state.window_mode = WindowMode::BorderlessFullscreen;
+                self.state.pinned_monitor = Some(monitor_bounds);
+
+                if had_focus {
+                    self.state.restore_focus_for_capture();
+                    self.state.focused = self.state.has_os_focus();
+                }
+                if had_capture && self.state.mouse_captured {
+                    self.state.refresh_capture();
+                }
+            }
+            self.sync_target_size();
+        }
+
+        fn exit_fullscreen(&mut self) {
+            let was_focused = self.state.has_os_focus() || self.state.focused;
+            let had_capture = self.state.mouse_captured;
+            let saved_style = self.state.windowed_style.take();
+            let saved_rect = self.state.windowed_rect.take();
+            let saved_client_size = self.state.windowed_client_size.take();
+            let style_value = saved_style.unwrap_or(WINDOW_STYLE as isize);
+
+            // SAFETY: All handles/ranges are queried from the live window/OS.
+            let restore_rect = unsafe {
+                let ex_style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
+                let style_u32 = style_value as u32;
+                if let Some(prev) = saved_rect {
+                    let monitor = MonitorFromRect(&prev, MONITOR_DEFAULTTONEAREST);
+                    if let Some(bounds) = monitor_bounds_from_handle(monitor) {
+                        if rect_intersects(prev, display_rect_to_rect(bounds.work)) {
+                            prev
+                        } else {
+                            let (cw, ch) = saved_client_size
+                                .unwrap_or((self.out_width as i32, self.out_height as i32));
+                            center_outer_rect_in_work(bounds.work, cw, ch, style_u32, ex_style)
+                        }
+                    } else {
+                        prev
+                    }
+                } else {
+                    let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+                    let bounds = monitor_bounds_from_handle(monitor)
+                        .or_else(primary_monitor_bounds)
+                        .unwrap_or(MonitorBounds {
+                            full: DisplayRect {
+                                x: 0,
+                                y: 0,
+                                width: self.out_width.max(1),
+                                height: self.out_height.max(1),
+                            },
+                            work: DisplayRect {
+                                x: 0,
+                                y: 0,
+                                width: self.out_width.max(1),
+                                height: self.out_height.max(1),
+                            },
+                            primary: true,
+                        });
+                    let (cw, ch) = saved_client_size
+                        .unwrap_or((self.out_width as i32, self.out_height as i32));
+                    center_outer_rect_in_work(bounds.work, cw, ch, style_u32, ex_style)
+                }
+            };
+
+            // SAFETY: restoring the saved style/rect on the live window.
+            unsafe {
+                if let Some(style) = saved_style {
+                    SetWindowLongPtrW(self.hwnd, GWL_STYLE, style);
+                }
+                let width = (restore_rect.right - restore_rect.left).max(1);
+                let height = (restore_rect.bottom - restore_rect.top).max(1);
+                SetWindowPos(
+                    self.hwnd,
+                    ptr::null_mut(),
+                    restore_rect.left,
+                    restore_rect.top,
+                    width,
+                    height,
+                    SWP_FRAMECHANGED | SWP_NOZORDER | SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                );
+            }
+
+            self.state.window_mode = WindowMode::Windowed;
+            self.state.pinned_monitor = None;
+            if was_focused {
+                // SAFETY: foreground/focus helpers operate on the live window.
+                self.state.restore_focus_for_capture();
+                self.state.focused = self.state.has_os_focus();
+            }
+            if had_capture && self.state.mouse_captured {
+                self.state.refresh_capture();
+            }
+            self.sync_target_size();
+        }
+
+        /// Keep the software present buffer and DIB header sized to the live
+        /// window client rect (fullscreen monitor target or restored window).
+        fn sync_target_size(&mut self) {
+            let (width, height) = self.client_size();
+            if width == 0 || height == 0 || (width == self.out_width && height == self.out_height) {
+                return;
+            }
+            if width > 16384 || height > 16384 {
+                return;
+            }
+            let Some(total_px) = width.checked_mul(height) else {
+                return;
+            };
+            if total_px > 64 * 1024 * 1024 {
+                return;
+            }
+            self.scaled_buf = vec![0u32; total_px];
+            self.out_width = width;
+            self.out_height = height;
+            self.bmi.bmi_header.bi_width = width as i32;
+            self.bmi.bmi_header.bi_height = -(height as i32);
+            self.last_present_layout = None;
+        }
+
         pub fn present_argb(&mut self, pixels: &[u32], width: usize, height: usize) {
             if !self.state.open {
                 return;
             }
-            if width != self.scaler.src_width() || height != self.scaler.src_height() {
+            self.sync_target_size();
+            if width == 0 || height == 0 {
                 return;
             }
-            if !self.scaler.scale_argb(pixels, &mut self.scaled_buf) {
+            let Some(src_len) = width.checked_mul(height) else {
+                return;
+            };
+            if pixels.len() < src_len {
+                return;
+            }
+            let layout = (
+                width,
+                height,
+                self.out_width,
+                self.out_height,
+                self.present_fit,
+            );
+            if self.last_present_layout != Some(layout) {
+                self.scaled_buf.fill(BLACK_PIXEL);
+                self.last_present_layout = Some(layout);
+            }
+            let legacy_fast_path = self.present_fit == PresentFit::Fill
+                && width == self.scaler.src_width()
+                && height == self.scaler.src_height()
+                && self.out_width == self.scaler.out_width()
+                && self.out_height == self.scaler.out_height();
+            if legacy_fast_path {
+                if !self.scaler.scale_argb(pixels, &mut self.scaled_buf) {
+                    return;
+                }
+            } else if !compose_present_argb(
+                pixels,
+                width,
+                height,
+                &mut self.scaled_buf,
+                self.out_width,
+                self.out_height,
+                self.present_fit,
+            ) {
                 return;
             }
             unsafe {
@@ -1062,6 +1621,42 @@ mod imp {
                 }
                 return 0;
             }
+            WM_DISPLAYCHANGE => {
+                if st.window_mode == WindowMode::BorderlessFullscreen {
+                    // Re-query the monitor nearest the fullscreen window; if the
+                    // pinned monitor disappeared, this naturally falls back to
+                    // the nearest remaining monitor.
+                    unsafe {
+                        let monitor = MonitorFromWindow(st.hwnd, MONITOR_DEFAULTTONEAREST);
+                        if let Some(bounds) = monitor_bounds_from_handle(monitor) {
+                            if let (Ok(width), Ok(height)) = (
+                                i32::try_from(bounds.full.width),
+                                i32::try_from(bounds.full.height),
+                            ) {
+                                let had_focus = st.has_os_focus() || st.focused;
+                                let had_capture = st.mouse_captured;
+                                st.pinned_monitor = Some(bounds);
+                                SetWindowPos(
+                                    st.hwnd,
+                                    ptr::null_mut(),
+                                    bounds.full.x,
+                                    bounds.full.y,
+                                    width,
+                                    height,
+                                    SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                                );
+                                if had_focus {
+                                    st.restore_focus_for_capture();
+                                    st.focused = st.has_os_focus();
+                                }
+                                if had_capture && st.mouse_captured {
+                                    st.refresh_capture();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             _ => {}
         }
 
@@ -1133,4 +1728,4 @@ mod imp {
 }
 
 #[cfg(target_os = "windows")]
-pub use imp::{primary_window_client_area, Win32Window};
+pub use imp::{primary_monitor_bounds, primary_window_client_area, Win32Window};

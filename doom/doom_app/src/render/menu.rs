@@ -7,13 +7,25 @@ use std::collections::HashMap;
 use doom_sim::intermission::GameMode;
 use doom_sim::savegame::SAVESTRINGSIZE;
 use doom_wad::stack::WadStack;
-use vudu_platform::Key;
+use vudu_platform::{Key, WindowMode};
 
-use crate::render::{Framebuffer, VIRTUAL_WIDTH};
+use crate::config::{
+    doom_key_name, is_reserved_key, joystick_button_name, mouse_button_name,
+    platform_key_to_doom_code, AspectRatio, DoomConfig,
+};
+use crate::render::{
+    resolution_choices, resolution_matches_aspect, resolve_window_size, Framebuffer, VIRTUAL_WIDTH,
+};
 use crate::save_io::{SlotSummary, SAVE_SLOT_COUNT};
 
 const SKULL_X_OFF: i32 = -32;
 const LINE_HEIGHT: i32 = 16;
+/// Row spacing, label/control gap, and right margin for the text-based Options submenus.
+const OPTION_ROW_HEIGHT: i32 = 14;
+const OPTION_HEADER_Y: i32 = 14;
+const OPTION_CONTROL_GAP: i32 = 8;
+const OPTION_RIGHT_MARGIN: i32 = 8;
+const MAX_SLIDER_CELLS: i32 = 16;
 
 const HU_FONTSTART: u8 = b'!'; // 33
 const HU_FONTEND: u8 = b'_';   // 95
@@ -61,6 +73,9 @@ pub enum MenuCommand {
     QuickLoad { slot: u8 },
     EndGame,
     Quit,
+    /// A settings value was changed by the menu; the app syncs DoomConfig
+    /// and applies runtime effects (audio, gamma, input, resolution/window).
+    SettingsChanged,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,11 +84,141 @@ enum MenuPage {
     Episode,
     NewGame,
     Options,
+    Display,
     Sound,
+    Keyboard,
+    Mouse,
+    Joystick,
     Load,
     Save,
     ReadThis1,
     ReadThis2,
+}
+
+/// Logical settings controlled by the new Options submenus. `EndGame` and the
+/// `Open*` entries are actions shared through the same dispatch table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OptionField {
+    OpenDisplay,
+    OpenSound,
+    OpenKeyboard,
+    OpenMouse,
+    OpenJoystick,
+    EndGame,
+    WindowMode,
+    AspectRatio,
+    Resolution,
+    ScreenSize,
+    Gamma,
+    Messages,
+    SfxVolume,
+    MusicVolume,
+    SoundChannels,
+    KeyUp,
+    KeyDown,
+    KeyLeft,
+    KeyRight,
+    KeyStrafeLeft,
+    KeyStrafeRight,
+    KeyFire,
+    KeyUse,
+    KeyStrafe,
+    KeySpeed,
+    UseMouse,
+    MouseSensitivity,
+    MouseFire,
+    MouseStrafe,
+    MouseForward,
+    VerticalMouse,
+    UseJoystick,
+    JoyFire,
+    JoyStrafe,
+    JoySpeed,
+    JoyUse,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OptionEntry {
+    field: OptionField,
+    label: &'static str,
+    alpha_key: char,
+}
+
+const OPTIONS_ENTRIES: &[OptionEntry] = &[
+    OptionEntry { field: OptionField::OpenDisplay, label: "Display", alpha_key: 'd' },
+    OptionEntry { field: OptionField::OpenSound, label: "Sound", alpha_key: 's' },
+    OptionEntry { field: OptionField::OpenKeyboard, label: "Keyboard", alpha_key: 'k' },
+    OptionEntry { field: OptionField::OpenMouse, label: "Mouse", alpha_key: 'm' },
+    OptionEntry { field: OptionField::OpenJoystick, label: "Joystick", alpha_key: 'j' },
+    OptionEntry { field: OptionField::EndGame, label: "End Game", alpha_key: 'e' },
+];
+
+const DISPLAY_ENTRIES: &[OptionEntry] = &[
+    OptionEntry { field: OptionField::WindowMode, label: "Window Mode", alpha_key: 'w' },
+    OptionEntry { field: OptionField::AspectRatio, label: "Aspect Ratio", alpha_key: 'a' },
+    OptionEntry { field: OptionField::Resolution, label: "Resolution", alpha_key: 'r' },
+    OptionEntry { field: OptionField::ScreenSize, label: "Screen Size", alpha_key: 's' },
+    OptionEntry { field: OptionField::Gamma, label: "Gamma Correction", alpha_key: 'g' },
+    OptionEntry { field: OptionField::Messages, label: "Messages", alpha_key: 'm' },
+];
+
+const SOUND_ENTRIES: &[OptionEntry] = &[
+    OptionEntry { field: OptionField::SfxVolume, label: "Sound Volume", alpha_key: 's' },
+    OptionEntry { field: OptionField::MusicVolume, label: "Music Volume", alpha_key: 'm' },
+    OptionEntry { field: OptionField::SoundChannels, label: "Sound Channels", alpha_key: 'c' },
+];
+
+const KEYBOARD_ENTRIES: &[OptionEntry] = &[
+    OptionEntry { field: OptionField::KeyUp, label: "Move Forward", alpha_key: 'f' },
+    OptionEntry { field: OptionField::KeyDown, label: "Move Backward", alpha_key: 'b' },
+    OptionEntry { field: OptionField::KeyLeft, label: "Turn Left", alpha_key: 'l' },
+    OptionEntry { field: OptionField::KeyRight, label: "Turn Right", alpha_key: 'r' },
+    OptionEntry { field: OptionField::KeyStrafeLeft, label: "Strafe Left", alpha_key: 's' },
+    OptionEntry { field: OptionField::KeyStrafeRight, label: "Strafe Right", alpha_key: 't' },
+    OptionEntry { field: OptionField::KeyFire, label: "Fire", alpha_key: 'i' },
+    OptionEntry { field: OptionField::KeyUse, label: "Use", alpha_key: 'u' },
+    OptionEntry { field: OptionField::KeyStrafe, label: "Strafe On", alpha_key: 'o' },
+    OptionEntry { field: OptionField::KeySpeed, label: "Speed (Run)", alpha_key: 'e' },
+];
+
+const MOUSE_ENTRIES: &[OptionEntry] = &[
+    OptionEntry { field: OptionField::UseMouse, label: "Enable Mouse", alpha_key: 'e' },
+    OptionEntry { field: OptionField::MouseSensitivity, label: "Mouse Sensitivity", alpha_key: 's' },
+    OptionEntry { field: OptionField::MouseFire, label: "Fire", alpha_key: 'f' },
+    OptionEntry { field: OptionField::MouseStrafe, label: "Strafe", alpha_key: 't' },
+    OptionEntry { field: OptionField::MouseForward, label: "Forward", alpha_key: 'w' },
+    OptionEntry { field: OptionField::VerticalMouse, label: "Vertical Mouse Movement", alpha_key: 'v' },
+];
+
+const JOYSTICK_ENTRIES: &[OptionEntry] = &[
+    OptionEntry { field: OptionField::UseJoystick, label: "Enable Joystick", alpha_key: 'e' },
+    OptionEntry { field: OptionField::JoyFire, label: "Fire Button", alpha_key: 'f' },
+    OptionEntry { field: OptionField::JoyStrafe, label: "Strafe Button", alpha_key: 's' },
+    OptionEntry { field: OptionField::JoySpeed, label: "Speed Button", alpha_key: 'p' },
+    OptionEntry { field: OptionField::JoyUse, label: "Use Button", alpha_key: 'u' },
+];
+
+fn option_entries(page: MenuPage) -> Option<&'static [OptionEntry]> {
+    match page {
+        MenuPage::Options => Some(OPTIONS_ENTRIES),
+        MenuPage::Display => Some(DISPLAY_ENTRIES),
+        MenuPage::Sound => Some(SOUND_ENTRIES),
+        MenuPage::Keyboard => Some(KEYBOARD_ENTRIES),
+        MenuPage::Mouse => Some(MOUSE_ENTRIES),
+        MenuPage::Joystick => Some(JOYSTICK_ENTRIES),
+        _ => None,
+    }
+}
+
+fn option_page_title(page: MenuPage) -> &'static str {
+    match page {
+        MenuPage::Display => "Display",
+        MenuPage::Sound => "Sound",
+        MenuPage::Keyboard => "Keyboard",
+        MenuPage::Mouse => "Mouse",
+        MenuPage::Joystick => "Joystick",
+        _ => "",
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,7 +250,7 @@ struct PendingPromptSave {
 
 #[derive(Debug, Clone, Copy)]
 struct MenuItemDef {
-    /// -1 = non-selectable spacer, 0 = disabled, 1 = selectable, 2 = left/right slider
+    /// -1 = non-selectable spacer, 0 = disabled, 1 = selectable/choice, 2 = left/right slider
     status: i8,
     patch: &'static str,
     alpha_key: char,
@@ -131,7 +276,11 @@ pub struct Menu {
     last_on_episode: usize,
     last_on_newgame: usize,
     last_on_options: usize,
+    last_on_display: usize,
     last_on_sound: usize,
+    last_on_keyboard: usize,
+    last_on_mouse: usize,
+    last_on_joystick: usize,
     last_on_load: usize,
     last_on_save: usize,
     selected_episode: u8,
@@ -140,14 +289,42 @@ pub struct Menu {
     skull_anim_counter: i32,
     which_skull: usize,
 
-    // Vanilla settings
+    // Settings mirror (pure UI state; app syncs DoomConfig on SettingsChanged)
     pub show_messages: bool,
-    pub detail_level: u8,      // 0 = high, 1 = low
     pub screen_size: u8,       // 0..=8 (screenblocks = screen_size + 3)
     pub mouse_sensitivity: u8, // 0..=9
     pub sfx_volume: u8,        // 0..=15
     pub music_volume: u8,      // 0..=15
     pub usegamma: usize,       // 0..=4 (`usegamma`)
+    pub snd_channels: u8,      // 1..=8
+    pub window_mode: WindowMode,
+    pub aspect_ratio: AspectRatio,
+    pub resolution_width: usize,
+    pub resolution_height: usize,
+    pub key_right: i32,
+    pub key_left: i32,
+    pub key_up: i32,
+    pub key_down: i32,
+    pub key_strafeleft: i32,
+    pub key_straferight: i32,
+    pub key_fire: i32,
+    pub key_use: i32,
+    pub key_strafe: i32,
+    pub key_speed: i32,
+    pub use_mouse: bool,
+    pub mouseb_fire: i32,
+    pub mouseb_strafe: i32,
+    pub mouseb_forward: i32,
+    pub vertical_mouse: bool, // true = vertical mouse movement enabled (`novert == 0`)
+    pub use_joystick: bool,
+    pub joyb_fire: i32,
+    pub joyb_strafe: i32,
+    pub joyb_speed: i32,
+    pub joyb_use: i32,
+    /// Platform-reported available primary client area for resolution choices.
+    display_area: (usize, usize),
+    /// Active keyboard-binding capture for the Keyboard submenu.
+    key_capture: Option<OptionField>,
 
     // Modal message state (`M_StartMessage`)
     message_text: Option<String>,
@@ -207,19 +384,49 @@ impl Menu {
             last_on_episode: 0,
             last_on_newgame: 2, // Vanilla default: Hurt me plenty (`hurtme`)
             last_on_options: 0,
+            last_on_display: 0,
             last_on_sound: 0,
+            last_on_keyboard: 0,
+            last_on_mouse: 0,
+            last_on_joystick: 0,
             last_on_load: 0,
             last_on_save: 0,
             selected_episode: 1,
             skull_anim_counter: 10,
             which_skull: 0,
             show_messages: true,
-            detail_level: 0,
             screen_size: 7, // screenblocks = 10 (standard status bar view)
             mouse_sensitivity: 5,
             sfx_volume: 8,
             music_volume: 8,
             usegamma: 0,
+            snd_channels: 8,
+            window_mode: WindowMode::Windowed,
+            aspect_ratio: AspectRatio::Ratio4x3,
+            resolution_width: 0,
+            resolution_height: 0,
+            key_right: crate::config::KEY_RIGHTARROW,
+            key_left: crate::config::KEY_LEFTARROW,
+            key_up: b'w' as i32,
+            key_down: b's' as i32,
+            key_strafeleft: b'a' as i32,
+            key_straferight: b'd' as i32,
+            key_fire: crate::config::KEY_RCTRL,
+            key_use: b' ' as i32,
+            key_strafe: crate::config::KEY_RALT,
+            key_speed: crate::config::KEY_RSHIFT,
+            use_mouse: true,
+            mouseb_fire: 0,
+            mouseb_strafe: 1,
+            mouseb_forward: 2,
+            vertical_mouse: false,
+            use_joystick: false,
+            joyb_fire: 0,
+            joyb_strafe: 1,
+            joyb_speed: 2,
+            joyb_use: 3,
+            display_area: (640, 480),
+            key_capture: None,
             message_text: None,
             message_needs_input: false,
             message_last_active: false,
@@ -236,6 +443,139 @@ impl Menu {
             patches,
             hu_font,
         }
+    }
+
+    /// Copy persisted `DoomConfig` settings into the pure menu mirror at startup.
+    /// `display_area` is the platform client area used to derive resolution choices.
+    pub fn sync_from_config(&mut self, cfg: &DoomConfig, display_area: (usize, usize)) {
+        self.show_messages = cfg.show_messages != 0;
+        self.screen_size = (cfg.screenblocks.clamp(3, 11) - 3) as u8;
+        self.sfx_volume = cfg.sfx_volume.clamp(0, 15) as u8;
+        self.music_volume = cfg.music_volume.clamp(0, 15) as u8;
+        self.mouse_sensitivity = cfg.mouse_sensitivity.clamp(0, 9) as u8;
+        self.usegamma = cfg.usegamma.clamp(0, 4) as usize;
+        self.snd_channels = cfg.snd_channels.clamp(1, 8) as u8;
+        self.window_mode = cfg.window_mode;
+        self.aspect_ratio = cfg.aspect_ratio;
+        self.display_area = display_area;
+        if self.aspect_ratio == AspectRatio::SystemNative {
+            self.resolution_width = 0;
+            self.resolution_height = 0;
+        } else {
+            self.resolution_width = cfg.resolution_width.max(0) as usize;
+            self.resolution_height = cfg.resolution_height.max(0) as usize;
+            if !resolution_matches_aspect(
+                self.resolution_width,
+                self.resolution_height,
+                self.aspect_ratio,
+            ) {
+                self.resolution_width = 0;
+                self.resolution_height = 0;
+            }
+        }
+        self.key_right = cfg.key_right;
+        self.key_left = cfg.key_left;
+        self.key_up = cfg.key_up;
+        self.key_down = cfg.key_down;
+        self.key_strafeleft = cfg.key_strafeleft;
+        self.key_straferight = cfg.key_straferight;
+        self.key_fire = cfg.key_fire;
+        self.key_use = cfg.key_use;
+        self.key_strafe = cfg.key_strafe;
+        self.key_speed = cfg.key_speed;
+        self.use_mouse = cfg.use_mouse != 0;
+        self.mouseb_fire = cfg.mouseb_fire;
+        self.mouseb_strafe = cfg.mouseb_strafe;
+        self.mouseb_forward = cfg.mouseb_forward;
+        self.vertical_mouse = cfg.novert == 0;
+        self.use_joystick = cfg.use_joystick != 0;
+        self.joyb_fire = cfg.joyb_fire;
+        self.joyb_strafe = cfg.joyb_strafe;
+        self.joyb_speed = cfg.joyb_speed;
+        self.joyb_use = cfg.joyb_use;
+        self.key_capture = None;
+    }
+
+    /// Copy the menu settings mirror back into `DoomConfig` (called when the
+    /// app receives `MenuCommand::SettingsChanged` and at clean shutdown).
+    pub fn write_to_config(&self, cfg: &mut DoomConfig) {
+        cfg.show_messages = i32::from(self.show_messages);
+        cfg.screenblocks = self.screen_size as i32 + 3;
+        cfg.sfx_volume = self.sfx_volume as i32;
+        cfg.music_volume = self.music_volume as i32;
+        cfg.mouse_sensitivity = self.mouse_sensitivity as i32;
+        cfg.usegamma = self.usegamma as i32;
+        cfg.snd_channels = self.snd_channels as i32;
+        cfg.window_mode = self.window_mode;
+        cfg.aspect_ratio = self.aspect_ratio;
+        if self.aspect_ratio == AspectRatio::SystemNative
+            || self.resolution_width == 0
+            || self.resolution_height == 0
+            || !resolution_matches_aspect(
+                self.resolution_width,
+                self.resolution_height,
+                self.aspect_ratio,
+            )
+        {
+            cfg.resolution_width = 0;
+            cfg.resolution_height = 0;
+        } else {
+            cfg.resolution_width = self.resolution_width as i32;
+            cfg.resolution_height = self.resolution_height as i32;
+        }
+        cfg.key_right = self.key_right;
+        cfg.key_left = self.key_left;
+        cfg.key_up = self.key_up;
+        cfg.key_down = self.key_down;
+        cfg.key_strafeleft = self.key_strafeleft;
+        cfg.key_straferight = self.key_straferight;
+        cfg.key_fire = self.key_fire;
+        cfg.key_use = self.key_use;
+        cfg.key_strafe = self.key_strafe;
+        cfg.key_speed = self.key_speed;
+        cfg.use_mouse = i32::from(self.use_mouse);
+        cfg.mouseb_fire = self.mouseb_fire;
+        cfg.mouseb_strafe = self.mouseb_strafe;
+        cfg.mouseb_forward = self.mouseb_forward;
+        cfg.novert = i32::from(!self.vertical_mouse);
+        cfg.use_joystick = i32::from(self.use_joystick);
+        cfg.joyb_fire = self.joyb_fire;
+        cfg.joyb_strafe = self.joyb_strafe;
+        cfg.joyb_speed = self.joyb_speed;
+        cfg.joyb_use = self.joyb_use;
+    }
+
+    /// Update the platform-reported available client area used by the
+    /// Resolution Auto label and choice list (for example after moving to
+    /// another monitor or toggling fullscreen).
+    pub fn set_display_area(&mut self, display_area: (usize, usize)) {
+        self.display_area = display_area;
+    }
+
+    /// Resolutions available for the currently selected aspect-ratio mode
+    /// (excluding the implicit Auto entry).
+    pub fn current_resolution_choices(&self) -> Vec<(usize, usize)> {
+        resolution_choices(self.aspect_ratio, self.display_area.0, self.display_area.1)
+    }
+
+    fn resolution_choice_entries(&self) -> Vec<(usize, usize)> {
+        let mut out = vec![(0usize, 0usize)];
+        out.extend(self.current_resolution_choices());
+        out
+    }
+
+    fn resolution_choice_index(&self) -> usize {
+        let entries = self.resolution_choice_entries();
+        entries
+            .iter()
+            .position(|&(w, h)| {
+                if w == 0 && h == 0 {
+                    self.resolution_width == 0 || self.resolution_height == 0
+                } else {
+                    self.resolution_width == w && self.resolution_height == h
+                }
+            })
+            .unwrap_or(0)
     }
 
     /// App service delivers fresh slot summaries read from disk.
@@ -314,16 +654,6 @@ impl Menu {
         self.pending_hud_message = Some((msg, true));
     }
 
-    fn toggle_detail(&mut self) {
-        self.detail_level ^= 1;
-        let msg = if self.detail_level == 0 {
-            "High detail"
-        } else {
-            "Low detail"
-        };
-        self.pending_hud_message = Some((msg, false));
-    }
-
     #[inline]
     pub fn is_active(&self) -> bool {
         self.active || self.message_text.is_some()
@@ -344,6 +674,7 @@ impl Menu {
     pub fn clear_menus(&mut self) {
         self.active = false;
         self.save_editor = None;
+        self.key_capture = None;
     }
 
     /// App request to show a centered modal message (e.g. a load/save error).
@@ -375,7 +706,11 @@ impl Menu {
             MenuPage::Episode => self.last_on_episode = self.item_on,
             MenuPage::NewGame => self.last_on_newgame = self.item_on,
             MenuPage::Options => self.last_on_options = self.item_on,
+            MenuPage::Display => self.last_on_display = self.item_on,
             MenuPage::Sound => self.last_on_sound = self.item_on,
+            MenuPage::Keyboard => self.last_on_keyboard = self.item_on,
+            MenuPage::Mouse => self.last_on_mouse = self.item_on,
+            MenuPage::Joystick => self.last_on_joystick = self.item_on,
             MenuPage::Load => self.last_on_load = self.item_on,
             MenuPage::Save => self.last_on_save = self.item_on,
             MenuPage::ReadThis1 | MenuPage::ReadThis2 => {}
@@ -384,13 +719,18 @@ impl Menu {
 
     fn setup_next_menu(&mut self, next: MenuPage) {
         self.save_last_on();
+        self.key_capture = None;
         self.page = next;
         self.item_on = match next {
             MenuPage::Main => self.last_on_main,
             MenuPage::Episode => self.last_on_episode,
             MenuPage::NewGame => self.last_on_newgame,
             MenuPage::Options => self.last_on_options,
+            MenuPage::Display => self.last_on_display,
             MenuPage::Sound => self.last_on_sound,
+            MenuPage::Keyboard => self.last_on_keyboard,
+            MenuPage::Mouse => self.last_on_mouse,
+            MenuPage::Joystick => self.last_on_joystick,
             MenuPage::Load => self.last_on_load,
             MenuPage::Save => self.last_on_save,
             MenuPage::ReadThis1 | MenuPage::ReadThis2 => 0,
@@ -422,7 +762,11 @@ impl Menu {
                 }
             }
             MenuPage::Options => Some(MenuPage::Main),
-            MenuPage::Sound => Some(MenuPage::Options),
+            MenuPage::Display
+            | MenuPage::Sound
+            | MenuPage::Keyboard
+            | MenuPage::Mouse
+            | MenuPage::Joystick => Some(MenuPage::Options),
             MenuPage::Load | MenuPage::Save | MenuPage::ReadThis1 => Some(MenuPage::Main),
             MenuPage::ReadThis2 => Some(MenuPage::ReadThis1),
         }
@@ -438,8 +782,12 @@ impl Menu {
                 }
             }
             MenuPage::Episode | MenuPage::NewGame => (48, 63),
-            MenuPage::Options => (60, 37),
-            MenuPage::Sound => (80, 64),
+            MenuPage::Options => (72, 48),
+            MenuPage::Display
+            | MenuPage::Sound
+            | MenuPage::Keyboard
+            | MenuPage::Mouse
+            | MenuPage::Joystick => (36, 44),
             MenuPage::Load | MenuPage::Save => (80, 54),
             MenuPage::ReadThis1 => {
                 if self.mode == GameMode::Commercial {
@@ -492,22 +840,66 @@ impl Menu {
                 MenuItemDef { status: 1, patch: "M_ULTRA", alpha_key: 'u' },
                 MenuItemDef { status: 1, patch: "M_NMARE", alpha_key: 'n' },
             ],
-            MenuPage::Options => vec![
-                MenuItemDef { status: 1, patch: "M_ENDGAM", alpha_key: 'e' },
-                MenuItemDef { status: 1, patch: "M_MESSG", alpha_key: 'm' },
-                MenuItemDef { status: 1, patch: "M_DETAIL", alpha_key: 'g' },
-                MenuItemDef { status: 2, patch: "M_SCRNSZ", alpha_key: 's' },
-                MenuItemDef { status: -1, patch: "", alpha_key: '\0' },
-                MenuItemDef { status: 2, patch: "M_MSENS", alpha_key: 'm' },
-                MenuItemDef { status: -1, patch: "", alpha_key: '\0' },
-                MenuItemDef { status: 1, patch: "M_SVOL", alpha_key: 's' },
-            ],
-            MenuPage::Sound => vec![
-                MenuItemDef { status: 2, patch: "M_SFXVOL", alpha_key: 's' },
-                MenuItemDef { status: -1, patch: "", alpha_key: '\0' },
-                MenuItemDef { status: 2, patch: "M_MUSVOL", alpha_key: 'm' },
-                MenuItemDef { status: -1, patch: "", alpha_key: '\0' },
-            ],
+            MenuPage::Options => OPTIONS_ENTRIES
+                .iter()
+                .map(|e| MenuItemDef {
+                    status: 1,
+                    patch: "",
+                    alpha_key: e.alpha_key,
+                })
+                .collect(),
+            MenuPage::Display => DISPLAY_ENTRIES
+                .iter()
+                .map(|e| {
+                    let status = match e.field {
+                        OptionField::Resolution
+                            if self.aspect_ratio == AspectRatio::SystemNative
+                                || self.window_mode == WindowMode::BorderlessFullscreen =>
+                        {
+                            0
+                        }
+                        OptionField::ScreenSize | OptionField::Gamma => 2,
+                        _ => 1,
+                    };
+                    MenuItemDef {
+                        status,
+                        patch: "",
+                        alpha_key: e.alpha_key,
+                    }
+                })
+                .collect(),
+            MenuPage::Sound => SOUND_ENTRIES
+                .iter()
+                .map(|e| MenuItemDef {
+                    status: 2,
+                    patch: "",
+                    alpha_key: e.alpha_key,
+                })
+                .collect(),
+            MenuPage::Keyboard => KEYBOARD_ENTRIES
+                .iter()
+                .map(|e| MenuItemDef {
+                    status: 1,
+                    patch: "",
+                    alpha_key: e.alpha_key,
+                })
+                .collect(),
+            MenuPage::Mouse => MOUSE_ENTRIES
+                .iter()
+                .map(|e| MenuItemDef {
+                    status: if e.field == OptionField::MouseSensitivity { 2 } else { 1 },
+                    patch: "",
+                    alpha_key: e.alpha_key,
+                })
+                .collect(),
+            MenuPage::Joystick => JOYSTICK_ENTRIES
+                .iter()
+                .map(|e| MenuItemDef {
+                    status: 1,
+                    patch: "",
+                    alpha_key: e.alpha_key,
+                })
+                .collect(),
             MenuPage::Load => (0..SAVE_SLOT_COUNT)
                 .map(|i| MenuItemDef {
                     status: if self.slot_is_loadable(i) { 1 } else { 0 },
@@ -793,6 +1185,25 @@ impl Menu {
             return None;
         }
 
+        // 1b. Active key-binding capture (Keyboard submenu) swallows all keys.
+        if self.key_capture.is_some() {
+            if key == Key::Escape {
+                self.key_capture = None;
+                self.pending_sound = Some(doom_sim::sound::SfxId::Swtchx);
+                return None;
+            }
+            if is_reserved_key(key) {
+                return None;
+            }
+            let Some(code) = platform_key_to_doom_code(key) else {
+                return None;
+            };
+            let field = self.key_capture.take().unwrap();
+            self.set_key_binding(field, code);
+            self.pending_sound = Some(doom_sim::sound::SfxId::Swtchn);
+            return Some(MenuCommand::SettingsChanged);
+        }
+
         // 2. When menu is closed: F-key shortcuts & Escape to open
         if !self.active {
             match key {
@@ -800,14 +1211,18 @@ impl Menu {
                     self.start_control_panel();
                 }
                 Key::Minus => {
-                    self.screen_size = self.screen_size.saturating_sub(1);
-                    self.pending_sound = Some(doom_sim::sound::SfxId::Stnmov);
+                    if self.screen_size > 0 {
+                        self.screen_size -= 1;
+                        self.pending_sound = Some(doom_sim::sound::SfxId::Stnmov);
+                        return Some(MenuCommand::SettingsChanged);
+                    }
                 }
                 Key::Equals => {
                     if self.screen_size < 8 {
                         self.screen_size += 1;
+                        self.pending_sound = Some(doom_sim::sound::SfxId::Stnmov);
+                        return Some(MenuCommand::SettingsChanged);
                     }
-                    self.pending_sound = Some(doom_sim::sound::SfxId::Stnmov);
                 }
                 Key::F1 => {
                     self.start_control_panel();
@@ -835,9 +1250,8 @@ impl Menu {
                     self.start_control_panel();
                     self.setup_next_menu(MenuPage::Sound);
                 }
-                Key::F5 => {
-                    self.toggle_detail();
-                }
+                // F5 detail toggle removed: high graphic detail is always used.
+                Key::F5 => {}
                 Key::F6 => {
                     self.pending_sound = Some(doom_sim::sound::SfxId::Swtchn);
                     return self.quick_save(in_game, in_level, netgame);
@@ -849,6 +1263,7 @@ impl Menu {
                 }
                 Key::F8 => {
                     self.toggle_messages();
+                    return Some(MenuCommand::SettingsChanged);
                 }
                 Key::F9 => {
                     self.pending_sound = Some(doom_sim::sound::SfxId::Swtchn);
@@ -867,6 +1282,7 @@ impl Menu {
                         _ => "Gamma correction level 4",
                     };
                     self.pending_hud_message = Some((msg, true));
+                    return Some(MenuCommand::SettingsChanged);
                 }
                 _ => {}
             }
@@ -908,24 +1324,37 @@ impl Menu {
                 self.pending_sound = Some(doom_sim::sound::SfxId::Pstop);
             }
             Key::Left => {
-                if items[self.item_on].status == 2 {
-                    self.adjust_slider(0);
-                    self.pending_sound = Some(doom_sim::sound::SfxId::Stnmov);
+                if items[self.item_on].status >= 1 {
+                    if let Some(field) = self.current_option_field() {
+                        if self.adjust_option(field, 0) {
+                            self.pending_sound = Some(doom_sim::sound::SfxId::Stnmov);
+                            return Some(MenuCommand::SettingsChanged);
+                        }
+                    }
                 }
             }
             Key::Right => {
-                if items[self.item_on].status == 2 {
-                    self.adjust_slider(1);
-                    self.pending_sound = Some(doom_sim::sound::SfxId::Stnmov);
+                if items[self.item_on].status >= 1 {
+                    if let Some(field) = self.current_option_field() {
+                        if self.adjust_option(field, 1) {
+                            self.pending_sound = Some(doom_sim::sound::SfxId::Stnmov);
+                            return Some(MenuCommand::SettingsChanged);
+                        }
+                    }
                 }
             }
             Key::Enter => {
-                if items[self.item_on].status == 2 {
-                    self.adjust_slider(1);
-                    self.pending_sound = Some(doom_sim::sound::SfxId::Stnmov);
-                } else if items[self.item_on].status == 1 {
-                    self.pending_sound = Some(doom_sim::sound::SfxId::Pistol);
-                    return self.activate_item(in_game, in_level, netgame, gametic);
+                if items[self.item_on].status >= 1 {
+                    if self.current_option_field().is_some() {
+                        return self.activate_option(in_game);
+                    }
+                    if items[self.item_on].status == 2 {
+                        // Legacy slider page (none currently) keeps its old behavior.
+                        self.pending_sound = Some(doom_sim::sound::SfxId::Stnmov);
+                    } else {
+                        self.pending_sound = Some(doom_sim::sound::SfxId::Pistol);
+                        return self.activate_item(in_game, in_level, netgame, gametic);
+                    }
                 }
             }
             Key::Escape => {
@@ -958,38 +1387,306 @@ impl Menu {
         None
     }
 
-    fn adjust_slider(&mut self, dir: u8) {
-        match (self.page, self.item_on) {
-            (MenuPage::Options, 3) => {
-                if dir == 0 {
-                    self.screen_size = self.screen_size.saturating_sub(1);
-                } else if self.screen_size < 8 {
-                    self.screen_size += 1;
-                }
-            }
-            (MenuPage::Options, 5) => {
-                if dir == 0 {
-                    self.mouse_sensitivity = self.mouse_sensitivity.saturating_sub(1);
-                } else if self.mouse_sensitivity < 9 {
-                    self.mouse_sensitivity += 1;
-                }
-            }
-            (MenuPage::Sound, 0) => {
-                if dir == 0 {
-                    self.sfx_volume = self.sfx_volume.saturating_sub(1);
-                } else if self.sfx_volume < 15 {
-                    self.sfx_volume += 1;
-                }
-                self.pending_sound = Some(doom_sim::sound::SfxId::Stnmov);
-            }
-            (MenuPage::Sound, 2) => {
-                if dir == 0 {
-                    self.music_volume = self.music_volume.saturating_sub(1);
-                } else if self.music_volume < 15 {
-                    self.music_volume += 1;
-                }
-            }
+    fn current_option_field(&self) -> Option<OptionField> {
+        option_entries(self.page)?
+            .get(self.item_on)
+            .map(|e| e.field)
+    }
+
+    fn set_key_binding(&mut self, field: OptionField, code: i32) {
+        match field {
+            OptionField::KeyUp => self.key_up = code,
+            OptionField::KeyDown => self.key_down = code,
+            OptionField::KeyLeft => self.key_left = code,
+            OptionField::KeyRight => self.key_right = code,
+            OptionField::KeyStrafeLeft => self.key_strafeleft = code,
+            OptionField::KeyStrafeRight => self.key_straferight = code,
+            OptionField::KeyFire => self.key_fire = code,
+            OptionField::KeyUse => self.key_use = code,
+            OptionField::KeyStrafe => self.key_strafe = code,
+            OptionField::KeySpeed => self.key_speed = code,
             _ => {}
+        }
+    }
+
+    fn option_value(&self, field: OptionField) -> String {
+        match field {
+            OptionField::WindowMode => match self.window_mode {
+                WindowMode::Windowed => "Windowed".to_string(),
+                WindowMode::BorderlessFullscreen => "Fullscreen".to_string(),
+            },
+            OptionField::AspectRatio => self.aspect_ratio.label().to_string(),
+            OptionField::Resolution => {
+                if self.aspect_ratio == AspectRatio::SystemNative {
+                    "N/A".to_string()
+                } else if self.window_mode == WindowMode::BorderlessFullscreen {
+                    "WINDOWED ONLY".to_string()
+                } else if self.resolution_width == 0 || self.resolution_height == 0 {
+                    let (w, h) = resolve_window_size(
+                        self.aspect_ratio,
+                        0,
+                        0,
+                        self.display_area.0,
+                        self.display_area.1,
+                    );
+                    format!("AUTO ({}X{})", w, h)
+                } else {
+                    format!("{}X{}", self.resolution_width, self.resolution_height)
+                }
+            }
+            OptionField::ScreenSize => format!("{}", self.screen_size),
+            OptionField::Gamma => format!("{}", self.usegamma),
+            OptionField::Messages => if self.show_messages { "ON" } else { "OFF" }.to_string(),
+            OptionField::SfxVolume => format!("{}", self.sfx_volume),
+            OptionField::MusicVolume => format!("{}", self.music_volume),
+            OptionField::SoundChannels => format!("{}", self.snd_channels),
+            OptionField::KeyUp => doom_key_name(self.key_up),
+            OptionField::KeyDown => doom_key_name(self.key_down),
+            OptionField::KeyLeft => doom_key_name(self.key_left),
+            OptionField::KeyRight => doom_key_name(self.key_right),
+            OptionField::KeyStrafeLeft => doom_key_name(self.key_strafeleft),
+            OptionField::KeyStrafeRight => doom_key_name(self.key_straferight),
+            OptionField::KeyFire => doom_key_name(self.key_fire),
+            OptionField::KeyUse => doom_key_name(self.key_use),
+            OptionField::KeyStrafe => doom_key_name(self.key_strafe),
+            OptionField::KeySpeed => doom_key_name(self.key_speed),
+            OptionField::UseMouse => if self.use_mouse { "ON" } else { "OFF" }.to_string(),
+            OptionField::MouseSensitivity => format!("{}", self.mouse_sensitivity),
+            OptionField::MouseFire => mouse_button_name(self.mouseb_fire),
+            OptionField::MouseStrafe => mouse_button_name(self.mouseb_strafe),
+            OptionField::MouseForward => mouse_button_name(self.mouseb_forward),
+            OptionField::VerticalMouse => {
+                if self.vertical_mouse { "ON" } else { "OFF" }.to_string()
+            }
+            OptionField::UseJoystick => if self.use_joystick { "ON" } else { "OFF" }.to_string(),
+            OptionField::JoyFire => joystick_button_name(self.joyb_fire),
+            OptionField::JoyStrafe => joystick_button_name(self.joyb_strafe),
+            OptionField::JoySpeed => joystick_button_name(self.joyb_speed),
+            OptionField::JoyUse => joystick_button_name(self.joyb_use),
+            OptionField::OpenDisplay
+            | OptionField::OpenSound
+            | OptionField::OpenKeyboard
+            | OptionField::OpenMouse
+            | OptionField::OpenJoystick
+            | OptionField::EndGame => String::new(),
+        }
+    }
+
+    fn step_u8(value: &mut u8, min: u8, max: u8, dir: u8) -> bool {
+        let next = if dir == 0 {
+            value.saturating_sub(1).max(min)
+        } else {
+            value.saturating_add(1).min(max)
+        };
+        let changed = next != *value;
+        *value = next;
+        changed
+    }
+
+    fn step_i32(value: &mut i32, min: i32, max: i32, dir: u8) -> bool {
+        let next = if dir == 0 {
+            (*value - 1).max(min)
+        } else {
+            (*value + 1).min(max)
+        };
+        let changed = next != *value;
+        *value = next;
+        changed
+    }
+
+    fn adjust_option(&mut self, field: OptionField, dir: u8) -> bool {
+        match field {
+            OptionField::WindowMode => {
+                let next = match self.window_mode {
+                    WindowMode::Windowed => WindowMode::BorderlessFullscreen,
+                    WindowMode::BorderlessFullscreen => WindowMode::Windowed,
+                };
+                let changed = next != self.window_mode;
+                self.window_mode = next;
+                changed
+            }
+            OptionField::AspectRatio => {
+                let current = self.aspect_ratio.as_i32();
+                let next = if dir == 0 {
+                    (current + 2) % 3
+                } else {
+                    (current + 1) % 3
+                };
+                let next = AspectRatio::from_i32(next);
+                if next == self.aspect_ratio {
+                    return false;
+                }
+                self.aspect_ratio = next;
+                if next == AspectRatio::SystemNative {
+                    self.resolution_width = 0;
+                    self.resolution_height = 0;
+                } else if !resolution_matches_aspect(
+                    self.resolution_width,
+                    self.resolution_height,
+                    next,
+                ) {
+                    self.resolution_width = 0;
+                    self.resolution_height = 0;
+                }
+                true
+            }
+            OptionField::Resolution => {
+                if self.aspect_ratio == AspectRatio::SystemNative
+                    || self.window_mode == WindowMode::BorderlessFullscreen
+                {
+                    return false;
+                }
+                let entries = self.resolution_choice_entries();
+                if entries.is_empty() {
+                    return false;
+                }
+                let current = self.resolution_choice_index();
+                let next = if dir == 0 {
+                    (current + entries.len() - 1) % entries.len()
+                } else {
+                    (current + 1) % entries.len()
+                };
+                if next == current {
+                    return false;
+                }
+                let (w, h) = entries[next];
+                self.resolution_width = w;
+                self.resolution_height = h;
+                true
+            }
+            OptionField::ScreenSize => {
+                Self::step_u8(&mut self.screen_size, 0, 8, dir)
+            }
+            OptionField::Gamma => {
+                let min = 0;
+                let max = (super::NUM_GAMMA_LEVELS - 1) as usize;
+                let next = if dir == 0 {
+                    self.usegamma.saturating_sub(1).max(min)
+                } else {
+                    (self.usegamma + 1).min(max)
+                };
+                let changed = next != self.usegamma;
+                self.usegamma = next;
+                changed
+            }
+            OptionField::Messages => {
+                self.toggle_messages();
+                true
+            }
+            OptionField::SfxVolume => {
+                let changed = Self::step_u8(&mut self.sfx_volume, 0, 15, dir);
+                if changed {
+                    self.pending_sound = Some(doom_sim::sound::SfxId::Stnmov);
+                }
+                changed
+            }
+            OptionField::MusicVolume => Self::step_u8(&mut self.music_volume, 0, 15, dir),
+            OptionField::SoundChannels => Self::step_u8(&mut self.snd_channels, 1, 8, dir),
+            OptionField::UseMouse => {
+                self.use_mouse = !self.use_mouse;
+                true
+            }
+            OptionField::MouseSensitivity => {
+                Self::step_u8(&mut self.mouse_sensitivity, 0, 9, dir)
+            }
+            OptionField::MouseFire => Self::step_i32(&mut self.mouseb_fire, -1, 2, dir),
+            OptionField::MouseStrafe => Self::step_i32(&mut self.mouseb_strafe, -1, 2, dir),
+            OptionField::MouseForward => Self::step_i32(&mut self.mouseb_forward, -1, 2, dir),
+            OptionField::VerticalMouse => {
+                self.vertical_mouse = !self.vertical_mouse;
+                true
+            }
+            OptionField::UseJoystick => {
+                self.use_joystick = !self.use_joystick;
+                true
+            }
+            OptionField::JoyFire | OptionField::JoyStrafe | OptionField::JoyUse => {
+                let field_val = match field {
+                    OptionField::JoyFire => &mut self.joyb_fire,
+                    OptionField::JoyStrafe => &mut self.joyb_strafe,
+                    OptionField::JoyUse => &mut self.joyb_use,
+                    _ => unreachable!(),
+                };
+                Self::step_i32(field_val, -1, 15, dir)
+            }
+            OptionField::JoySpeed => Self::step_i32(&mut self.joyb_speed, -1, 29, dir),
+            OptionField::OpenDisplay
+            | OptionField::OpenSound
+            | OptionField::OpenKeyboard
+            | OptionField::OpenMouse
+            | OptionField::OpenJoystick
+            | OptionField::EndGame
+            | OptionField::KeyUp
+            | OptionField::KeyDown
+            | OptionField::KeyLeft
+            | OptionField::KeyRight
+            | OptionField::KeyStrafeLeft
+            | OptionField::KeyStrafeRight
+            | OptionField::KeyFire
+            | OptionField::KeyUse
+            | OptionField::KeyStrafe
+            | OptionField::KeySpeed => false,
+        }
+    }
+
+    fn activate_option(&mut self, in_game: bool) -> Option<MenuCommand> {
+        let field = self.current_option_field()?;
+        match field {
+            OptionField::OpenDisplay => {
+                self.setup_next_menu(MenuPage::Display);
+                self.pending_sound = Some(doom_sim::sound::SfxId::Pistol);
+                None
+            }
+            OptionField::OpenSound => {
+                self.setup_next_menu(MenuPage::Sound);
+                self.pending_sound = Some(doom_sim::sound::SfxId::Pistol);
+                None
+            }
+            OptionField::OpenKeyboard => {
+                self.setup_next_menu(MenuPage::Keyboard);
+                self.pending_sound = Some(doom_sim::sound::SfxId::Pistol);
+                None
+            }
+            OptionField::OpenMouse => {
+                self.setup_next_menu(MenuPage::Mouse);
+                self.pending_sound = Some(doom_sim::sound::SfxId::Pistol);
+                None
+            }
+            OptionField::OpenJoystick => {
+                self.setup_next_menu(MenuPage::Joystick);
+                self.pending_sound = Some(doom_sim::sound::SfxId::Pistol);
+                None
+            }
+            OptionField::EndGame => {
+                if in_game {
+                    self.start_message(ENDGAME_MSG.to_string(), PromptAction::EndGame, true);
+                } else {
+                    self.pending_sound = Some(doom_sim::sound::SfxId::Oof);
+                }
+                None
+            }
+            OptionField::KeyUp
+            | OptionField::KeyDown
+            | OptionField::KeyLeft
+            | OptionField::KeyRight
+            | OptionField::KeyStrafeLeft
+            | OptionField::KeyStrafeRight
+            | OptionField::KeyFire
+            | OptionField::KeyUse
+            | OptionField::KeyStrafe
+            | OptionField::KeySpeed => {
+                self.key_capture = Some(field);
+                self.pending_sound = Some(doom_sim::sound::SfxId::Swtchn);
+                None
+            }
+            _ => {
+                if self.adjust_option(field, 1) {
+                    self.pending_sound = Some(doom_sim::sound::SfxId::Stnmov);
+                    Some(MenuCommand::SettingsChanged)
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -1062,17 +1759,13 @@ impl Menu {
                     });
                 }
             }
-            MenuPage::Options => match self.item_on {
-                0 => {
-                    if in_game {
-                        self.start_message(ENDGAME_MSG.to_string(), PromptAction::EndGame, true);
-                    }
-                }
-                1 => self.toggle_messages(),
-                2 => self.toggle_detail(),
-                7 => self.setup_next_menu(MenuPage::Sound),
-                _ => {}
-            },
+            // Options submenus dispatch through `activate_option`.
+            MenuPage::Options
+            | MenuPage::Display
+            | MenuPage::Sound
+            | MenuPage::Keyboard
+            | MenuPage::Mouse
+            | MenuPage::Joystick => {}
             MenuPage::ReadThis1 => {
                 if self.mode == GameMode::Commercial {
                     self.setup_next_menu(MenuPage::Main);
@@ -1097,17 +1790,16 @@ impl Menu {
                     self.begin_save_edit(slot);
                 }
             }
-            MenuPage::Sound => {}
         }
         None
     }
 
     /// Draw `TITLEPIC` for `GameState::DemoScreen`.
     pub fn draw_title(&self, fb: &mut Framebuffer, pal_u32: &[u32; 256]) {
+        // Title is a 4:3 screen: clear the full target so bars stay black.
+        fb.clear(pal_u32, 0);
         if let Some(p) = self.patches.get("TITLEPIC") {
             fb.draw_patch(pal_u32, 0, 0, p);
-        } else {
-            fb.clear(pal_u32, 0);
         }
     }
 
@@ -1115,6 +1807,46 @@ impl Menu {
         if let Some(p) = self.patches.get(name) {
             fb.draw_patch(pal_u32, x, y, p);
         }
+    }
+
+    /// Common left-aligned control column for all rows of the current menu,
+    /// determined by that menu's longest label.
+    fn option_control_x(&self, ox: i32, entries: &[OptionEntry]) -> i32 {
+        let longest = entries
+            .iter()
+            .map(|e| self.string_width(e.label))
+            .max()
+            .unwrap_or(0);
+        ox + longest + OPTION_CONTROL_GAP
+    }
+
+    /// Shared slider length (in `M_THERMM` cells) for every slider in a menu,
+    /// sized to fit the left-aligned control column inside the right margin.
+    fn page_slider_cells(&self, control_x: i32) -> i32 {
+        let avail = VIRTUAL_WIDTH as i32 - OPTION_RIGHT_MARGIN - control_x;
+        ((avail - 16) / 8).clamp(1, MAX_SLIDER_CELLS)
+    }
+
+    /// Slider fields render as Vanilla thermometer bars instead of plain text.
+    /// All sliders in the same menu use the same `cells` length; the value is
+    /// normalized onto the 0..=(cells - 1) thermometer dot range.
+    fn slider_thermo(&self, field: OptionField, cells: i32) -> Option<(i32, i32)> {
+        let (value, max) = match field {
+            OptionField::ScreenSize => (self.screen_size as i32, 8),
+            OptionField::Gamma => (self.usegamma as i32, 4),
+            OptionField::SfxVolume => (self.sfx_volume as i32, 15),
+            OptionField::MusicVolume => (self.music_volume as i32, 15),
+            OptionField::SoundChannels => (self.snd_channels.saturating_sub(1) as i32, 7),
+            OptionField::MouseSensitivity => (self.mouse_sensitivity as i32, 9),
+            _ => return None,
+        };
+        let cells = cells.max(1);
+        let dot = if max <= 0 {
+            0
+        } else {
+            ((value.clamp(0, max) * (cells - 1) + max / 2) / max).clamp(0, cells - 1)
+        };
+        Some((cells, dot))
     }
 
     fn draw_thermo(
@@ -1135,6 +1867,18 @@ impl Menu {
         }
         self.draw_patch(fb, pal_u32, xx, y, "M_THERMR");
         self.draw_patch(fb, pal_u32, (x + 8) + dot * 8, y, "M_THERMO");
+    }
+
+    fn is_slider_field(field: OptionField) -> bool {
+        matches!(
+            field,
+            OptionField::ScreenSize
+                | OptionField::Gamma
+                | OptionField::SfxVolume
+                | OptionField::MusicVolume
+                | OptionField::SoundChannels
+                | OptionField::MouseSensitivity
+        )
     }
 
     fn draw_save_load_border(
@@ -1251,53 +1995,15 @@ impl Menu {
             }
             MenuPage::Options => {
                 self.draw_patch(fb, pal_u32, 108, 15, "M_OPTTTL");
-                let detail_patch = if self.detail_level == 0 {
-                    "M_GDHIGH"
-                } else {
-                    "M_GDLOW"
-                };
-                self.draw_patch(fb, pal_u32, ox + 175, oy + LINE_HEIGHT * 2, detail_patch);
-                let msg_patch = if self.show_messages {
-                    "M_MSGON"
-                } else {
-                    "M_MSGOFF"
-                };
-                self.draw_patch(fb, pal_u32, ox + 120, oy + LINE_HEIGHT * 1, msg_patch);
-                self.draw_thermo(
-                    fb,
-                    pal_u32,
-                    ox,
-                    oy + LINE_HEIGHT * 4,
-                    9,
-                    self.screen_size as i32,
-                );
-                self.draw_thermo(
-                    fb,
-                    pal_u32,
-                    ox,
-                    oy + LINE_HEIGHT * 6,
-                    10,
-                    self.mouse_sensitivity as i32,
-                );
             }
-            MenuPage::Sound => {
-                self.draw_patch(fb, pal_u32, 60, 38, "M_SVOL");
-                self.draw_thermo(
-                    fb,
-                    pal_u32,
-                    ox,
-                    oy + LINE_HEIGHT * 1,
-                    16,
-                    self.sfx_volume as i32,
-                );
-                self.draw_thermo(
-                    fb,
-                    pal_u32,
-                    ox,
-                    oy + LINE_HEIGHT * 3,
-                    16,
-                    self.music_volume as i32,
-                );
+            MenuPage::Display
+            | MenuPage::Sound
+            | MenuPage::Keyboard
+            | MenuPage::Mouse
+            | MenuPage::Joystick => {
+                let title = option_page_title(self.page);
+                let x = 160 - self.string_width(title) / 2;
+                self.write_text(fb, pal_u32, x, OPTION_HEADER_Y, title);
             }
             MenuPage::Load => {
                 self.draw_patch(fb, pal_u32, 72, 28, "M_LOADG");
@@ -1336,14 +2042,43 @@ impl Menu {
             }
         }
 
-        // 3. Menu item patches
+        // 3. Menu items (Vanilla image patches or text Options rows)
         let items = self.page_items();
+        let entries = option_entries(self.page);
+        let text_options = entries.is_some();
+        let row_height = if text_options { OPTION_ROW_HEIGHT } else { LINE_HEIGHT };
+        let control_x = entries
+            .map(|e| self.option_control_x(ox, e))
+            .unwrap_or(ox);
+        let slider_cells = self.page_slider_cells(control_x);
         let mut y = oy;
-        for item in &items {
-            if !item.patch.is_empty() {
+        for (i, item) in items.iter().enumerate() {
+            if let Some(entry) = entries.and_then(|e| e.get(i)) {
+                self.write_text(fb, pal_u32, ox, y, entry.label);
+                if Self::is_slider_field(entry.field) {
+                    if let Some((width, dot)) = self.slider_thermo(entry.field, slider_cells) {
+                        self.draw_thermo(fb, pal_u32, control_x, y, width, dot);
+                    }
+                } else {
+                    let value = if item.status == 0 && entry.field == OptionField::Resolution {
+                        if self.aspect_ratio == AspectRatio::SystemNative {
+                            "DISABLED".to_string()
+                        } else {
+                            self.option_value(OptionField::Resolution)
+                        }
+                    } else {
+                        self.option_value(entry.field)
+                    };
+                    if !value.is_empty() {
+                        // Left-align every control in the menu-wide column
+                        // computed from the longest label.
+                        self.write_text(fb, pal_u32, control_x, y, &value);
+                    }
+                }
+            } else if !item.patch.is_empty() {
                 self.draw_patch(fb, pal_u32, ox, y, item.patch);
             }
-            y += LINE_HEIGHT;
+            y += row_height;
         }
 
         // 4. Animated skull cursor
@@ -1356,7 +2091,7 @@ impl Menu {
             fb,
             pal_u32,
             ox + SKULL_X_OFF,
-            oy - 5 + (self.item_on as i32) * LINE_HEIGHT,
+            oy - 5 + (self.item_on as i32) * row_height,
             skull,
         );
     }
@@ -1658,5 +2393,631 @@ mod tests {
             .message_text
             .as_ref()
             .is_some_and(|m| m.contains("can't quickload during a netgame")));
+    }
+
+    fn open_options(menu: &mut Menu) {
+        assert!(menu.handle_key(Key::Escape, true, true, false, 0).is_none());
+        assert_eq!(menu.page, MenuPage::Main);
+        assert!(menu.handle_key(Key::Down, true, true, false, 0).is_none());
+        assert_eq!(menu.item_on, 1);
+        assert!(menu.handle_key(Key::Enter, true, true, false, 0).is_none());
+        assert_eq!(menu.page, MenuPage::Options);
+    }
+
+    fn open_submenu(menu: &mut Menu, option_index: usize) {
+        open_options(menu);
+        for _ in 0..option_index {
+            assert!(menu.handle_key(Key::Down, true, true, false, 0).is_none());
+        }
+        assert_eq!(menu.item_on, option_index);
+        assert!(menu.handle_key(Key::Enter, true, true, false, 0).is_none());
+    }
+
+    fn labels_for(page: MenuPage) -> Vec<&'static str> {
+        option_entries(page)
+            .unwrap()
+            .iter()
+            .map(|e| e.label)
+            .collect()
+    }
+
+    fn display_index(field: OptionField) -> usize {
+        DISPLAY_ENTRIES
+            .iter()
+            .position(|e| e.field == field)
+            .unwrap()
+    }
+
+    #[test]
+    fn options_menu_navigation_across_all_six_submenus() {
+        let expected = [
+            (
+                MenuPage::Display,
+                vec![
+                    "Window Mode",
+                    "Aspect Ratio",
+                    "Resolution",
+                    "Screen Size",
+                    "Gamma Correction",
+                    "Messages",
+                ],
+            ),
+            (
+                MenuPage::Sound,
+                vec!["Sound Volume", "Music Volume", "Sound Channels"],
+            ),
+            (
+                MenuPage::Keyboard,
+                vec![
+                    "Move Forward",
+                    "Move Backward",
+                    "Turn Left",
+                    "Turn Right",
+                    "Strafe Left",
+                    "Strafe Right",
+                    "Fire",
+                    "Use",
+                    "Strafe On",
+                    "Speed (Run)",
+                ],
+            ),
+            (
+                MenuPage::Mouse,
+                vec![
+                    "Enable Mouse",
+                    "Mouse Sensitivity",
+                    "Fire",
+                    "Strafe",
+                    "Forward",
+                    "Vertical Mouse Movement",
+                ],
+            ),
+            (
+                MenuPage::Joystick,
+                vec![
+                    "Enable Joystick",
+                    "Fire Button",
+                    "Strafe Button",
+                    "Speed Button",
+                    "Use Button",
+                ],
+            ),
+        ];
+        for (index, (page, labels)) in expected.iter().enumerate() {
+            let mut menu = test_menu();
+            open_options(&mut menu);
+            assert_eq!(
+                labels_for(MenuPage::Options),
+                vec!["Display", "Sound", "Keyboard", "Mouse", "Joystick", "End Game"]
+            );
+            for _ in 0..index {
+                assert!(menu.handle_key(Key::Down, true, true, false, 0).is_none());
+            }
+            let cmd = menu.handle_key(Key::Enter, true, true, false, 0);
+            assert!(cmd.is_none(), "submenu open should not emit settings command");
+            assert_eq!(menu.page, *page);
+            assert_eq!(labels_for(menu.page), *labels);
+
+            // Down through every selectable row then Backspace returns to Options.
+            let count = menu.page_items().len();
+            for _ in 0..count {
+                assert!(menu.handle_key(Key::Down, true, true, false, 0).is_none());
+            }
+            assert_eq!(menu.item_on, 0);
+            assert!(menu.handle_key(Key::Backspace, true, true, false, 0).is_none());
+            assert_eq!(menu.page, MenuPage::Options);
+        }
+
+        // End Game is the sixth option and prompts for confirmation in game.
+        let mut menu = test_menu();
+        open_options(&mut menu);
+        for _ in 0..5 {
+            assert!(menu.handle_key(Key::Down, true, true, false, 0).is_none());
+        }
+        assert_eq!(menu.item_on, 5);
+        assert!(menu.handle_key(Key::Enter, true, true, false, 0).is_none());
+        assert!(menu
+            .message_text
+            .as_ref()
+            .is_some_and(|m| m.contains("end the game")));
+    }
+
+    #[test]
+    fn settings_sync_and_write_config_defaults_and_overrides() {
+        let mut menu = test_menu();
+        let defaults = DoomConfig::default();
+        menu.sync_from_config(&defaults, (1920, 1080));
+        assert!(menu.show_messages);
+        assert_eq!(menu.screen_size, 6); // screenblocks 9 -> 6
+        assert_eq!(menu.snd_channels, 8);
+        assert_eq!(menu.mouse_sensitivity, 5);
+        assert_eq!(menu.usegamma, 0);
+        assert_eq!(menu.window_mode, WindowMode::Windowed);
+        assert_eq!(menu.aspect_ratio, AspectRatio::Ratio4x3);
+        assert_eq!((menu.resolution_width, menu.resolution_height), (0, 0));
+        assert_eq!(menu.key_up, b'w' as i32);
+        assert_eq!(menu.key_down, b's' as i32);
+        assert_eq!(menu.key_strafeleft, b'a' as i32);
+        assert_eq!(menu.key_straferight, b'd' as i32);
+        assert!(menu.use_mouse);
+        assert!(!menu.vertical_mouse); // vertical mouse movement off by default
+        assert!(!menu.use_joystick);
+        assert_eq!(menu.joyb_fire, 0);
+        assert_eq!(menu.joyb_strafe, 1);
+        assert_eq!(menu.joyb_speed, 2);
+        assert_eq!(menu.joyb_use, 3);
+
+        let mut cfg = DoomConfig::default();
+        cfg.show_messages = 0;
+        cfg.screenblocks = 11;
+        cfg.sfx_volume = 3;
+        cfg.music_volume = 4;
+        cfg.mouse_sensitivity = 7;
+        cfg.usegamma = 4;
+        cfg.snd_channels = 5;
+        cfg.window_mode = WindowMode::BorderlessFullscreen;
+        cfg.aspect_ratio = AspectRatio::Ratio16x9;
+        cfg.resolution_width = 1280;
+        cfg.resolution_height = 720;
+        cfg.key_up = b'z' as i32;
+        cfg.key_down = b'x' as i32;
+        cfg.key_left = b'q' as i32;
+        cfg.key_right = b'e' as i32;
+        cfg.key_strafeleft = b'1' as i32;
+        cfg.key_straferight = b'2' as i32;
+        cfg.key_fire = b'f' as i32;
+        cfg.key_use = b'u' as i32;
+        cfg.key_strafe = b'r' as i32;
+        cfg.key_speed = b's' as i32;
+        cfg.use_mouse = 0;
+        cfg.mouseb_fire = 2;
+        cfg.mouseb_strafe = 0;
+        cfg.mouseb_forward = -1;
+        cfg.novert = 0;
+        cfg.use_joystick = 1;
+        cfg.joyb_fire = 15;
+        cfg.joyb_strafe = 14;
+        cfg.joyb_speed = 29;
+        cfg.joyb_use = 13;
+        menu.sync_from_config(&cfg, (1920, 1080));
+        assert!(!menu.show_messages);
+        assert_eq!(menu.screen_size, 8);
+        assert_eq!(menu.sfx_volume, 3);
+        assert_eq!(menu.music_volume, 4);
+        assert_eq!(menu.mouse_sensitivity, 7);
+        assert_eq!(menu.usegamma, 4);
+        assert_eq!(menu.snd_channels, 5);
+        assert_eq!(menu.window_mode, WindowMode::BorderlessFullscreen);
+        assert_eq!(menu.aspect_ratio, AspectRatio::Ratio16x9);
+        assert_eq!((menu.resolution_width, menu.resolution_height), (1280, 720));
+        assert!(!menu.use_mouse);
+        assert_eq!(menu.mouseb_fire, 2);
+        assert_eq!(menu.mouseb_strafe, 0);
+        assert_eq!(menu.mouseb_forward, -1);
+        assert!(menu.vertical_mouse);
+        assert!(menu.use_joystick);
+        assert_eq!(menu.joyb_fire, 15);
+        assert_eq!(menu.joyb_strafe, 14);
+        assert_eq!(menu.joyb_speed, 29);
+        assert_eq!(menu.joyb_use, 13);
+
+        let mut written = DoomConfig::default();
+        menu.write_to_config(&mut written);
+        assert_eq!(written, cfg);
+    }
+
+    #[test]
+    fn display_aspect_resolution_and_removed_options() {
+        let mut menu = test_menu();
+        menu.sync_from_config(&DoomConfig::default(), (1920, 1080));
+        open_submenu(&mut menu, 0);
+        assert_eq!(menu.page, MenuPage::Display);
+        let window_index = display_index(OptionField::WindowMode);
+        let aspect_index = display_index(OptionField::AspectRatio);
+        let res_index = display_index(OptionField::Resolution);
+        let screen_index = display_index(OptionField::ScreenSize);
+        assert_eq!(menu.item_on, window_index);
+
+        // Window Mode cycles Windowed -> Fullscreen -> Windowed; Resolution is
+        // disabled and labelled windowed-only while fullscreen.
+        assert_eq!(menu.option_value(OptionField::WindowMode), "Windowed");
+        assert_eq!(
+            menu.handle_key(Key::Right, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert_eq!(menu.window_mode, WindowMode::BorderlessFullscreen);
+        assert_eq!(menu.option_value(OptionField::WindowMode), "Fullscreen");
+        assert_eq!(menu.page_items()[res_index].status, 0);
+        assert_eq!(menu.option_value(OptionField::Resolution), "WINDOWED ONLY");
+        menu.item_on = res_index;
+        assert_eq!(menu.handle_key(Key::Right, true, true, false, 0), None);
+        menu.item_on = window_index;
+        assert_eq!(
+            menu.handle_key(Key::Left, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert_eq!(menu.window_mode, WindowMode::Windowed);
+        assert_eq!(menu.page_items()[res_index].status, 1);
+
+        // Aspect Ratio cycles 4:3 -> 16:9 -> System Native -> 4:3.
+        menu.item_on = aspect_index;
+        assert_eq!(
+            menu.handle_key(Key::Right, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert_eq!(menu.aspect_ratio, AspectRatio::Ratio16x9);
+        assert_eq!(menu.option_value(OptionField::AspectRatio), "16:9");
+
+        // Resolution is enabled for 16:9 and cycles Auto -> largest fit.
+        menu.item_on = res_index;
+        assert_eq!(menu.page_items()[res_index].status, 1);
+        assert_eq!(
+            menu.handle_key(Key::Right, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert_eq!((menu.resolution_width, menu.resolution_height), (1920, 1080));
+
+        // Switching to System Native resets resolution and disables the row.
+        menu.item_on = aspect_index;
+        assert_eq!(
+            menu.handle_key(Key::Right, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert_eq!(menu.aspect_ratio, AspectRatio::SystemNative);
+        assert_eq!((menu.resolution_width, menu.resolution_height), (0, 0));
+        assert_eq!(menu.page_items()[res_index].status, 0);
+        assert_eq!(menu.option_value(OptionField::Resolution), "N/A");
+        menu.item_on = res_index;
+        assert_eq!(
+            menu.handle_key(Key::Right, true, true, false, 0),
+            None
+        );
+        // Disabled Resolution is skipped by navigation.
+        menu.item_on = aspect_index;
+        assert!(menu.handle_key(Key::Down, true, true, false, 0).is_none());
+        assert_eq!(menu.item_on, screen_index);
+
+        // Gamma slider clamped to 0..4.
+        let gamma_index = display_index(OptionField::Gamma);
+        menu.item_on = gamma_index;
+        menu.usegamma = 4;
+        assert_eq!(menu.handle_key(Key::Right, true, true, false, 0), None);
+        assert_eq!(
+            menu.handle_key(Key::Left, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert_eq!(menu.usegamma, 3);
+
+        // Messages toggle.
+        let msg_index = display_index(OptionField::Messages);
+        menu.item_on = msg_index;
+        assert!(menu.show_messages);
+        assert_eq!(
+            menu.handle_key(Key::Enter, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert!(!menu.show_messages);
+
+        // Removed options are not present anywhere in the Options hierarchy.
+        for page in [
+            MenuPage::Options,
+            MenuPage::Display,
+            MenuPage::Sound,
+            MenuPage::Keyboard,
+            MenuPage::Mouse,
+            MenuPage::Joystick,
+        ] {
+            for label in labels_for(page) {
+                assert!(!label.contains("Detail"), "removed Detail option on {:?}", page);
+                assert!(!label.contains("Graphic"), "removed Graphic option on {:?}", page);
+                assert!(!label.contains("Chat"), "removed Chat Macros on {:?}", page);
+            }
+        }
+        // F5 detail toggle removed.
+        let mut closed = test_menu();
+        assert_eq!(closed.handle_key(Key::F5, true, true, false, 0), None);
+        assert!(closed.take_hud_message().is_none());
+    }
+
+    #[test]
+    fn display_resolution_labels_report_presentation_target_by_aspect() {
+        let mut menu = test_menu();
+        let mut cfg = DoomConfig::default();
+        menu.sync_from_config(&cfg, (1920, 1080));
+        // 4:3 Auto picks the largest exact 4:3 presentation target.
+        assert_eq!(
+            menu.option_value(OptionField::Resolution),
+            "AUTO (1440X1080)"
+        );
+        assert!(menu.current_resolution_choices().contains(&(1440, 1080)));
+
+        // 16:9 Auto picks the largest exact 16:9 presentation target (and
+        // resolution choices are 16:9 targets, not 4:3 render sizes).
+        cfg.aspect_ratio = AspectRatio::Ratio16x9;
+        cfg.resolution_width = 0;
+        cfg.resolution_height = 0;
+        menu.sync_from_config(&cfg, (1920, 1080));
+        assert_eq!(
+            menu.option_value(OptionField::Resolution),
+            "AUTO (1920X1080)"
+        );
+        assert!(menu.current_resolution_choices().contains(&(1920, 1080)));
+        assert!(!menu.current_resolution_choices().contains(&(1440, 1080)));
+
+        // System Native uses the available native target and disables Resolution.
+        cfg.aspect_ratio = AspectRatio::SystemNative;
+        menu.sync_from_config(&cfg, (1366, 768));
+        assert_eq!(menu.option_value(OptionField::Resolution), "N/A");
+        assert!(menu.current_resolution_choices().is_empty());
+
+        // Fullscreen covers the monitor target; Resolution is windowed-only but
+        // its remembered windowed specification remains intact.
+        cfg.window_mode = WindowMode::BorderlessFullscreen;
+        cfg.aspect_ratio = AspectRatio::Ratio16x9;
+        cfg.resolution_width = 1280;
+        cfg.resolution_height = 720;
+        menu.sync_from_config(&cfg, (1920, 1080));
+        assert_eq!(menu.option_value(OptionField::Resolution), "WINDOWED ONLY");
+        assert_eq!((menu.resolution_width, menu.resolution_height), (1280, 720));
+    }
+
+    #[test]
+    fn window_mode_remembers_windowed_resolution_and_roundtrips_config() {
+        let mut cfg = DoomConfig::default();
+        cfg.window_mode = WindowMode::BorderlessFullscreen;
+        cfg.aspect_ratio = AspectRatio::Ratio16x9;
+        cfg.resolution_width = 1280;
+        cfg.resolution_height = 720;
+        let mut menu = test_menu();
+        menu.sync_from_config(&cfg, (1920, 1080));
+        open_submenu(&mut menu, 0);
+        assert_eq!(menu.window_mode, WindowMode::BorderlessFullscreen);
+        assert_eq!(menu.option_value(OptionField::WindowMode), "Fullscreen");
+        assert_eq!((menu.resolution_width, menu.resolution_height), (1280, 720));
+        let res_index = display_index(OptionField::Resolution);
+        assert_eq!(menu.page_items()[res_index].status, 0);
+        assert_eq!(menu.option_value(OptionField::Resolution), "WINDOWED ONLY");
+
+        let mut written = DoomConfig::default();
+        menu.write_to_config(&mut written);
+        assert_eq!(written.window_mode, WindowMode::BorderlessFullscreen);
+        assert_eq!(written.aspect_ratio, AspectRatio::Ratio16x9);
+        assert_eq!((written.resolution_width, written.resolution_height), (1280, 720));
+        let text = written.to_vanilla_string();
+        let mut loaded = DoomConfig::default();
+        loaded.parse_str(&text);
+        assert_eq!(loaded, written);
+
+        // Toggling back to Windowed re-enables the remembered resolution.
+        menu.item_on = display_index(OptionField::WindowMode);
+        assert_eq!(
+            menu.handle_key(Key::Enter, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert_eq!(menu.window_mode, WindowMode::Windowed);
+        assert_eq!(menu.page_items()[res_index].status, 1);
+        assert_eq!(menu.option_value(OptionField::Resolution), "1280X720");
+    }
+
+    #[test]
+    fn sound_channels_mouse_joystick_and_key_capture_mappings() {
+        let mut menu = test_menu();
+        let cfg = DoomConfig::default();
+        menu.sync_from_config(&cfg, (1920, 1080));
+
+        // Mouse display names use the +1 physical labels and preserved defaults.
+        assert_eq!(menu.option_value(OptionField::MouseFire), "MOUSE1");
+        assert_eq!(menu.option_value(OptionField::MouseStrafe), "MOUSE3");
+        assert_eq!(menu.option_value(OptionField::MouseForward), "MOUSE2");
+        assert_eq!(menu.option_value(OptionField::VerticalMouse), "OFF");
+        assert_eq!(menu.option_value(OptionField::UseMouse), "ON");
+        assert_eq!(menu.option_value(OptionField::UseJoystick), "OFF");
+        // Joystick display +1 (flagged for confirmation without hardware).
+        assert_eq!(menu.option_value(OptionField::JoyFire), "JOY1");
+        assert_eq!(menu.option_value(OptionField::JoyStrafe), "JOY2");
+        assert_eq!(menu.option_value(OptionField::JoySpeed), "JOY3");
+        assert_eq!(menu.option_value(OptionField::JoyUse), "JOY4");
+
+        // Sound page: volumes 0..15; channels 1..8 with default 8.
+        open_submenu(&mut menu, 1);
+        assert_eq!(menu.page, MenuPage::Sound);
+        assert_eq!(menu.snd_channels, 8);
+        menu.item_on = 2;
+        assert_eq!(menu.handle_key(Key::Right, true, true, false, 0), None); // clamped at 8
+        assert_eq!(
+            menu.handle_key(Key::Left, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert_eq!(menu.snd_channels, 7);
+        menu.snd_channels = 1;
+        assert_eq!(menu.handle_key(Key::Left, true, true, false, 0), None);
+        assert_eq!(menu.snd_channels, 1);
+
+        // Mouse page toggles and sensitivity bounds.
+        let mut mouse_menu = test_menu();
+        mouse_menu.sync_from_config(&cfg, (1920, 1080));
+        open_submenu(&mut mouse_menu, 3);
+        assert_eq!(mouse_menu.page, MenuPage::Mouse);
+        assert_eq!(
+            mouse_menu.handle_key(Key::Enter, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert!(!mouse_menu.use_mouse);
+        mouse_menu.item_on = 1;
+        mouse_menu.mouse_sensitivity = 9;
+        assert_eq!(mouse_menu.handle_key(Key::Right, true, true, false, 0), None);
+        assert_eq!(
+            mouse_menu.handle_key(Key::Left, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert_eq!(mouse_menu.mouse_sensitivity, 8);
+        // Vertical Mouse Movement toggles ON (novert 0).
+        mouse_menu.item_on = 5;
+        assert_eq!(
+            mouse_menu.handle_key(Key::Enter, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert!(mouse_menu.vertical_mouse);
+        let mut cfg_out = DoomConfig::default();
+        mouse_menu.write_to_config(&mut cfg_out);
+        assert_eq!(cfg_out.novert, 0);
+
+        // Keyboard capture: reserved keys ignored, Escape cancels, valid key binds.
+        let mut key_menu = test_menu();
+        key_menu.sync_from_config(&cfg, (1920, 1080));
+        open_submenu(&mut key_menu, 2);
+        assert_eq!(key_menu.page, MenuPage::Keyboard);
+        assert!(key_menu.handle_key(Key::Enter, true, true, false, 0).is_none());
+        assert_eq!(key_menu.key_capture, Some(OptionField::KeyUp));
+        // Reserved F1 is ignored, capture stays active and binding unchanged.
+        assert!(key_menu.handle_key(Key::F1, true, true, false, 0).is_none());
+        assert_eq!(key_menu.key_capture, Some(OptionField::KeyUp));
+        assert_eq!(key_menu.key_up, b'w' as i32);
+        // Escape cancels capture.
+        assert!(key_menu.handle_key(Key::Escape, true, true, false, 0).is_none());
+        assert_eq!(key_menu.key_capture, None);
+        assert_eq!(key_menu.key_up, b'w' as i32);
+        // Re-enter capture and bind 'z'.
+        assert!(key_menu.handle_key(Key::Enter, true, true, false, 0).is_none());
+        assert_eq!(
+            key_menu.handle_key(Key::Char('z'), true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert_eq!(key_menu.key_capture, None);
+        assert_eq!(key_menu.key_up, b'z' as i32);
+    }
+
+    #[test]
+    fn joystick_button_ranges_and_mouse_button_cycles() {
+        let mut menu = test_menu();
+        menu.sync_from_config(&DoomConfig::default(), (1920, 1080));
+        let mut cfg = DoomConfig::default();
+        cfg.joyb_fire = 15;
+        cfg.joyb_strafe = 15;
+        cfg.joyb_speed = 29;
+        cfg.joyb_use = 15;
+        menu.sync_from_config(&cfg, (1920, 1080));
+        assert!(!menu.adjust_option(OptionField::JoyFire, 1));
+        assert!(!menu.adjust_option(OptionField::JoyStrafe, 1));
+        assert!(!menu.adjust_option(OptionField::JoySpeed, 1));
+        assert!(!menu.adjust_option(OptionField::JoyUse, 1));
+        assert!(menu.adjust_option(OptionField::JoyFire, 0));
+        assert_eq!(menu.joyb_fire, 14);
+        // Mouse button codes clamp to -1..2.
+        menu.mouseb_fire = 2;
+        assert!(!menu.adjust_option(OptionField::MouseFire, 1));
+        assert_eq!(menu.mouseb_fire, 2);
+        assert!(menu.adjust_option(OptionField::MouseFire, 0));
+        assert_eq!(menu.mouseb_fire, 1);
+        assert_eq!(menu.option_value(OptionField::MouseFire), "MOUSE3");
+    }
+
+    fn test_pal_u32() -> [u32; 256] {
+        let mut pal = [0u32; 256];
+        for (i, slot) in pal.iter_mut().enumerate().skip(1) {
+            *slot = 0x0001_0000 | ((i as u32) << 8) | (255 - i as u32);
+        }
+        pal
+    }
+
+    #[test]
+    fn title_and_menu_overlay_stay_in_centered_content() {
+        use crate::render::{test_solid_patch, FrameLayout};
+
+        let pal = test_pal_u32();
+        let (fb_w, fb_h) = (1920usize, 1080usize);
+        let layout = FrameLayout::new(fb_w, fb_h);
+
+        // TITLEPIC is a 4:3 screen: clear full target black, draw only content.
+        let mut menu = test_menu();
+        menu.patches
+            .insert("TITLEPIC", test_solid_patch(320, 200, 0, 0, 7));
+        let mut fb = Framebuffer::new(fb_w, fb_h);
+        fb.clear_u32(0x00DEADBE);
+        menu.draw_title(&mut fb, &pal);
+        for y in 0..fb_h {
+            for x in 0..fb_w {
+                let inside = x >= layout.content.x
+                    && x < layout.content.right()
+                    && y >= layout.content.y
+                    && y < layout.content.bottom();
+                let expected = if inside { pal[7] } else { 0 };
+                assert_eq!(fb.pixels[y * fb_w + x], expected, "title ({x},{y})");
+            }
+        }
+
+        // A menu overlay is anchored to virtual `content` and never clears the
+        // underlying background (crucial for in-level menus over widescreen 3D).
+        let sentinel = 0x00CAFEB0;
+        let mut overlay = Framebuffer::new(fb_w, fb_h);
+        overlay.clear_u32(sentinel);
+        let mut menu = test_menu();
+        menu.active = true;
+        menu.page = MenuPage::Main;
+        menu.patches
+            .insert("M_DOOM", test_solid_patch(10, 10, 0, 0, 9));
+        menu.draw(&mut overlay, &pal);
+        let x0 = layout.virtual_x_to_target(94);
+        let x1 = layout.virtual_x_to_target(104);
+        let y0 = layout.virtual_y_to_target(2);
+        let y1 = layout.virtual_y_to_target(12);
+        for y in 0..fb_h {
+            for x in 0..fb_w {
+                let expected = if x >= x0 && x < x1 && y >= y0 && y < y1 {
+                    pal[9]
+                } else {
+                    sentinel
+                };
+                assert_eq!(overlay.pixels[y * fb_w + x], expected, "menu ({x},{y})");
+            }
+        }
+        // All overlay pixels stay inside content; bars keep the 3D background.
+        assert!(x0 >= layout.content.x && x1 <= layout.content.right());
+        assert!(y0 >= layout.content.y && y1 <= layout.content.bottom());
+    }
+
+    #[test]
+    fn slider_fields_render_as_thermometers() {
+        let mut menu = test_menu();
+        menu.sync_from_config(&DoomConfig::default(), (1920, 1080));
+        for field in [
+            OptionField::Gamma,
+            OptionField::ScreenSize,
+            OptionField::SfxVolume,
+            OptionField::MusicVolume,
+            OptionField::MouseSensitivity,
+            OptionField::SoundChannels,
+        ] {
+            assert!(Menu::is_slider_field(field));
+            let (width, dot) = menu.slider_thermo(field, 16).expect("slider spec");
+            assert_eq!(width, 16);
+            assert!(dot >= 0 && dot < 16);
+        }
+        assert!(!Menu::is_slider_field(OptionField::Messages));
+        assert!(!Menu::is_slider_field(OptionField::AspectRatio));
+        // Sound channels 1..=8 spans the full thermometer length.
+        menu.snd_channels = 1;
+        assert_eq!(
+            menu.slider_thermo(OptionField::SoundChannels, 16),
+            Some((16, 0))
+        );
+        menu.snd_channels = 8;
+        assert_eq!(
+            menu.slider_thermo(OptionField::SoundChannels, 16),
+            Some((16, 15))
+        );
+        // Per-menu sliders share one length that fits the menu's control column.
+        assert_eq!(menu.page_slider_cells(216), 10);
+        assert_eq!(menu.page_slider_cells(150), 16);
+        assert!(216 + 16 + 10 * 8 <= VIRTUAL_WIDTH as i32 - OPTION_RIGHT_MARGIN);
+        // Control column follows the longest label in that menu.
+        let entries = option_entries(MenuPage::Mouse).unwrap();
+        let ox = menu.page_origin().0;
+        let longest = entries
+            .iter()
+            .map(|e| menu.string_width(e.label))
+            .max()
+            .unwrap();
+        assert_eq!(menu.option_control_x(ox, entries), ox + longest + OPTION_CONTROL_GAP);
     }
 }

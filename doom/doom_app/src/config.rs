@@ -8,7 +8,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use vudu_platform::Key;
+use vudu_platform::{Key, WindowMode};
 
 // Vanilla Doom key codes (`doom_og/doomdef.h`)
 pub const KEY_RIGHTARROW: i32 = 0xae;
@@ -38,7 +38,50 @@ pub const KEY_F10: i32 = 0x80 + 0x44;
 pub const KEY_F11: i32 = 0x80 + 0x57;
 pub const KEY_F12: i32 = 0x80 + 0x58;
 
-/// Complete Vanilla Doom 1.10 `defaults[]` configuration table (all 41 entries).
+/// Display aspect-ratio setting (new Options-menu setting; not a Vanilla
+/// `default.cfg` entry). Selects the windowed presentation target/playfield
+/// shape; non-gameplay 4:3 screens and UI remain centered in `content`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AspectRatio {
+    /// Classical 4:3 presentation target (no widescreen Hor+ extension or
+    /// statusbar wings).
+    #[default]
+    Ratio4x3,
+    /// 16:9 presentation target with Hor+ gameplay and centered 4:3 UI.
+    Ratio16x9,
+    /// Use the system-native available target; Resolution is disabled.
+    SystemNative,
+}
+
+impl AspectRatio {
+    pub const fn as_i32(self) -> i32 {
+        match self {
+            Self::Ratio4x3 => 0,
+            Self::Ratio16x9 => 1,
+            Self::SystemNative => 2,
+        }
+    }
+
+    pub const fn from_i32(value: i32) -> Self {
+        match value {
+            1 => Self::Ratio16x9,
+            2 => Self::SystemNative,
+            _ => Self::Ratio4x3,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ratio4x3 => "4:3",
+            Self::Ratio16x9 => "16:9",
+            Self::SystemNative => "System Native",
+        }
+    }
+}
+
+/// Complete Vanilla Doom 1.10 `defaults[]` configuration table (all 41 entries)
+/// plus Vudu-only display extensions (`window_mode`, `aspect_ratio`,
+/// `resolution_width`, `resolution_height`) persisted to the same `default.cfg`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DoomConfig {
     pub mouse_sensitivity: i32,
@@ -84,6 +127,18 @@ pub struct DoomConfig {
     pub usegamma: i32,
 
     pub chatmacro: [String; 10],
+
+    // Vudu display extensions (emitted to default.cfg only when non-default).
+    /// Window presentation mode; borderless fullscreen is the only fullscreen mode.
+    /// Fullscreen always covers the current monitor's native bounds; Aspect
+    /// Ratio/Resolution configure the remembered windowed target. Default Windowed.
+    pub window_mode: WindowMode,
+    pub aspect_ratio: AspectRatio,
+    /// Selected windowed presentation-target width (also framebuffer width);
+    /// `0` means Auto (largest fit for the aspect).
+    pub resolution_width: i32,
+    /// Selected windowed presentation-target height; `0` means Auto.
+    pub resolution_height: i32,
 }
 
 impl Default for DoomConfig {
@@ -96,10 +151,10 @@ impl Default for DoomConfig {
 
             key_right: KEY_RIGHTARROW,
             key_left: KEY_LEFTARROW,
-            key_up: KEY_UPARROW,
-            key_down: KEY_DOWNARROW,
-            key_strafeleft: b',' as i32,
-            key_straferight: b'.' as i32,
+            key_up: b'w' as i32,
+            key_down: b's' as i32,
+            key_strafeleft: b'a' as i32,
+            key_straferight: b'd' as i32,
             key_fire: KEY_RCTRL,
             key_use: b' ' as i32,
             key_strafe: KEY_RALT,
@@ -125,7 +180,7 @@ impl Default for DoomConfig {
             screenblocks: 9,
             detaillevel: 0,
 
-            snd_channels: 3,
+            snd_channels: 8,
             soundfont: String::new(),
 
             usegamma: 0,
@@ -142,6 +197,11 @@ impl Default for DoomConfig {
                 "I'll take care of it.".to_string(),
                 "Yes".to_string(),
             ],
+
+            window_mode: WindowMode::Windowed,
+            aspect_ratio: AspectRatio::Ratio4x3,
+            resolution_width: 0,
+            resolution_height: 0,
         }
     }
 }
@@ -275,6 +335,16 @@ impl DoomConfig {
             "detaillevel" => self.detaillevel = v,
             "snd_channels" => self.snd_channels = v,
             "usegamma" => self.usegamma = v,
+            "window_mode" => {
+                self.window_mode = if v == 1 {
+                    WindowMode::BorderlessFullscreen
+                } else {
+                    WindowMode::Windowed
+                }
+            }
+            "aspect_ratio" => self.aspect_ratio = AspectRatio::from_i32(v),
+            "resolution_width" => self.resolution_width = v.max(0),
+            "resolution_height" => self.resolution_height = v.max(0),
             _ => {}
         }
     }
@@ -360,6 +430,19 @@ impl DoomConfig {
             out.push_str(&format!("chatmacro{}\t\t\"{}\"\n", i, self.chatmacro[i]));
         }
 
+        // Vudu display extensions: omit when default so an untouched config
+        // remains byte-for-byte Vanilla-compatible (41 defaults + `novert`).
+        if self.window_mode != WindowMode::Windowed {
+            wi!("window_mode", 1);
+        }
+        if self.aspect_ratio != AspectRatio::Ratio4x3 {
+            wi!("aspect_ratio", self.aspect_ratio.as_i32());
+        }
+        if self.resolution_width != 0 || self.resolution_height != 0 {
+            wi!("resolution_width", self.resolution_width);
+            wi!("resolution_height", self.resolution_height);
+        }
+
         out
     }
 
@@ -417,6 +500,32 @@ pub fn doom_key_name(code: i32) -> String {
         KEY_F12 => "F12".to_string(),
         33..=126 => format!("{}", (code as u8 as char).to_ascii_uppercase()),
         _ => format!("0x{:02X}", code),
+    }
+}
+
+/// Display name for a stored mouse-button code as used by Vudu's runtime
+/// mapping (`0` = Left, `1` = Right, `2` = Middle). `-1` means unbound.
+/// The +1-style physical labels match SETTINGS_PLAN1: Fire 0 -> MOUSE1,
+/// Strafe 1 -> MOUSE3 (right click), Forward 2 -> MOUSE2 (middle click).
+pub fn mouse_button_name(code: i32) -> String {
+    match code {
+        -1 => "OFF".to_string(),
+        0 => "MOUSE1".to_string(),
+        1 => "MOUSE3".to_string(),
+        2 => "MOUSE2".to_string(),
+        other => format!("MOUSE{}", other + 1),
+    }
+}
+
+/// Display name for a stored joystick-button code. Vanilla's joystick button
+/// array is indexed from 0 like the mouse array, so the menu shows the +1
+/// physical button number (`JOY1` for stored 0; `-1` = OFF). Flagged for
+/// confirmation because no joystick hardware is available to test.
+pub fn joystick_button_name(code: i32) -> String {
+    if code < 0 {
+        "OFF".to_string()
+    } else {
+        format!("JOY{}", code + 1)
     }
 }
 
@@ -532,7 +641,8 @@ mod tests {
         cfg.chatmacro[1] = "Custom macro!".to_string();
 
         let text = cfg.to_vanilla_string();
-        assert_eq!(text.lines().count(), 41);
+        // 41 Vanilla defaults entries plus the persisted `novert` extension.
+        assert_eq!(text.lines().count(), 42);
 
         let mut loaded = DoomConfig::default();
         loaded.parse_str(&text);
@@ -545,5 +655,119 @@ mod tests {
         cfg.parse_str("key_fire\t\t0x9d\nchatmacro0\t\t\"Hello world\"\n");
         assert_eq!(cfg.key_fire, 0x9d);
         assert_eq!(cfg.chatmacro[0], "Hello world");
+    }
+
+    #[test]
+    fn settings_revamp_defaults() {
+        let cfg = DoomConfig::default();
+        // Sound channels default is 8 (was 3).
+        assert_eq!(cfg.snd_channels, 8);
+        // Keyboard movement defaults: W/S/A/D, other bindings preserved.
+        assert_eq!(cfg.key_up, b'w' as i32);
+        assert_eq!(cfg.key_down, b's' as i32);
+        assert_eq!(cfg.key_strafeleft, b'a' as i32);
+        assert_eq!(cfg.key_straferight, b'd' as i32);
+        assert_eq!(cfg.key_left, KEY_LEFTARROW);
+        assert_eq!(cfg.key_right, KEY_RIGHTARROW);
+        assert_eq!(cfg.key_fire, KEY_RCTRL);
+        assert_eq!(cfg.key_use, b' ' as i32);
+        assert_eq!(cfg.key_strafe, KEY_RALT);
+        assert_eq!(cfg.key_speed, KEY_RSHIFT);
+        // Mouse defaults.
+        assert_eq!(cfg.use_mouse, 1);
+        assert_eq!(cfg.mouse_sensitivity, 5);
+        assert_eq!(cfg.mouseb_fire, 0);
+        assert_eq!(cfg.mouseb_strafe, 1);
+        assert_eq!(cfg.mouseb_forward, 2);
+        assert_eq!(cfg.novert, 1); // vertical mouse movement off by default
+        // Joystick defaults.
+        assert_eq!(cfg.use_joystick, 0);
+        assert_eq!(cfg.joyb_fire, 0);
+        assert_eq!(cfg.joyb_strafe, 1);
+        assert_eq!(cfg.joyb_speed, 2);
+        assert_eq!(cfg.joyb_use, 3);
+        // Display defaults.
+        assert_eq!(cfg.window_mode, WindowMode::Windowed);
+        assert_eq!(cfg.aspect_ratio, AspectRatio::Ratio4x3);
+        assert_eq!(cfg.resolution_width, 0);
+        assert_eq!(cfg.resolution_height, 0);
+        assert_eq!(cfg.usegamma, 0);
+        assert_eq!(cfg.show_messages, 1);
+    }
+
+    #[test]
+    fn display_extensions_are_optional_and_roundtrip() {
+        let mut cfg = DoomConfig::default();
+        assert_eq!(cfg.to_vanilla_string().lines().count(), 42);
+
+        cfg.aspect_ratio = AspectRatio::Ratio16x9;
+        cfg.resolution_width = 1280;
+        cfg.resolution_height = 720;
+        let text = cfg.to_vanilla_string();
+        assert_eq!(text.lines().count(), 45);
+        let mut loaded = DoomConfig::default();
+        loaded.parse_str(&text);
+        assert_eq!(loaded, cfg);
+
+        cfg.resolution_width = 0;
+        cfg.resolution_height = 0;
+        cfg.aspect_ratio = AspectRatio::SystemNative;
+        let text = cfg.to_vanilla_string();
+        assert_eq!(text.lines().count(), 43);
+        let mut loaded = DoomConfig::default();
+        loaded.parse_str(&text);
+        assert_eq!(loaded.aspect_ratio, AspectRatio::SystemNative);
+        assert_eq!(loaded.resolution_width, 0);
+        assert_eq!(loaded.resolution_height, 0);
+    }
+
+    #[test]
+    fn window_mode_is_optional_and_roundtrips() {
+        let mut cfg = DoomConfig::default();
+        assert_eq!(cfg.window_mode, WindowMode::Windowed);
+        let default_text = cfg.to_vanilla_string();
+        assert_eq!(default_text.lines().count(), 42);
+        assert!(!default_text.contains("window_mode"));
+
+        cfg.window_mode = WindowMode::BorderlessFullscreen;
+        let text = cfg.to_vanilla_string();
+        assert_eq!(text.lines().count(), 43);
+        assert!(text.contains("window_mode\t\t1\n"));
+        let mut loaded = DoomConfig::default();
+        loaded.parse_str(&text);
+        assert_eq!(loaded, cfg);
+
+        let mut zero = DoomConfig::default();
+        zero.window_mode = WindowMode::BorderlessFullscreen;
+        zero.parse_str("window_mode\t\t0\n");
+        assert_eq!(zero.window_mode, WindowMode::Windowed);
+        let mut unknown = DoomConfig::default();
+        unknown.window_mode = WindowMode::BorderlessFullscreen;
+        unknown.parse_str("window_mode\t\t99\n");
+        assert_eq!(unknown.window_mode, WindowMode::Windowed);
+    }
+
+    #[test]
+    fn mouse_and_joystick_button_names_match_display_mapping() {
+        assert_eq!(mouse_button_name(-1), "OFF");
+        assert_eq!(mouse_button_name(0), "MOUSE1"); // left
+        assert_eq!(mouse_button_name(1), "MOUSE3"); // right
+        assert_eq!(mouse_button_name(2), "MOUSE2"); // middle
+        assert_eq!(joystick_button_name(-1), "OFF");
+        assert_eq!(joystick_button_name(0), "JOY1");
+        assert_eq!(joystick_button_name(15), "JOY16");
+    }
+
+    #[test]
+    fn aspect_ratio_numeric_mapping() {
+        for (value, aspect) in [
+            (0, AspectRatio::Ratio4x3),
+            (1, AspectRatio::Ratio16x9),
+            (2, AspectRatio::SystemNative),
+        ] {
+            assert_eq!(AspectRatio::from_i32(value), aspect);
+            assert_eq!(aspect.as_i32(), value);
+        }
+        assert_eq!(AspectRatio::from_i32(99), AspectRatio::Ratio4x3);
     }
 }

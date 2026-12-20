@@ -5,7 +5,10 @@ pub mod wayland;
 #[cfg(target_os = "windows")]
 pub mod win32;
 
-use crate::{Key, KeyState, MouseButton, PlatformError, WindowConfig};
+use crate::{
+    Key, KeyState, MonitorBounds, MouseButton, PlatformError, PresentFit, WindowConfig,
+    WindowMode,
+};
 
 /// Largest client area that a standard window can occupy on the primary display.
 pub fn primary_window_client_area() -> Option<(usize, usize)> {
@@ -16,6 +19,18 @@ pub fn primary_window_client_area() -> Option<(usize, usize)> {
     #[cfg(target_os = "windows")]
     {
         win32::primary_window_client_area()
+    }
+}
+
+/// Bounds of the primary display monitor.
+pub fn primary_monitor_bounds() -> Option<MonitorBounds> {
+    #[cfg(target_os = "linux")]
+    {
+        x11::primary_monitor_bounds()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        win32::primary_monitor_bounds()
     }
 }
 
@@ -174,6 +189,87 @@ impl NativeWindow {
             Self::Wayland(w) => w.has_focus(),
             #[cfg(target_os = "windows")]
             Self::Win32(w) => w.has_focus(),
+        }
+    }
+
+    pub fn window_mode(&self) -> WindowMode {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::X11(w) => w.window_mode(),
+            #[cfg(target_os = "linux")]
+            Self::Wayland(w) => w.window_mode(),
+            #[cfg(target_os = "windows")]
+            Self::Win32(w) => w.window_mode(),
+        }
+    }
+
+    pub fn present_fit(&self) -> PresentFit {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::X11(w) => w.present_fit(),
+            #[cfg(target_os = "linux")]
+            Self::Wayland(w) => w.present_fit(),
+            #[cfg(target_os = "windows")]
+            Self::Win32(w) => w.present_fit(),
+        }
+    }
+
+    pub fn client_size(&self) -> (usize, usize) {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::X11(w) => w.client_size(),
+            #[cfg(target_os = "linux")]
+            Self::Wayland(w) => w.client_size(),
+            #[cfg(target_os = "windows")]
+            Self::Win32(w) => w.client_size(),
+        }
+    }
+
+    pub fn current_monitor_bounds(&self) -> Option<MonitorBounds> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::X11(w) => w.current_monitor_bounds(),
+            #[cfg(target_os = "linux")]
+            Self::Wayland(w) => w.current_monitor_bounds(),
+            #[cfg(target_os = "windows")]
+            Self::Win32(w) => w.current_monitor_bounds(),
+        }
+    }
+
+    pub fn windowed_client_area(&self) -> Option<(usize, usize)> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::X11(w) => w.windowed_client_area(),
+            #[cfg(target_os = "linux")]
+            Self::Wayland(w) => w.windowed_client_area(),
+            #[cfg(target_os = "windows")]
+            Self::Win32(w) => w.windowed_client_area(),
+        }
+    }
+
+    pub fn resize_windowed_client(
+        &mut self,
+        width: usize,
+        height: usize,
+    ) -> Result<(), PlatformError> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::X11(w) => w.resize_windowed_client(width, height),
+            #[cfg(target_os = "linux")]
+            Self::Wayland(w) => w.resize_windowed_client(width, height),
+            #[cfg(target_os = "windows")]
+            Self::Win32(w) => w.resize_windowed_client(width, height),
+        }
+    }
+
+    pub fn set_window_mode(&mut self, mode: WindowMode) -> Result<(), PlatformError> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::X11(w) => w.set_window_mode(mode),
+            #[cfg(target_os = "linux")]
+            Self::Wayland(w) => w.set_window_mode(mode),
+            #[cfg(target_os = "windows")]
+            Self::Win32(w) => w.set_window_mode(mode),
         }
     }
 

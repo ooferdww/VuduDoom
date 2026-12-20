@@ -221,12 +221,12 @@ mod tests {
 
     #[test]
     fn interior_rows_are_sharp_and_boundaries_blend() {
-        // 1x5 -> 1x12 (2.4x vertical, same ratio as 200 -> 480).
+        // At scale 2: 1x5 -> 2x12 (2.4x vertical, same ratio as 200 -> 480).
         // Row 0 covers [0, 5/12) -> interior of y=0 (sharp).
         // Row 1 covers [5/12, 10/12) -> interior of y=0 (sharp).
         // Row 2 covers [10/12, 15/12) -> straddles y=0 (2/5) and y=1 (3/5) -> blended!
-        let scaler = Scaler::new(1, 5, 1, AspectMode::Correct4x3).unwrap();
-        assert_eq!(scaler.out_height(), 12);
+        let scaler = Scaler::new(1, 5, 2, AspectMode::Correct4x3).unwrap();
+        assert_eq!((scaler.out_width(), scaler.out_height()), (2, 12));
 
         let src = [
             0xFF00_0000,
@@ -235,13 +235,18 @@ mod tests {
             0xFFFF_FFFF,
             0xFF00_0000,
         ];
-        let mut dst = vec![0u32; 12];
+        let mut dst = vec![0u32; 24];
         assert!(scaler.scale_argb(&src, &mut dst));
 
+        // Each source column expands to two output pixels.
         assert_eq!(dst[0], 0xFF00_0000);
         assert_eq!(dst[1], 0xFF00_0000);
+        assert_eq!(dst[2], 0xFF00_0000);
+        assert_eq!(dst[3], 0xFF00_0000);
         // 3/5 of 255 = 153 (0x99).
-        assert_eq!(dst[2], 0xFF99_9999);
-        assert_eq!(dst[3], 0xFFFF_FFFF);
+        assert_eq!(dst[4], 0xFF99_9999);
+        assert_eq!(dst[5], 0xFF99_9999);
+        assert_eq!(dst[6], 0xFFFF_FFFF);
+        assert_eq!(dst[7], 0xFFFF_FFFF);
     }
 }

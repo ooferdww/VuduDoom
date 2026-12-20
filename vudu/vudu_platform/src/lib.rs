@@ -5,10 +5,12 @@
 
 pub mod audio;
 mod backend;
+pub mod present;
 pub mod scaler;
 
 pub use audio::music::MusicPlayer;
 pub use audio::{AudioCallback, AudioDevice, AudioSpec, SampleFormat};
+pub use present::{PresentFit, PresentRect};
 pub use scaler::AspectMode;
 
 use std::fmt;
@@ -28,6 +30,41 @@ pub fn primary_window_client_area() -> Option<(usize, usize)> {
     backend::primary_window_client_area()
 }
 
+/// Rectangle in virtual-screen coordinates (monitor coordinates may be negative).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplayRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: usize,
+    pub height: usize,
+}
+
+/// OS-agnostic bounds of a display monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorBounds {
+    /// Full monitor rectangle (`rcMonitor` on Win32, monitor geometry on X11).
+    pub full: DisplayRect,
+    /// Usable work area excluding taskbars/docks (`rcWork` on Win32; equal to
+    /// `full` on X11 where the work area is not queried here).
+    pub work: DisplayRect,
+    /// Whether this monitor is the OS primary display.
+    pub primary: bool,
+}
+
+/// Bounds of the primary display monitor, if the platform can query it.
+pub fn primary_monitor_bounds() -> Option<MonitorBounds> {
+    backend::primary_monitor_bounds()
+}
+
+/// Window presentation mode. Fullscreen means borderless fullscreen on the
+/// current monitor; Vudu never switches the display to an exclusive mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WindowMode {
+    #[default]
+    Windowed,
+    BorderlessFullscreen,
+}
+
 /// Configuration for opening a native Vudu display window.
 #[derive(Debug, Clone)]
 pub struct WindowConfig {
@@ -40,6 +77,10 @@ pub struct WindowConfig {
     pub scale: usize,
     /// Presentation aspect ratio mode (defaults to 4:3 CRT aspect ratio correction).
     pub aspect_mode: AspectMode,
+    /// Initial window mode (windowed or borderless fullscreen).
+    pub window_mode: WindowMode,
+    /// How source frames are fitted into the current window client area.
+    pub present_fit: PresentFit,
 }
 
 impl WindowConfig {
@@ -50,6 +91,8 @@ impl WindowConfig {
             height,
             scale: scale.max(1),
             aspect_mode: AspectMode::Correct4x3,
+            window_mode: WindowMode::Windowed,
+            present_fit: PresentFit::Fill,
         }
     }
 }
@@ -213,7 +256,56 @@ impl DisplayWindow {
         self.inner.has_focus()
     }
 
-    /// Present a 32-bit `0xAARRGGBB` framebuffer of size `width * height` to the window.
+    /// Window mode this window was opened with (windowed / borderless fullscreen).
+    pub fn window_mode(&self) -> WindowMode {
+        self.inner.window_mode()
+    }
+
+    /// Present-fit contract for this window.
+    pub fn present_fit(&self) -> PresentFit {
+        self.inner.present_fit()
+    }
+
+    /// Current window client area size `(width, height)` in pixels.
+    pub fn client_size(&self) -> (usize, usize) {
+        self.inner.client_size()
+    }
+
+    /// Bounds of the monitor the window currently occupies (nearest monitor if
+    /// the window is between/outside monitors). Used for current-monitor
+    /// fullscreen pinning and windowed sizing without exposing OS handles.
+    pub fn current_monitor_bounds(&self) -> Option<MonitorBounds> {
+        self.inner.current_monitor_bounds()
+    }
+
+    /// Largest client area `(width, height)` that a windowed Vudu window can
+    /// occupy on the monitor the window currently occupies. Window decorations
+    /// are accounted for where the OS reports them. In fullscreen this describes
+    /// the future windowed area on the pinned monitor.
+    pub fn windowed_client_area(&self) -> Option<(usize, usize)> {
+        self.inner.windowed_client_area()
+    }
+
+    /// Resize the client area while windowed, centering the window on its
+    /// current monitor's work area. Has no effect while borderless fullscreen.
+    /// On X11 the resize is applied asynchronously; query `client_size()` after
+    /// events are polled to observe the new target.
+    pub fn resize_windowed_client(
+        &mut self,
+        width: usize,
+        height: usize,
+    ) -> Result<(), PlatformError> {
+        self.inner.resize_windowed_client(width, height)
+    }
+
+    /// Switch between windowed and borderless fullscreen on the current monitor.
+    /// On X11 fullscreen geometry is applied asynchronously by the window manager;
+    /// query `client_size()` / `window_mode()` after events are polled.
+    pub fn set_window_mode(&mut self, mode: WindowMode) -> Result<(), PlatformError> {
+        self.inner.set_window_mode(mode)
+    }
+
+    /// Present a 32-bit `0x00RRGGBB` framebuffer of size `width * height` to the window.
     pub fn present_argb(&mut self, pixels: &[u32], width: usize, height: usize) {
         self.inner.present_argb(pixels, width, height);
     }

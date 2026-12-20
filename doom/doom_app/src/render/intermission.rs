@@ -538,3 +538,65 @@ impl IntermissionRenderer {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::{test_solid_patch, FrameLayout};
+    use doom_sim::compat::CompatFlags;
+    use doom_sim::intermission::ExitKind;
+
+    fn test_pal_u32() -> [u32; 256] {
+        let mut pal = [0u32; 256];
+        for (i, slot) in pal.iter_mut().enumerate().skip(1) {
+            *slot = 0x0001_0000 | ((i as u32) << 8) | (255 - i as u32);
+        }
+        pal
+    }
+
+    #[test]
+    fn intermission_is_a_centered_4x3_screen_with_black_bars() {
+        let pal = test_pal_u32();
+        let wi = Intermission::start(
+            GameMode::Doom1,
+            1,
+            1,
+            ExitKind::Normal,
+            false,
+            35,
+            0,
+            1,
+            0,
+            1,
+            0,
+            1,
+            CompatFlags::EMPTY,
+        );
+        let (fb_w, fb_h) = (1920usize, 1080usize);
+        let layout = FrameLayout::new(fb_w, fb_h);
+
+        let mut renderer = IntermissionRenderer::load(&WadStack::new());
+        renderer.bg = Some(test_solid_patch(320, 200, 0, 0, 7));
+        let mut fb = Framebuffer::new(fb_w, fb_h);
+        fb.clear_u32(0x00DEADBE);
+        renderer.draw(&mut fb, &pal, &wi);
+        for y in 0..fb_h {
+            for x in 0..fb_w {
+                let inside = x >= layout.content.x
+                    && x < layout.content.right()
+                    && y >= layout.content.y
+                    && y < layout.content.bottom();
+                let expected = if inside { pal[7] } else { pal[0] };
+                assert_eq!(fb.pixels[y * fb_w + x], expected, "pixel ({x},{y})");
+            }
+        }
+
+        // Missing background still clears the full target instead of leaving
+        // stale widescreen pixels in the bars.
+        let empty = IntermissionRenderer::load(&WadStack::new());
+        let mut blank = Framebuffer::new(fb_w, fb_h);
+        blank.clear_u32(0x00DEADBE);
+        empty.draw(&mut blank, &pal, &wi);
+        assert!(blank.pixels.iter().all(|&p| p == pal[0]));
+    }
+}

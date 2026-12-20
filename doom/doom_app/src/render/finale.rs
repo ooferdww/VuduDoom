@@ -291,13 +291,13 @@ impl FinaleRenderer {
             }
         };
 
-        // Tile 64x64 flat across the full native framebuffer (`f_finale.c:273-289`).
+        // 4:3 screen: clear the full target so bars stay black, then tile the
+        // 64x64 flat across the centered content (`f_finale.c:273-289`).
+        fb.clear(pal_u32, 0);
         if let Some(src) = flat.filter(|b| b.len() >= 64 * 64) {
             let mut arr = [0u8; 4096];
             arr.copy_from_slice(&src[..4096]);
             fb.fill_flat_64(pal_u32, &arr);
-        } else {
-            fb.clear(pal_u32, 0);
         }
 
         // Typewriter text reveal (`f_finale.c:293-326`).
@@ -399,10 +399,10 @@ impl FinaleRenderer {
         fin: &Finale,
         atlas: &TextureAtlas,
     ) {
+        // Cast screen is a 4:3 screen: clear the full target so bars stay black.
+        fb.clear(pal_u32, 0);
         if let Some(bg) = self.bossback.as_deref() {
             fb.draw_patch(pal_u32, 0, 0, bg);
-        } else {
-            fb.clear(pal_u32, 0);
         }
 
         if let Some(&(name, _)) = CAST_ORDER.get(fin.cast_num) {
@@ -418,5 +418,69 @@ impl FinaleRenderer {
                 fb.draw_patch(pal_u32, 160, 170, patch);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::{test_solid_patch, FrameLayout};
+
+    fn test_pal_u32() -> [u32; 256] {
+        let mut pal = [0u32; 256];
+        for (i, slot) in pal.iter_mut().enumerate().skip(1) {
+            *slot = 0x0001_0000 | ((i as u32) << 8) | (255 - i as u32);
+        }
+        pal
+    }
+
+    fn assert_centered_content(
+        fb: &Framebuffer,
+        layout: FrameLayout,
+        color: u32,
+        bar: u32,
+        label: &str,
+    ) {
+        for y in 0..fb.height {
+            for x in 0..fb.width {
+                let inside = x >= layout.content.x
+                    && x < layout.content.right()
+                    && y >= layout.content.y
+                    && y < layout.content.bottom();
+                let expected = if inside { color } else { bar };
+                assert_eq!(
+                    fb.pixels[y * fb.width + x],
+                    expected,
+                    "{label} pixel ({x},{y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn text_and_cast_finale_screens_center_4x3_content_and_clear_bars() {
+        let pal = test_pal_u32();
+        let (fb_w, fb_h) = (1920usize, 1080usize);
+        let layout = FrameLayout::new(fb_w, fb_h);
+        let atlas = TextureAtlas::test_atlas(vec![]);
+
+        // Doom 1 episode 1 text screen: tiled flat only inside content.
+        let mut renderer = FinaleRenderer::load(&WadStack::new());
+        renderer.flat_e1 = Some(vec![9u8; 4096]);
+        let fin = Finale::start_doom1(1, 1, 0);
+        let mut fb = Framebuffer::new(fb_w, fb_h);
+        fb.clear_u32(0x00DEADBE);
+        renderer.draw(&mut fb, &pal, &fin, &atlas);
+        assert_centered_content(&fb, layout, pal[9], pal[0], "finale text");
+
+        // Doom II cast screen: full-screen backdrop patch centered in content.
+        let mut renderer = FinaleRenderer::load(&WadStack::new());
+        renderer.bossback = Some(test_solid_patch(320, 200, 0, 0, 6));
+        let mut cast = Finale::start(30, 31);
+        cast.stage = 2;
+        let mut fb = Framebuffer::new(fb_w, fb_h);
+        fb.clear_u32(0x00DEADBE);
+        renderer.draw(&mut fb, &pal, &cast, &atlas);
+        assert_centered_content(&fb, layout, pal[6], pal[0], "finale cast");
     }
 }

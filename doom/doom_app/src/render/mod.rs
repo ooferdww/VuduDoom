@@ -10,28 +10,318 @@ pub mod wipe;
 
 use std::collections::HashMap;
 
+use doom_sim::intermission::GameMode;
+use doom_wad::stack::WadStack;
+
+use crate::config::AspectRatio;
 use textures::{clip_patch_post_length, next_patch_post_top};
 
 /// Virtual 2D layout canvas (`320x200`) used by menus, HUD, intermission and finale.
-/// The runtime framebuffer is larger and square-pixel 4:3; these helpers map the
-/// virtual canvas onto it with nearest-neighbor scaling.
+/// The runtime framebuffer is the full presentation target (`W x H`, including
+/// widescreen); these helpers map the virtual canvas onto the centered exact
+/// 4:3 `FrameLayout::content` rectangle with nearest-neighbor scaling.
 pub const VIRTUAL_WIDTH: usize = 320;
 pub const VIRTUAL_HEIGHT: usize = 200;
 pub const SBAR_HEIGHT: usize = 32;
 pub const VIRTUAL_VIEW_HEIGHT: usize = VIRTUAL_HEIGHT - SBAR_HEIGHT; // 168
 
-/// Largest exact 4:3 framebuffer (`width = height * 4 / 3`) that fits within
-/// the available client area, with a `320x200` minimum fallback.
+/// Smallest exact 4:3 content rectangle derived from the virtual canvas width.
+pub const MIN_4X3_WIDTH: usize = VIRTUAL_WIDTH;
+pub const MIN_4X3_HEIGHT: usize = VIRTUAL_WIDTH * 3 / 4;
+
+/// Opaque black used for widescreen side bars / letterbox bars.
+pub const BLACK_PIXEL: u32 = 0;
+
+/// Per-game backdrop flat shared by `ViewBorder` and the statusbar wings:
+/// `GRNROCK` for Commercial (`doom2.wad`/TNT/Plutonia) and `FLOOR7_2` for
+/// Doom 1 / Ultimate Doom.
+pub fn backdrop_flat_name(mode: GameMode) -> &'static str {
+    match mode {
+        GameMode::Commercial => "GRNROCK",
+        GameMode::Doom1 => "FLOOR7_2",
+    }
+}
+
+/// Load the shared 4:3 backdrop flat from the active WAD stack. Returns `None`
+/// when missing/short so callers can fall back to opaque black.
+pub fn load_backdrop_flat(stack: &WadStack, mode: GameMode) -> Option<[u8; 4096]> {
+    stack.lump_data_by_name(backdrop_flat_name(mode)).and_then(|d| {
+        if d.len() >= 4096 {
+            let mut arr = [0u8; 4096];
+            arr.copy_from_slice(&d[..4096]);
+            Some(arr)
+        } else {
+            None
+        }
+    })
+}
+
+/// Rectangle in native framebuffer pixels. Used both for the centered 4:3
+/// content canvas and for the full-width 3D gameplay stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentRect {
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
+}
+
+impl ContentRect {
+    pub fn right(&self) -> usize {
+        self.x.saturating_add(self.width)
+    }
+
+    pub fn bottom(&self) -> usize {
+        self.y.saturating_add(self.height)
+    }
+}
+
+/// Full-target framebuffer layout: the target `W x H` plus the centered exact
+/// 4:3 rectangle used by the virtual 320x200 UI and non-gameplay screens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameLayout {
+    pub target_width: usize,
+    pub target_height: usize,
+    pub content: ContentRect,
+}
+
+impl FrameLayout {
+    /// Derive the layout for a presentation target (`W x H`). The target
+    /// framebuffer is kept 1:1 with the window/monitor target; the 4:3 content
+    /// rectangle is centered inside it (pillarbox or letterbox depending on the
+    /// target shape).
+    pub fn new(target_width: usize, target_height: usize) -> Self {
+        let (cw, ch) = fit_4x3_framebuffer(target_width, target_height);
+        let cx = target_width.saturating_sub(cw) / 2;
+        let cy = target_height.saturating_sub(ch) / 2;
+        Self {
+            target_width,
+            target_height,
+            content: ContentRect {
+                x: cx,
+                y: cy,
+                width: cw,
+                height: ch,
+            },
+        }
+    }
+
+    /// `true` when the centered 4:3 content covers the entire target (4:3
+    /// targets, where no pillarbox/letterbox clearing is needed).
+    #[inline]
+    pub fn content_is_full_target(&self) -> bool {
+        self.content.x == 0
+            && self.content.y == 0
+            && self.content.width == self.target_width
+            && self.content.height == self.target_height
+    }
+
+    /// First native row of the 4:3 status-bar band (`virtual y = 168`).
+    #[inline]
+    pub fn statusbar_top(&self) -> usize {
+        self.content.y
+            + virtual_to_native_boundary(
+                VIRTUAL_VIEW_HEIGHT as i32,
+                self.content.height,
+                VIRTUAL_HEIGHT,
+            )
+    }
+
+    /// Native row just past the status-bar band (bottom of the 4:3 content).
+    #[inline]
+    #[allow(dead_code)] // Used by focused layout tests and upcoming statusbar compositor.
+    pub fn statusbar_bottom(&self) -> usize {
+        self.content.bottom()
+    }
+
+    /// Native 3D gameplay stage for `screenblocks`:
+    /// - full target width (full-width gameplay on widescreen targets);
+    /// - vertically above the status bar band for screenblocks 3..=10;
+    /// - the full 4:3 content height for screenblocks 11 (no status bar).
+    /// On taller-than-4:3 targets the stage stays centered inside `content`
+    /// vertically, leaving black letterbox bars above/below.
+    pub fn gameplay_stage(&self, screenblocks: u8) -> ContentRect {
+        let blocks = screenblocks.clamp(3, 11);
+        let height = if blocks == 11 {
+            self.content.height
+        } else {
+            self.statusbar_top().saturating_sub(self.content.y)
+        };
+        ContentRect {
+            x: 0,
+            y: self.content.y,
+            width: self.target_width,
+            height,
+        }
+    }
+
+    /// Map a virtual `320x200` x coordinate to a native target pixel boundary
+    /// anchored at the centered 4:3 content rectangle.
+    #[inline]
+    #[allow(dead_code)] // Shared by layout tests and 2D/automap callers.
+    pub fn virtual_x_to_target(&self, virtual_x: i32) -> usize {
+        self.content.x
+            + virtual_to_native_boundary(virtual_x, self.content.width, VIRTUAL_WIDTH)
+    }
+
+    /// Map a virtual `320x200` y coordinate to a native target pixel boundary
+    /// anchored at the centered 4:3 content rectangle.
+    #[inline]
+    #[allow(dead_code)] // Shared by layout tests and 2D/automap callers.
+    pub fn virtual_y_to_target(&self, virtual_y: i32) -> usize {
+        self.content.y
+            + virtual_to_native_boundary(virtual_y, self.content.height, VIRTUAL_HEIGHT)
+    }
+}
+
+/// Largest exact 4:3 content rectangle (`width = height * 4 / 3`) that fits
+/// within the available target area, with a 320x240 minimum fallback. Used as
+/// the centered `FrameLayout::content` helper for 2D/non-gameplay UI layout,
+/// not as the allocation size of the full-target framebuffer.
 pub fn fit_4x3_framebuffer(avail_width: usize, avail_height: usize) -> (usize, usize) {
     let max_h = avail_height.min(avail_width.saturating_mul(3) / 4);
     // Keep exact 4:3 integer dimensions (height a multiple of 3, width of 4).
     let h = (max_h / 3) * 3;
     let w = (h / 3) * 4;
-    if w < VIRTUAL_WIDTH || h < VIRTUAL_HEIGHT {
-        (VIRTUAL_WIDTH, VIRTUAL_HEIGHT)
+    if w < MIN_4X3_WIDTH || h < MIN_4X3_HEIGHT {
+        (MIN_4X3_WIDTH, MIN_4X3_HEIGHT)
     } else {
         (w, h)
     }
+}
+
+/// Largest exact 16:9 presentation target fitting within the available client
+/// area (the windowed target size, not a separate 4:3 render allocation).
+pub fn fit_16x9_framebuffer(avail_width: usize, avail_height: usize) -> (usize, usize) {
+    let max_h = avail_height.min(avail_width.saturating_mul(9) / 16);
+    // Exact 16:9 integer dimensions (height a multiple of 9, width of 16).
+    let h = (max_h / 9) * 9;
+    let w = (h / 9) * 16;
+    // Minimum 16:9 presentation target: 640x360 keeps a sane centered 4:3
+    // content rect (480x360); 320x180 was too short.
+    if w < 640 || h < 360 {
+        (640, 360)
+    } else {
+        (w, h)
+    }
+}
+
+/// Largest presentation target for the selected aspect-ratio option.
+pub fn fit_aspect_framebuffer(
+    avail_width: usize,
+    avail_height: usize,
+    aspect: AspectRatio,
+) -> (usize, usize) {
+    match aspect {
+        AspectRatio::Ratio4x3 => fit_4x3_framebuffer(avail_width, avail_height),
+        AspectRatio::Ratio16x9 => fit_16x9_framebuffer(avail_width, avail_height),
+        AspectRatio::SystemNative => {
+            if avail_width == 0 || avail_height == 0 {
+                (MIN_4X3_WIDTH, MIN_4X3_HEIGHT)
+            } else {
+                (avail_width, avail_height)
+            }
+        }
+    }
+}
+
+/// True when `(width, height)` has the exact aspect ratio (for 4:3 / 16:9).
+pub fn resolution_matches_aspect(width: usize, height: usize, aspect: AspectRatio) -> bool {
+    if width == 0 || height == 0 {
+        return false;
+    }
+    match aspect {
+        AspectRatio::Ratio4x3 => width * 3 == height * 4,
+        AspectRatio::Ratio16x9 => width * 9 == height * 16,
+        AspectRatio::SystemNative => true,
+    }
+}
+
+/// Resolve the windowed presentation target/client size from the persisted
+/// aspect and resolution settings. The selected size is the full presentation
+/// target (and therefore the framebuffer size); 4:3 screens/content are
+/// centered inside it by `FrameLayout`. `resolution_width == 0` (or an invalid
+/// sized entry) selects the largest fit for the aspect inside the available
+/// client area.
+pub fn resolve_window_size(
+    aspect: AspectRatio,
+    resolution_width: i32,
+    resolution_height: i32,
+    avail_width: usize,
+    avail_height: usize,
+) -> (usize, usize) {
+    match aspect {
+        AspectRatio::SystemNative => {
+            fit_aspect_framebuffer(avail_width, avail_height, AspectRatio::SystemNative)
+        }
+        _ => {
+            if resolution_width > 0 && resolution_height > 0 {
+                let w = resolution_width as usize;
+                let h = resolution_height as usize;
+                if resolution_matches_aspect(w, h, aspect)
+                    && w <= avail_width
+                    && h <= avail_height
+                {
+                    return (w, h);
+                }
+            }
+            fit_aspect_framebuffer(avail_width, avail_height, aspect)
+        }
+    }
+}
+
+/// Standard resolution list for an aspect ratio, filtered to the largest
+/// presentation target that fits the available client area. Returns actual
+/// `(w, h)` entries (the menu prepends its Auto choice); empty for System Native.
+pub fn resolution_choices(
+    aspect: AspectRatio,
+    avail_width: usize,
+    avail_height: usize,
+) -> Vec<(usize, usize)> {
+    if aspect == AspectRatio::SystemNative {
+        return Vec::new();
+    }
+    let max = fit_aspect_framebuffer(avail_width, avail_height, aspect);
+    let presets: &[(usize, usize)] = match aspect {
+        AspectRatio::Ratio4x3 => &[
+            (320, 240),
+            (640, 480),
+            (800, 600),
+            (1024, 768),
+            (1152, 864),
+            (1280, 960),
+            (1400, 1050),
+            (1600, 1200),
+            (1920, 1440),
+            (2560, 1920),
+            (3840, 2880),
+        ],
+        AspectRatio::Ratio16x9 => &[
+            (640, 360),
+            (960, 540),
+            (1280, 720),
+            (1600, 900),
+            (1920, 1080),
+            (2560, 1440),
+            (3840, 2160),
+        ],
+        AspectRatio::SystemNative => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    if max.0 > 0 && max.1 > 0 && !presets.contains(&max) {
+        out.push(max);
+    }
+    for &(w, h) in presets {
+        if w <= max.0
+            && h <= max.1
+            && resolution_matches_aspect(w, h, aspect)
+            && !out.contains(&(w, h))
+        {
+            out.push((w, h));
+        }
+    }
+    out.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    out
 }
 
 pub const NUM_PALETTES: usize = 14;
@@ -459,6 +749,48 @@ impl ColorTables {
         }
         true
     }
+
+    /// Like `apply_flash`, but only tints pixels inside the centered 4:3
+    /// `layout.content` rectangle. Pixels outside `content` (automap side bars
+    /// and statusbar wings) are copied through untinted. Used for automap
+    /// palette flashes while gameplay keeps full-frame flash.
+    pub fn apply_flash_content_only(
+        &self,
+        pal_idx: usize,
+        src: &[u32],
+        out: &mut [u32],
+        layout: FrameLayout,
+    ) -> bool {
+        if !self.apply_flash(pal_idx, src, out) {
+            return false;
+        }
+        let width = layout.target_width;
+        let height = layout.target_height;
+        let Some(total) = width.checked_mul(height) else {
+            return true;
+        };
+        if width == 0 || src.len() < total || out.len() < total {
+            return true;
+        }
+        let content = layout.content;
+        for y in 0..height {
+            let row = y * width;
+            let inside_y = y >= content.y && y < content.bottom();
+            if !inside_y {
+                out[row..row + width].copy_from_slice(&src[row..row + width]);
+                continue;
+            }
+            let x0 = content.x.min(width);
+            let x1 = content.right().min(width);
+            if x0 > 0 {
+                out[row..row + x0].copy_from_slice(&src[row..row + x0]);
+            }
+            if x1 < width {
+                out[row + x1..row + width].copy_from_slice(&src[row + x1..row + width]);
+            }
+        }
+        true
+    }
 }
 
 /// Interpolate two packed `0x00RRGGBB` colors component-wise with an 8-bit
@@ -493,6 +825,16 @@ fn sample_virtual(dst: usize, dst_len: usize, virtual_len: usize) -> usize {
     (((2 * dst as i64 + 1) * virtual_len as i64) / (2 * dst_len as i64)) as usize
 }
 
+/// Signed variant of `sample_virtual` used to continue the virtual 320x200
+/// grid past the 4:3 content edge (widescreen status-bar wings / borders).
+#[inline]
+fn sample_virtual_i64(rel: i64, dst_len: usize, virtual_len: usize) -> i64 {
+    if dst_len == 0 {
+        return 0;
+    }
+    ((2 * rel + 1) * virtual_len as i64).div_euclid(2 * dst_len as i64)
+}
+
 /// Native pixel boundary corresponding to a virtual coordinate edge (clamped
 /// to the destination length). Shared by UI patch scaling and native viewport
 /// rectangles so their pixel boundaries line up exactly.
@@ -506,7 +848,9 @@ pub(crate) fn virtual_to_native_boundary(
         .clamp(0, dst_len as i64) as usize
 }
 
-/// 32-bit `0x00RRGGBB` software framebuffer at the runtime native 4:3 resolution.
+/// 32-bit `0x00RRGGBB` software framebuffer at the full presentation-target
+/// resolution. Virtual `320x200` 2D drawing maps onto the centered 4:3
+/// `FrameLayout::content` rectangle, never across the full widescreen width.
 pub struct Framebuffer {
     pub width: usize,
     pub height: usize,
@@ -526,16 +870,39 @@ impl Framebuffer {
         }
     }
 
-    /// Clear the framebuffer to `pal_u32[color]` (2D colors use the base
-    /// palette, never a lighting row).
+    /// Layout derived from the target framebuffer dimensions.
+    #[inline]
+    pub fn layout(&self) -> FrameLayout {
+        FrameLayout::new(self.width, self.height)
+    }
+
+    /// Clear the whole target framebuffer to `pal_u32[color]` (2D colors use
+    /// the base palette, never a lighting row).
     pub fn clear(&mut self, pal_u32: &[u32; 256], color: u8) {
         self.pixels.fill(pal_u32[color as usize]);
     }
 
-    /// Clear the framebuffer to an already-resolved `0x00RRGGBB` color.
+    /// Clear the whole target framebuffer to an already-resolved `0x00RRGGBB`
+    /// color.
     #[allow(dead_code)] // Used by wipe/fuzz tests; production clears use pal_u32.
     pub fn clear_u32(&mut self, color: u32) {
         self.pixels.fill(color);
+    }
+
+    /// Fill a native rectangle with an already-resolved color, clipping to
+    /// the framebuffer bounds.
+    pub fn fill_rect_u32(&mut self, rect: ContentRect, color: u32) {
+        let x0 = rect.x.min(self.width);
+        let x1 = rect.right().min(self.width);
+        let y0 = rect.y.min(self.height);
+        let y1 = rect.bottom().min(self.height);
+        if x0 >= x1 {
+            return;
+        }
+        for y in y0..y1 {
+            let row = y * self.width;
+            self.pixels[row + x0..row + x1].fill(color);
+        }
     }
 
     #[inline]
@@ -546,73 +913,165 @@ impl Framebuffer {
         }
     }
 
-    /// Fill the whole framebuffer with a 64x64 flat tiled in the virtual
-    /// `320x200` coordinate space and scaled to the native framebuffer.
+    /// Fill the centered 4:3 content rectangle with a 64x64 flat tiled in the
+    /// virtual `320x200` coordinate space. Bars outside `content` are untouched.
     pub fn fill_flat_64(&mut self, pal_u32: &[u32; 256], flat: &[u8; 4096]) {
-        let w = self.width;
-        let h = self.height;
-        for dy in 0..h {
-            let vy = sample_virtual(dy, h, VIRTUAL_HEIGHT) & 63;
+        let layout = self.layout();
+        self.fill_flat_64_in_rect(pal_u32, flat, &layout, layout.content);
+    }
+
+    /// Fill a native target rectangle with a 64x64 flat tiled on the virtual
+    /// `320x200` grid anchored at `layout.content` (continuing continuously
+    /// across the content edges into widescreen wings/stage).
+    pub fn fill_flat_64_in_rect(
+        &mut self,
+        pal_u32: &[u32; 256],
+        flat: &[u8; 4096],
+        layout: &FrameLayout,
+        rect: ContentRect,
+    ) {
+        let x0 = rect.x.min(self.width);
+        let x1 = rect.right().min(self.width);
+        let y0 = rect.y.min(self.height);
+        let y1 = rect.bottom().min(self.height);
+        if x0 >= x1 || y0 >= y1 || layout.content.width == 0 || layout.content.height == 0 {
+            return;
+        }
+        let fb_w = self.width;
+        for dy in y0..y1 {
+            let vy = sample_virtual_i64(
+                dy as i64 - layout.content.y as i64,
+                layout.content.height,
+                VIRTUAL_HEIGHT,
+            )
+            .rem_euclid(64) as usize;
             let src_row = &flat[(vy << 6)..(vy << 6) + 64];
-            let dst_row = &mut self.pixels[dy * w..(dy + 1) * w];
-            for dx in 0..w {
-                let vx = sample_virtual(dx, w, VIRTUAL_WIDTH) & 63;
-                dst_row[dx] = pal_u32[src_row[vx] as usize];
+            let row = dy * fb_w;
+            for dx in x0..x1 {
+                let vx = sample_virtual_i64(
+                    dx as i64 - layout.content.x as i64,
+                    layout.content.width,
+                    VIRTUAL_WIDTH,
+                )
+                .rem_euclid(64) as usize;
+                self.pixels[row + dx] = pal_u32[src_row[vx] as usize];
+            }
+        }
+    }
+
+    /// Fill a target-space rectangle with a 64x64 flat tiled on the gameplay
+    /// virtual grid: `320` virtual columns span the full target width
+    /// (`vx = floor(x*320/W)`) while `200` virtual rows span the centered 4:3
+    /// content height anchored at `layout.content.y`
+    /// (`vy = floor((y-cy)*200/ch)`), with Euclidean modulo into the 64x64
+    /// tile. This mirrors DSDA `V_FillFlat`'s full-screen horizontal ratio and
+    /// is shared by the full-width statusbar wings and gameplay border
+    /// backdrop.
+    pub fn fill_flat_64_virtual_grid(
+        &mut self,
+        pal_u32: &[u32; 256],
+        flat: &[u8; 4096],
+        layout: &FrameLayout,
+        rect: ContentRect,
+    ) {
+        let x0 = rect.x.min(self.width);
+        let x1 = rect.right().min(self.width);
+        let y0 = rect.y.min(self.height);
+        let y1 = rect.bottom().min(self.height);
+        let content = layout.content;
+        if x0 >= x1
+            || y0 >= y1
+            || content.width == 0
+            || content.height == 0
+            || layout.target_width == 0
+        {
+            return;
+        }
+        let fb_w = self.width;
+        let target_w = layout.target_width as i64;
+        for dy in y0..y1 {
+            let vy = ((dy as i64 - content.y as i64) * VIRTUAL_HEIGHT as i64)
+                .div_euclid(content.height as i64)
+                .rem_euclid(64) as usize;
+            let src_row = &flat[(vy << 6)..(vy << 6) + 64];
+            let row = dy * fb_w;
+            for dx in x0..x1 {
+                let vx = ((dx as i64 * VIRTUAL_WIDTH as i64).div_euclid(target_w))
+                    .rem_euclid(64) as usize;
+                self.pixels[row + dx] = pal_u32[src_row[vx] as usize];
             }
         }
     }
 
     #[inline]
-    fn patch_x_span(&self, virtual_x: i64, scaled: bool) -> Option<(usize, usize)> {
-        if scaled {
-            let start = scaled_virtual_start(virtual_x, self.width, VIRTUAL_WIDTH).max(0);
-            let end = scaled_virtual_start(virtual_x + 1, self.width, VIRTUAL_WIDTH)
-                .min(self.width as i64);
-            if end > start {
-                Some((start as usize, end as usize))
-            } else {
-                None
-            }
-        } else if virtual_x >= 0 && virtual_x < self.width as i64 {
-            let x = virtual_x as usize;
-            Some((x, x + 1))
+    fn canvas_x_span(
+        &self,
+        canvas: ContentRect,
+        virtual_x: i64,
+        virtual_width: usize,
+    ) -> Option<(usize, usize)> {
+        if canvas.width == 0 || virtual_width == 0 {
+            return None;
+        }
+        let start_rel = scaled_virtual_start(virtual_x, canvas.width, virtual_width);
+        let end_rel = scaled_virtual_start(virtual_x + 1, canvas.width, virtual_width);
+        let x0 = (canvas.x as i64 + start_rel)
+            .max(canvas.x as i64)
+            .max(0);
+        let x1 = (canvas.x as i64 + end_rel)
+            .min(canvas.right() as i64)
+            .min(self.width as i64);
+        if x1 > x0 {
+            Some((x0 as usize, x1 as usize))
         } else {
             None
         }
     }
 
     #[inline]
-    fn patch_y_span(&self, virtual_y: i64, virtual_h: usize, scaled: bool) -> Option<(usize, usize)> {
-        if scaled {
-            let start = scaled_virtual_start(virtual_y, self.height, VIRTUAL_HEIGHT).max(0);
-            let end = scaled_virtual_start(virtual_y + virtual_h as i64, self.height, VIRTUAL_HEIGHT)
-                .min(self.height as i64);
-            if end > start {
-                Some((start as usize, end as usize))
-            } else {
-                None
-            }
+    fn canvas_y_span(
+        &self,
+        canvas: ContentRect,
+        virtual_y: i64,
+        virtual_h: usize,
+        virtual_height: usize,
+    ) -> Option<(usize, usize)> {
+        if canvas.height == 0 || virtual_height == 0 {
+            return None;
+        }
+        let start_rel = scaled_virtual_start(virtual_y, canvas.height, virtual_height);
+        let end_rel = scaled_virtual_start(
+            virtual_y + virtual_h as i64,
+            canvas.height,
+            virtual_height,
+        );
+        let y0 = (canvas.y as i64 + start_rel)
+            .max(canvas.y as i64)
+            .max(0);
+        let y1 = (canvas.y as i64 + end_rel)
+            .min(canvas.bottom() as i64)
+            .min(self.height as i64);
+        if y1 > y0 {
+            Some((y0 as usize, y1 as usize))
         } else {
-            let start = virtual_y.max(0);
-            let end = (virtual_y + virtual_h as i64).min(self.height as i64);
-            if end > start {
-                Some((start as usize, end as usize))
-            } else {
-                None
-            }
+            None
         }
     }
 
-    fn blit_patch(
+    #[allow(clippy::too_many_arguments)]
+    fn blit_patch_in_canvas(
         &mut self,
         pal_u32: &[u32; 256],
         x: i32,
         y: i32,
         patch: &[u8],
         flipped: bool,
-        scale_to_screen: bool,
+        canvas: ContentRect,
+        virtual_width: usize,
+        virtual_height: usize,
+        clip: Option<ContentRect>,
     ) {
-        if patch.len() < 8 {
+        if patch.len() < 8 || virtual_width == 0 || virtual_height == 0 {
             return;
         }
         let width = i16::from_le_bytes([patch[0], patch[1]]) as i32;
@@ -620,7 +1079,19 @@ impl Framebuffer {
         let left_offset = i16::from_le_bytes([patch[4], patch[5]]) as i32;
         let top_offset = i16::from_le_bytes([patch[6], patch[7]]) as i32;
 
-        if width <= 0 {
+        if width <= 0 || patch_height <= 0 || canvas.width == 0 || canvas.height == 0 {
+            return;
+        }
+        let (clip_x0, clip_x1, clip_y0, clip_y1) = match clip {
+            Some(c) => (
+                c.x.min(self.width),
+                c.right().min(self.width),
+                c.y.min(self.height),
+                c.bottom().min(self.height),
+            ),
+            None => (0, self.width, 0, self.height),
+        };
+        if clip_x0 >= clip_x1 || clip_y0 >= clip_y1 {
             return;
         }
 
@@ -646,9 +1117,14 @@ impl Framebuffer {
             ]) as usize;
 
             let sx_v = (origin_x + col) as i64;
-            let Some((dst_x0, dst_x1)) = self.patch_x_span(sx_v, scale_to_screen) else {
+            let Some((dst_x0, dst_x1)) = self.canvas_x_span(canvas, sx_v, virtual_width) else {
                 continue;
             };
+            let dst_x0 = dst_x0.max(clip_x0);
+            let dst_x1 = dst_x1.min(clip_x1);
+            if dst_x0 >= dst_x1 {
+                continue;
+            }
 
             // Walk column posts until 0xFF terminator (with DeePsea tall-patch support).
             let mut prev_top: i32 = -1;
@@ -671,14 +1147,20 @@ impl Framebuffer {
                 if length > 0 {
                     let top_v = (origin_y + abs_top) as i64;
                     if let Some((dst_y0, dst_y1)) =
-                        self.patch_y_span(top_v, length, scale_to_screen)
+                        self.canvas_y_span(canvas, top_v, length, virtual_height)
                     {
+                        let dst_y0 = dst_y0.max(clip_y0);
+                        let dst_y1 = dst_y1.min(clip_y1);
+                        if dst_y0 >= dst_y1 {
+                            continue;
+                        }
                         for dy in dst_y0..dst_y1 {
-                            let src_row = if scale_to_screen {
-                                sample_virtual(dy, self.height, VIRTUAL_HEIGHT) as i64 - top_v
-                            } else {
-                                dy as i64 - top_v
-                            };
+                            let src_row = sample_virtual(
+                                dy - canvas.y,
+                                canvas.height,
+                                virtual_height,
+                            ) as i64
+                                - top_v;
                             if src_row < 0 || src_row >= length as i64 {
                                 continue;
                             }
@@ -693,18 +1175,94 @@ impl Framebuffer {
         }
     }
 
+    /// Draw a virtual `320x200` patch onto an explicit native canvas using the
+    /// content pixel scale. Used for HUD messages anchored to the target's
+    /// top-left gameplay edge instead of the centered 4:3 `content.x` offset.
+    pub fn draw_patch_in_canvas(
+        &mut self,
+        pal_u32: &[u32; 256],
+        x: i32,
+        y: i32,
+        patch: &[u8],
+        canvas: ContentRect,
+    ) {
+        self.blit_patch_in_canvas(
+            pal_u32,
+            x,
+            y,
+            patch,
+            false,
+            canvas,
+            VIRTUAL_WIDTH,
+            VIRTUAL_HEIGHT,
+            None,
+        );
+    }
+
+    /// Draw a virtual patch onto an explicit native canvas with a custom
+    /// virtual coordinate domain and optional target-space clip rectangle.
+    /// Used by the widescreen `ViewBorder` bevels, which map Vanilla's
+    /// `320x168` view-area coordinates onto the full-width gameplay stage
+    /// (the same grid as `ViewRect`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_patch_on_grid(
+        &mut self,
+        pal_u32: &[u32; 256],
+        x: i32,
+        y: i32,
+        patch: &[u8],
+        flipped: bool,
+        canvas: ContentRect,
+        virtual_width: usize,
+        virtual_height: usize,
+        clip: Option<ContentRect>,
+    ) {
+        self.blit_patch_in_canvas(
+            pal_u32,
+            x,
+            y,
+            patch,
+            flipped,
+            canvas,
+            virtual_width,
+            virtual_height,
+            clip,
+        );
+    }
+
     /// Virtual `V_DrawPatch` (`v_video.c`): draws a patch at virtual `320x200`
-    /// coordinates, nearest-neighbor scaled to the native framebuffer.
+    /// coordinates, nearest-neighbor scaled to the centered 4:3 content canvas.
     pub fn draw_patch(&mut self, pal_u32: &[u32; 256], x: i32, y: i32, patch: &[u8]) {
-        self.blit_patch(pal_u32, x, y, patch, false, true);
+        let canvas = self.layout().content;
+        self.blit_patch_in_canvas(
+            pal_u32,
+            x,
+            y,
+            patch,
+            false,
+            canvas,
+            VIRTUAL_WIDTH,
+            VIRTUAL_HEIGHT,
+            None,
+        );
     }
 
     /// Virtual `V_DrawPatchFlipped` (`v_video.c:270-328`), horizontally mirrored
-    /// and scaled to the native framebuffer.
+    /// and scaled to the centered 4:3 content canvas.
     pub fn draw_patch_flipped(&mut self, pal_u32: &[u32; 256], x: i32, y: i32, patch: &[u8]) {
-        self.blit_patch(pal_u32, x, y, patch, true, true);
+        let canvas = self.layout().content;
+        self.blit_patch_in_canvas(
+            pal_u32,
+            x,
+            y,
+            patch,
+            true,
+            canvas,
+            VIRTUAL_WIDTH,
+            VIRTUAL_HEIGHT,
+            None,
+        );
     }
-
 }
 
 #[cfg(test)]
@@ -744,7 +1302,426 @@ mod tests {
         assert_eq!(fit_4x3_framebuffer(2560, 1440), (1920, 1440));
         assert_eq!(fit_4x3_framebuffer(1366, 768), (1024, 768));
         assert_eq!(fit_4x3_framebuffer(800, 600), (800, 600));
-        assert_eq!(fit_4x3_framebuffer(100, 100), (VIRTUAL_WIDTH, VIRTUAL_HEIGHT));
+        assert_eq!(fit_4x3_framebuffer(100, 100), (MIN_4X3_WIDTH, MIN_4X3_HEIGHT));
+        assert_eq!(fit_4x3_framebuffer(320, 200), (320, 240));
+        assert_eq!(MIN_4X3_WIDTH * 3, MIN_4X3_HEIGHT * 4);
+    }
+
+    #[test]
+    fn frame_layout_centers_exact_4x3_content_rect_across_aspects() {
+        let cases = [
+            // (W, H, cx, cy, cw, ch)
+            (640usize, 480usize, 0usize, 0usize, 640usize, 480usize),
+            (1280, 720, 160, 0, 960, 720),
+            (1366, 768, 171, 0, 1024, 768),
+            (1920, 1080, 240, 0, 1440, 1080),
+            (1920, 1200, 160, 0, 1600, 1200),
+            (2560, 1080, 560, 0, 1440, 1080),
+            (3440, 1440, 760, 0, 1920, 1440),
+            (1280, 1024, 0, 32, 1280, 960),
+        ];
+        for (w, h, cx, cy, cw, ch) in cases {
+            let layout = FrameLayout::new(w, h);
+            assert_eq!((layout.target_width, layout.target_height), (w, h), "{w}x{h}");
+            assert_eq!(
+                (
+                    layout.content.x,
+                    layout.content.y,
+                    layout.content.width,
+                    layout.content.height
+                ),
+                (cx, cy, cw, ch),
+                "{w}x{h}"
+            );
+            assert_eq!(layout.content.width * 3, layout.content.height * 4, "{w}x{h}");
+            assert_eq!(layout.content.right() + layout.content.x, w, "{w}x{h}");
+            assert_eq!(layout.content.bottom() + layout.content.y, h, "{w}x{h}");
+            assert_eq!(
+                layout.content_is_full_target(),
+                (w, h) == (cw, ch),
+                "{w}x{h}"
+            );
+        }
+
+        let wide = FrameLayout::new(1920, 1080);
+        assert_eq!(wide.statusbar_top(), 907);
+        let stage10 = wide.gameplay_stage(10);
+        assert_eq!(
+            (stage10.x, stage10.y, stage10.width, stage10.height),
+            (0, 0, 1920, 907)
+        );
+        let stage11 = wide.gameplay_stage(11);
+        assert_eq!(
+            (stage11.x, stage11.y, stage11.width, stage11.height),
+            (0, 0, 1920, 1080)
+        );
+
+        let tall = FrameLayout::new(1280, 1024);
+        assert_eq!(tall.statusbar_top(), 838);
+        let tall_stage = tall.gameplay_stage(10);
+        assert_eq!(
+            (tall_stage.x, tall_stage.y, tall_stage.width, tall_stage.height),
+            (0, 32, 1280, 806)
+        );
+        let tall_full = tall.gameplay_stage(11);
+        assert_eq!(
+            (tall_full.x, tall_full.y, tall_full.width, tall_full.height),
+            (0, 32, 1280, 960)
+        );
+
+        // Screenblocks 3..=9 preserve the Vanilla border layout scaled across
+        // the full-width stage (stage height above the statusbar).
+        for blocks in 3..=9 {
+            let stage = wide.gameplay_stage(blocks);
+            assert_eq!(stage.width, 1920);
+            assert_eq!(stage.y, 0);
+            assert_eq!(stage.height, 907);
+        }
+    }
+
+    #[test]
+    fn virtual_2d_patches_map_into_centered_content_not_full_width() {
+        let pal_u32 = test_pal_u32();
+        let (fb_w, fb_h) = (1920usize, 1080usize);
+        let mut fb = Framebuffer::new(fb_w, fb_h);
+        fb.clear(&pal_u32, 0);
+        let layout = fb.layout();
+        let patch = test_solid_patch(3, 4, 0, 0, 9);
+        fb.draw_patch(&pal_u32, 10, 20, &patch);
+        let x0 = layout.virtual_x_to_target(10);
+        let x1 = layout.virtual_x_to_target(13);
+        let y0 = layout.virtual_y_to_target(20);
+        let y1 = layout.virtual_y_to_target(24);
+        assert_eq!((x0, x1), (240 + 45, 240 + 58)); // 10*4.5, 13*4.5 boundaries
+        assert!(x0 >= layout.content.x && x1 <= layout.content.right());
+        for y in 0..fb_h {
+            for x in 0..fb_w {
+                let expected = if x >= x0 && x < x1 && y >= y0 && y < y1 {
+                    pal_u32[9]
+                } else {
+                    pal_u32[0]
+                };
+                assert_eq!(fb.pixels[y * fb_w + x], expected, "pixel ({x},{y})");
+            }
+        }
+        // Side bars receive no patch pixels even for an oversized virtual patch.
+        fb.clear(&pal_u32, 0);
+        let wide_patch = test_solid_patch(320, 200, 0, 0, 12);
+        fb.draw_patch(&pal_u32, 0, 0, &wide_patch);
+        for y in 0..fb_h {
+            for &x in &[0usize, 239, 1680, 1919] {
+                assert_eq!(fb.pixels[y * fb_w + x], pal_u32[0], "bar ({x},{y})");
+            }
+        }
+        assert_eq!(fb.pixels[10 * fb_w + layout.content.x], pal_u32[12]);
+
+        // Flat fills on 4:3 screens stay inside content; bars remain untouched.
+        let mut flat_fb = Framebuffer::new(fb_w, fb_h);
+        let mut flat = [0u8; 4096];
+        flat.fill(42);
+        flat_fb.fill_flat_64(&pal_u32, &flat);
+        for y in 0..fb_h {
+            for x in 0..fb_w {
+                let inside = x >= layout.content.x
+                    && x < layout.content.right()
+                    && y >= layout.content.y
+                    && y < layout.content.bottom();
+                let expected = if inside { pal_u32[42] } else { 0 };
+                assert_eq!(flat_fb.pixels[y * fb_w + x], expected, "pixel ({x},{y})");
+            }
+        }
+    }
+
+    #[test]
+    fn virtual_canvas_never_stretches_and_offcanvas_patches_clip() {
+        let pal_u32 = test_pal_u32();
+        for (fb_w, fb_h) in [(1920usize, 1080usize), (2560, 1080), (1280, 1024)] {
+            let mut fb = Framebuffer::new(fb_w, fb_h);
+            let layout = fb.layout();
+            fb.clear(&pal_u32, 0);
+            let left = test_solid_patch(160, 200, 0, 0, 3);
+            let right = test_solid_patch(160, 200, 0, 0, 4);
+            fb.draw_patch(&pal_u32, 0, 0, &left);
+            fb.draw_patch(&pal_u32, 160, 0, &right);
+            let mid = layout.virtual_x_to_target(160);
+            for y in 0..fb_h {
+                for x in 0..fb_w {
+                    let inside = x >= layout.content.x
+                        && x < layout.content.right()
+                        && y >= layout.content.y
+                        && y < layout.content.bottom();
+                    let expected = if inside {
+                        if x < mid {
+                            pal_u32[3]
+                        } else {
+                            pal_u32[4]
+                        }
+                    } else {
+                        pal_u32[0]
+                    };
+                    assert_eq!(
+                        fb.pixels[y * fb_w + x],
+                        expected,
+                        "{fb_w}x{fb_h} pixel ({x},{y})"
+                    );
+                }
+            }
+            assert_eq!(fb.pixels[layout.content.y * fb_w + layout.content.x], pal_u32[3]);
+            assert_eq!(
+                fb.pixels[(layout.content.bottom() - 1) * fb_w + (layout.content.right() - 1)],
+                pal_u32[4]
+            );
+
+            // Patches crossing any virtual canvas edge are clipped to content;
+            // no pixel may leak into pillarbox or letterbox bars.
+            let mut clipped = Framebuffer::new(fb_w, fb_h);
+            clipped.clear(&pal_u32, 0);
+            let patch = test_solid_patch(40, 40, 0, 0, 7);
+            clipped.draw_patch(&pal_u32, -20, -20, &patch);
+            clipped.draw_patch(&pal_u32, 300, 180, &patch);
+            let mut inside_drawn = false;
+            for y in 0..fb_h {
+                for x in 0..fb_w {
+                    let px = clipped.pixels[y * fb_w + x];
+                    let inside = x >= layout.content.x
+                        && x < layout.content.right()
+                        && y >= layout.content.y
+                        && y < layout.content.bottom();
+                    if inside {
+                        inside_drawn |= px == pal_u32[7];
+                    } else {
+                        assert_eq!(px, pal_u32[0], "{fb_w}x{fb_h} bar ({x},{y})");
+                    }
+                }
+            }
+            assert!(inside_drawn, "{fb_w}x{fb_h} clipped patch must draw inside content");
+        }
+    }
+
+    #[test]
+    fn aspect_ratio_boilerplate_fit_and_resolution_choices() {
+        assert_eq!(fit_16x9_framebuffer(1920, 1080), (1920, 1080));
+        assert_eq!(fit_16x9_framebuffer(1920, 1040), (1840, 1035));
+        assert_eq!(fit_16x9_framebuffer(2560, 1440), (2560, 1440));
+        assert_eq!(fit_16x9_framebuffer(100, 100), (640, 360));
+        assert_eq!(
+            fit_aspect_framebuffer(1366, 768, AspectRatio::SystemNative),
+            (1366, 768)
+        );
+        assert_eq!(
+            fit_aspect_framebuffer(0, 0, AspectRatio::SystemNative),
+            (MIN_4X3_WIDTH, MIN_4X3_HEIGHT)
+        );
+
+        assert!(resolution_matches_aspect(1440, 1080, AspectRatio::Ratio4x3));
+        assert!(!resolution_matches_aspect(1920, 1080, AspectRatio::Ratio4x3));
+        assert!(resolution_matches_aspect(1920, 1080, AspectRatio::Ratio16x9));
+        assert!(!resolution_matches_aspect(1440, 1080, AspectRatio::Ratio16x9));
+
+        let choices_4x3 = resolution_choices(AspectRatio::Ratio4x3, 1920, 1080);
+        assert!(choices_4x3.contains(&(1280, 960)));
+        assert!(choices_4x3.contains(&(1440, 1080)));
+        assert!(choices_4x3.iter().all(|&(w, h)| w <= 1440 && h <= 1080));
+        assert!(choices_4x3.iter().all(|&(w, h)| resolution_matches_aspect(w, h, AspectRatio::Ratio4x3)));
+
+        let choices_16x9 = resolution_choices(AspectRatio::Ratio16x9, 1920, 1080);
+        assert!(!choices_16x9.contains(&(320, 180)));
+        assert!(choices_16x9.contains(&(640, 360)));
+        assert!(choices_16x9.contains(&(1280, 720)));
+        assert!(choices_16x9.contains(&(1920, 1080)));
+        assert!(choices_16x9.iter().all(|&(w, h)| resolution_matches_aspect(w, h, AspectRatio::Ratio16x9)));
+        // Minimum 16:9 presentation target contains a sane centered 4:3
+        // content rectangle (480x360 at x=80).
+        let min_16x9 = FrameLayout::new(640, 360);
+        assert_eq!(
+            (
+                min_16x9.content.x,
+                min_16x9.content.y,
+                min_16x9.content.width,
+                min_16x9.content.height
+            ),
+            (80, 0, 480, 360)
+        );
+
+        assert!(resolution_choices(AspectRatio::SystemNative, 1920, 1080).is_empty());
+    }
+
+    #[test]
+    fn resolve_window_size_honors_aspect_resolution_and_fallback() {
+        // Auto picks the largest fit for the aspect ratio.
+        assert_eq!(
+            resolve_window_size(AspectRatio::Ratio4x3, 0, 0, 1920, 1080),
+            (1440, 1080)
+        );
+        assert_eq!(
+            resolve_window_size(AspectRatio::Ratio16x9, 0, 0, 1920, 1080),
+            (1920, 1080)
+        );
+        // Explicit valid resolution is honored.
+        assert_eq!(
+            resolve_window_size(AspectRatio::Ratio16x9, 1280, 720, 1920, 1080),
+            (1280, 720)
+        );
+        assert_eq!(
+            resolve_window_size(AspectRatio::Ratio4x3, 1024, 768, 1920, 1080),
+            (1024, 768)
+        );
+        // Wrong aspect or too-large resolution falls back to Auto.
+        assert_eq!(
+            resolve_window_size(AspectRatio::Ratio4x3, 1280, 720, 1920, 1080),
+            (1440, 1080)
+        );
+        assert_eq!(
+            resolve_window_size(AspectRatio::Ratio4x3, 1920, 1440, 1920, 1080),
+            (1440, 1080)
+        );
+        // System Native ignores resolution and uses the available client area.
+        assert_eq!(
+            resolve_window_size(AspectRatio::SystemNative, 640, 480, 1366, 768),
+            (1366, 768)
+        );
+    }
+
+    #[test]
+    fn window_size_is_full_presentation_target_with_centered_4x3_content() {
+        // 16:9, System Native, and explicit windowed resolutions all size the
+        // full presentation target/framebuffer; only the 4:3 content rect is
+        // centered inside it (never a separate whole-game 4:3 allocation).
+        let cases = [
+            // aspect, res_w, res_h, avail_w, avail_h, target, content rect
+            (
+                AspectRatio::Ratio4x3,
+                0,
+                0,
+                1920,
+                1080,
+                (1440, 1080),
+                (0, 0, 1440, 1080),
+            ),
+            (
+                AspectRatio::Ratio16x9,
+                0,
+                0,
+                1920,
+                1080,
+                (1920, 1080),
+                (240, 0, 1440, 1080),
+            ),
+            (
+                AspectRatio::SystemNative,
+                0,
+                0,
+                1366,
+                768,
+                (1366, 768),
+                (171, 0, 1024, 768),
+            ),
+            (
+                AspectRatio::Ratio16x9,
+                1280,
+                720,
+                1920,
+                1080,
+                (1280, 720),
+                (160, 0, 960, 720),
+            ),
+            (
+                AspectRatio::SystemNative,
+                640,
+                480,
+                1280,
+                1024,
+                (1280, 1024),
+                (0, 32, 1280, 960),
+            ),
+        ];
+        for (aspect, rw, rh, aw, ah, expected_target, expected_content) in cases {
+            let target = resolve_window_size(aspect, rw, rh, aw, ah);
+            assert_eq!(target, expected_target, "{aspect:?} in {aw}x{ah}");
+            let layout = FrameLayout::new(target.0, target.1);
+            assert_eq!(
+                (layout.target_width, layout.target_height),
+                target,
+                "{aspect:?} framebuffer must be 1:1 with target"
+            );
+            assert_eq!(
+                (
+                    layout.content.x,
+                    layout.content.y,
+                    layout.content.width,
+                    layout.content.height
+                ),
+                expected_content,
+                "{aspect:?} content rect in {aw}x{ah}"
+            );
+        }
+    }
+
+    #[test]
+    fn full_target_present_is_identity_and_content_matches_contained_4x3() {
+        for (target_w, target_h) in [
+            (1920usize, 1080usize),
+            (1280, 720),
+            (1366, 768),
+            (1367, 768),
+            (1280, 1024),
+            (640, 480),
+            (2560, 1080),
+            (3440, 1440),
+        ] {
+            let layout = FrameLayout::new(target_w, target_h);
+            // Normal frames supply source dimensions equal to the target, so
+            // PresentFit::Contain is the full target with no added bars.
+            let full = vudu_platform::present::present_rect(
+                target_w,
+                target_h,
+                target_w,
+                target_h,
+                vudu_platform::PresentFit::Contain,
+            )
+            .unwrap();
+            assert_eq!(
+                (full.x, full.y, full.width, full.height),
+                (0, 0, target_w, target_h),
+                "full-target present at {target_w}x{target_h}"
+            );
+
+            // The centered 4:3 content rect is exactly what contained present
+            // would compute for a 4:3 source inside the same target.
+            assert_eq!(layout.content.width * 3, layout.content.height * 4);
+            let contained = vudu_platform::present::present_rect(
+                layout.content.width,
+                layout.content.height,
+                target_w,
+                target_h,
+                vudu_platform::PresentFit::Contain,
+            )
+            .unwrap();
+            assert_eq!(
+                (
+                    contained.x,
+                    contained.y,
+                    contained.width,
+                    contained.height
+                ),
+                (
+                    layout.content.x,
+                    layout.content.y,
+                    layout.content.width,
+                    layout.content.height
+                ),
+                "content rect at {target_w}x{target_h}"
+            );
+        }
+        // Tiny targets still fall back to an exact 4:3 content minimum.
+        for (w, h) in [(100usize, 100usize), (320, 200)] {
+            let layout = FrameLayout::new(w, h);
+            assert_eq!(
+                (layout.content.width, layout.content.height),
+                (MIN_4X3_WIDTH, MIN_4X3_HEIGHT)
+            );
+            assert_eq!(layout.content.width * 3, layout.content.height * 4);
+        }
     }
 
     #[test]
@@ -840,16 +1817,21 @@ mod tests {
 
         let pal_u32 = test_pal_u32();
         let mut fb = Framebuffer::new(VIRTUAL_WIDTH, VIRTUAL_HEIGHT);
+        let layout = fb.layout();
         fb.draw_patch(&pal_u32, 0, -100, &patch);
-        for y in 0..VIRTUAL_HEIGHT {
-            let expected = if (100..104).contains(&y) {
+        let first_y = layout.virtual_y_to_target(100)..layout.virtual_y_to_target(104);
+        let second_y =
+            layout.virtual_y_to_target(150)..layout.virtual_y_to_target(200).min(fb.height);
+        let x = layout.virtual_x_to_target(0);
+        for y in 0..fb.height {
+            let expected = if first_y.contains(&y) {
                 pal_u32[3]
-            } else if (150..200).contains(&y) {
+            } else if second_y.contains(&y) {
                 pal_u32[5]
             } else {
                 0
             };
-            assert_eq!(fb.pixels[y * VIRTUAL_WIDTH], expected, "row {y}");
+            assert_eq!(fb.pixels[y * fb.width + x], expected, "row {y}");
         }
     }
 
@@ -870,14 +1852,17 @@ mod tests {
 
         let pal_u32 = test_pal_u32();
         let mut fb = Framebuffer::new(VIRTUAL_WIDTH, VIRTUAL_HEIGHT);
+        let layout = fb.layout();
         fb.draw_patch(&pal_u32, 0, 0, &patch);
-        for y in 0..VIRTUAL_HEIGHT {
-            let expected = if (140..150).contains(&y) {
+        let rows = layout.virtual_y_to_target(140)..layout.virtual_y_to_target(150);
+        let x = layout.virtual_x_to_target(0);
+        for y in 0..fb.height {
+            let expected = if rows.contains(&y) {
                 pal_u32[4]
             } else {
                 0
             };
-            assert_eq!(fb.pixels[y * VIRTUAL_WIDTH], expected, "row {y}");
+            assert_eq!(fb.pixels[y * fb.width + x], expected, "row {y}");
         }
     }
 
@@ -1264,5 +2249,94 @@ mod tests {
         assert!(tables.sync_gamma(&pal, &colormap, 3));
         assert_eq!(tables.gamma, 3);
         assert_eq!(tables.pal_u32, pal.palettes[3][0]);
+    }
+
+    #[test]
+    fn backdrop_flat_selection_matches_mode_and_falls_back_when_missing() {
+        assert_eq!(backdrop_flat_name(GameMode::Commercial), "GRNROCK");
+        assert_eq!(backdrop_flat_name(GameMode::Doom1), "FLOOR7_2");
+
+        let commercial = [17u8; 4096];
+        let doom1 = [34u8; 4096];
+        let mut stack = WadStack::new();
+        stack.add_single_lump("GRNROCK", commercial.to_vec());
+        stack.add_single_lump("FLOOR7_2", doom1.to_vec());
+        assert_eq!(
+            load_backdrop_flat(&stack, GameMode::Commercial),
+            Some(commercial)
+        );
+        assert_eq!(load_backdrop_flat(&stack, GameMode::Doom1), Some(doom1));
+
+        // Missing or short lumps fall back to None (opaque black wings).
+        let mut short = WadStack::new();
+        short.add_single_lump("GRNROCK", vec![1u8; 4095]);
+        assert_eq!(load_backdrop_flat(&short, GameMode::Commercial), None);
+        assert_eq!(load_backdrop_flat(&short, GameMode::Doom1), None);
+        assert_eq!(
+            load_backdrop_flat(&WadStack::new(), GameMode::Commercial),
+            None
+        );
+    }
+
+    #[test]
+    fn flash_content_only_keeps_bars_and_wings_untinted() {
+        let mut pal = Palette::from_playpal(&vec![0u8; NUM_PALETTES * 768]);
+        let mut base = [0u32; 256];
+        for i in 0..256usize {
+            let r = i as u32;
+            let g = 255 - i as u32;
+            let b = (i * 7 % 256) as u32;
+            base[i] = (r << 16) | (g << 8) | b;
+        }
+        pal.palettes[0][0] = base;
+        let mut pain = [0u32; 256];
+        for i in 0..256usize {
+            let r = (base[i] >> 16) & 0xFF;
+            let g = (base[i] >> 8) & 0xFF;
+            let b = base[i] & 0xFF;
+            pain[i] = (r << 16) | ((g / 2) << 8) | (b / 4);
+        }
+        pal.palettes[0][1] = pain;
+        let tables = ColorTables::build(&pal, &[], 0);
+
+        let pixel = 0x00C8_6432;
+        let mut expected_tinted = [0u32; 1];
+        assert!(tables.apply_flash(1, &[pixel], &mut expected_tinted));
+        let tinted_pixel = expected_tinted[0];
+        assert_ne!(tinted_pixel, pixel);
+
+        for (w, h) in [(1920usize, 1080usize), (1280, 1024)] {
+            let layout = FrameLayout::new(w, h);
+            let src = vec![pixel; w * h];
+            let mut full = vec![0u32; w * h];
+            let mut content_only = vec![0u32; w * h];
+            assert!(tables.apply_flash(1, &src, &mut full));
+            assert!(tables.apply_flash_content_only(1, &src, &mut content_only, layout));
+
+            for y in 0..h {
+                for x in 0..w {
+                    let in_content = x >= layout.content.x
+                        && x < layout.content.right()
+                        && y >= layout.content.y
+                        && y < layout.content.bottom();
+                    assert_eq!(
+                        full[y * w + x],
+                        tinted_pixel,
+                        "gameplay flash must tint full frame ({x},{y}) at {w}x{h}"
+                    );
+                    let expected = if in_content { tinted_pixel } else { pixel };
+                    assert_eq!(
+                        content_only[y * w + x],
+                        expected,
+                        "automap content-only flash ({x},{y}) at {w}x{h}"
+                    );
+                }
+            }
+
+            // Palette 0 leaves the scratch buffer untouched and reports no work.
+            let mut untouched = vec![0x0012_3456u32; w * h];
+            assert!(!tables.apply_flash_content_only(0, &src, &mut untouched, layout));
+            assert!(untouched.iter().all(|&p| p == 0x0012_3456));
+        }
     }
 }

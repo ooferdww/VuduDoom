@@ -3,7 +3,6 @@ mod config;
 mod demo_io;
 mod render;
 mod save_io;
-mod setup;
 mod sound;
 
 use std::env;
@@ -28,7 +27,9 @@ use doom_sim::weapons::BT_WEAPONSHIFT;
 use doom_sim::rng::DoomRng;
 use doom_wad::map::MapLumps;
 use doom_wad::stack::WadStack;
-use vudu_platform::{AspectMode, DisplayWindow, Key, MouseButton, WindowConfig};
+use vudu_platform::{
+    AspectMode, DisplayWindow, Key, MouseButton, PresentFit, WindowConfig, WindowMode,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RefRow {
@@ -181,7 +182,6 @@ fn usage() -> ! {
     eprintln!("  doom_app <wad_path> -cl <complevel> [-warp <map> | -ep <ep> | -episode <ep> -warp <map> | -warp <ep> <map>] [-skill <1-5>] [-nomonsters] [-fast] [-respawn] [-loadgame <0-5>] [-record <name> [-maxdemo <KB>]] [-file <pwad...>] [-config <path>]");
     eprintln!("    -record is single-player only; documented recording/playback complevels are -cl 2, 3, 4 (DSDA -complevel N).");
     eprintln!("    -record writes <name>.lmp in the current directory; replay with the same -cl (.lmp files do not store compat).");
-    eprintln!("  doom_app [wad_path] --setup [-config <path>]");
     eprintln!("  doom_app <wad_path> -cl <complevel> -playdemo <demo_lmp_or_lump> [-skiptic <tic>] [-file <pwad...>] [-config <path>]");
     eprintln!("  doom_app <wad_path> -cl <complevel> -tel_check -tel_demo <dir_or_lmp> [-tel_csv <dir_or_csv>] [-file <pwad...>] [-trace-rng <tic|s:e>] [-trace-sim <tic|s:e>]");
     process::exit(2);
@@ -273,9 +273,14 @@ fn build_demo_header(
 }
 
 /// App-side menu state changes are not encoded in demo tics, so while recording
-/// only quitting (which finalizes the file cleanly) is permitted.
+/// only quitting (which finalizes the file cleanly) and non-sim settings changes
+/// are permitted.
 fn recording_blocks_menu_command(cmd: &render::menu::MenuCommand, recording: bool) -> bool {
-    recording && !matches!(cmd, render::menu::MenuCommand::Quit)
+    recording
+        && !matches!(
+            cmd,
+            render::menu::MenuCommand::Quit | render::menu::MenuCommand::SettingsChanged
+        )
 }
 
 /// Interactive single-player ticks (Level, Intermission, Finale/ending, cast,
@@ -335,10 +340,140 @@ fn load_wad_stack(iwad_path: &str, pwad_paths: &[String]) -> WadStack {
     stack
 }
 
+fn open_app_window(
+    title: &str,
+    window_width: usize,
+    window_height: usize,
+    window_mode: WindowMode,
+) -> Result<DisplayWindow, vudu_platform::PlatformError> {
+    let mut config = WindowConfig::new(title, window_width, window_height, 1);
+    config.aspect_mode = AspectMode::SquarePixels;
+    config.present_fit = PresentFit::Contain;
+    config.window_mode = window_mode;
+    DisplayWindow::open(config)
+}
+
+/// Resolve the requested windowed client/presentation-target size from
+/// aspect/resolution and the available client area of the window's current
+/// monitor. The renderer framebuffer is allocated 1:1 with this target.
+fn windowed_target_size(
+    cfg: &config::DoomConfig,
+    avail: (usize, usize),
+) -> (usize, usize) {
+    render::resolve_window_size(
+        cfg.aspect_ratio,
+        cfg.resolution_width,
+        cfg.resolution_height,
+        avail.0,
+        avail.1,
+    )
+}
+
+/// Full-target renderer framebuffer: 1:1 with the active presentation target
+/// (windowed client area or fullscreen monitor bounds). The centered 4:3
+/// content rectangle is derived inside the framebuffer via `FrameLayout`.
+fn presentation_framebuffer_size(target: (usize, usize)) -> (usize, usize) {
+    (target.0.max(1), target.1.max(1))
+}
+
+/// Presentation classification for the current game state/layer. Gameplay is
+/// widescreen full-target 3D; automap is a centered 4:3 map with the special
+/// full-width statusbar row; title/intermission/finale are 4:3 screens. Menus
+/// and HUD messages are 4:3 overlays that never clear or resize the background.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScreenClass {
+    Gameplay3d,
+    Automap,
+    Intermission,
+    Finale,
+    DemoScreen,
+}
+
+impl ScreenClass {
+    fn classify(gamestate: GameState, automap_active: bool) -> Self {
+        match gamestate {
+            GameState::Level if automap_active => Self::Automap,
+            GameState::Level => Self::Gameplay3d,
+            GameState::Intermission => Self::Intermission,
+            GameState::Finale => Self::Finale,
+            GameState::DemoScreen => Self::DemoScreen,
+        }
+    }
+
+    /// Vanilla `ST_Drawer` statusbar context: fullscreen (`screenblocks == 11`)
+    /// hides it in 3D gameplay, while automap always forces it on.
+    fn shows_statusbar(self, screenblocks: u8) -> bool {
+        match self {
+            Self::Automap => true,
+            Self::Gameplay3d => screenblocks < 11,
+            Self::Intermission | Self::Finale | Self::DemoScreen => false,
+        }
+    }
+}
+
+fn choose_display_area(
+    window_area: Option<(usize, usize)>,
+    primary_area: Option<(usize, usize)>,
+    fallback: (usize, usize),
+) -> (usize, usize) {
+    window_area
+        .or(primary_area)
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .unwrap_or(fallback)
+}
+
+/// Apply a new presentation target (live client/monitor size) to the renderer
+/// allocations. Full-target framebuffer, flash scratch, and wipe state are
+/// rebuilt together; `FrameLayout` derives the centered 4:3 content/layout from
+/// the new framebuffer dimensions on every draw. Returns `true` when an
+/// allocation changed.
+fn apply_presentation_target(
+    client: (usize, usize),
+    present_target: &mut (usize, usize),
+    fb: &mut render::Framebuffer,
+    rgb: &mut Vec<u32>,
+    wipe: &mut render::wipe::ScreenWipe,
+) -> bool {
+    if client.0 == 0 || client.1 == 0 || client == *present_target {
+        return false;
+    }
+    *present_target = client;
+    let (fb_w, fb_h) = presentation_framebuffer_size(client);
+    if (fb_w, fb_h) == (fb.width, fb.height) {
+        return false;
+    }
+    *fb = render::Framebuffer::new(fb_w, fb_h);
+    *rgb = vec![0u32; fb_w * fb_h];
+    *wipe = render::wipe::ScreenWipe::new();
+    true
+}
+
+/// Keep the renderer framebuffer sized to the live platform client target.
+/// Covers synchronous window resize/mode changes and asynchronous X11
+/// `ConfigureNotify` updates without touching simulation or menu state.
+fn sync_presentation_target(
+    window: &DisplayWindow,
+    present_target: &mut (usize, usize),
+    fb: &mut render::Framebuffer,
+    rgb: &mut Vec<u32>,
+    wipe: &mut render::wipe::ScreenWipe,
+) -> bool {
+    apply_presentation_target(
+        window.client_size(),
+        present_target,
+        fb,
+        rgb,
+        wipe,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_screen_wipe(
     window: &mut DisplayWindow,
     pal_u32: &[u32; 256],
+    present_target: &mut (usize, usize),
     fb: &mut render::Framebuffer,
+    rgb: &mut Vec<u32>,
     wipe: &mut render::wipe::ScreenWipe,
     start_pixels: &[u32],
     end_pixels: &[u32],
@@ -347,21 +482,29 @@ fn run_screen_wipe(
     allow_escape_abort: bool,
     menu: Option<&render::menu::Menu>,
 ) -> bool {
-    let fb_w = fb.width;
-    let fb_h = fb.height;
-    wipe.init_melt(fb_w, fb_h, start_pixels, end_pixels);
+    wipe.init_melt(fb.width, fb.height, start_pixels, end_pixels);
     *next_tic = Instant::now();
     loop {
         window.poll_events();
         if !window.is_open() || (allow_escape_abort && window.escape_pressed()) {
             return false;
         }
+        // A live resize/mode change invalidates both full-target snapshots. Sync
+        // the new target (reallocating fb/rgb/wipe) and abort this melt cleanly;
+        // the outer loop immediately redraws the transitioned frame at the new
+        // dimensions without replaying the wipe.
+        if sync_presentation_target(window, present_target, fb, rgb, wipe) {
+            *next_tic = Instant::now();
+            return true;
+        }
         let done = wipe.step_melt(fb);
         if let Some(m) = menu {
+            // Menu overlay stays anchored to the centered 4:3 content on top
+            // of the full-target melt.
             m.draw(fb, pal_u32);
         }
-        // Wipes always present the base palette (no flash tint).
-        window.present_argb(&fb.pixels, fb_w, fb_h);
+        // Wipes always present the full target with the base palette (no flash).
+        window.present_argb(&fb.pixels, fb.width, fb.height);
         *next_tic += tic_dur;
         let now = Instant::now();
         if *next_tic > now {
@@ -478,34 +621,44 @@ fn run_interactive_map(
     } else {
         "Vudu Doom".to_string()
     };
-    let avail = vudu_platform::primary_window_client_area().unwrap_or((640, 480));
-    let (fb_width, fb_height) = render::fit_4x3_framebuffer(avail.0, avail.1);
-    let mut window_config = WindowConfig::new(title, fb_width, fb_height, 1);
-    window_config.aspect_mode = AspectMode::SquarePixels;
-    let mut window = DisplayWindow::open(window_config).unwrap_or_else(|e| {
+    let fallback_avail = vudu_platform::primary_window_client_area().unwrap_or((640, 480));
+    let (window_width, window_height) = windowed_target_size(cfg, fallback_avail);
+    let mut window = open_app_window(
+        title.as_str(),
+        window_width,
+        window_height,
+        cfg.window_mode,
+    )
+    .unwrap_or_else(|e| {
         eprintln!("Failed to open window: {}", e);
         process::exit(1);
     });
+    // Reflect the mode actually active after open (for example if a platform
+    // fullscreen request fell back to windowed).
+    cfg.window_mode = window.window_mode();
+    let mut present_target = window.client_size();
+    let mut display_area = choose_display_area(
+        window.windowed_client_area(),
+        vudu_platform::primary_window_client_area(),
+        fallback_avail,
+    );
+    let (fb_width, fb_height) = presentation_framebuffer_size(present_target);
 
     let playpal = stack.lump_data_by_name("PLAYPAL").unwrap_or_else(|| {
         eprintln!("PLAYPAL lump not found in WAD");
         process::exit(1);
     });
     let mut pal = render::Palette::from_playpal(playpal);
+    let backdrop_flat = render::load_backdrop_flat(stack, mode);
     let mut sbar = render::statusbar::StatusBar::load(|name| stack.lump_data_by_name(name));
+    sbar.set_backdrop(backdrop_flat);
     sbar.start(&body);
     let mut hud = render::hud::HudMessenger::load(stack);
     hud.start(map_mission, episode, current_map);
     let mut menu = render::menu::Menu::load(stack, mode);
-    menu.screen_size = (cfg.screenblocks.clamp(3, 11) - 3) as u8;
-    menu.detail_level = if cfg.detaillevel != 0 { 1 } else { 0 };
-    menu.sfx_volume = cfg.sfx_volume.clamp(0, 15) as u8;
-    menu.music_volume = cfg.music_volume.clamp(0, 15) as u8;
-    menu.mouse_sensitivity = cfg.mouse_sensitivity.clamp(0, 9) as u8;
-    menu.show_messages = cfg.show_messages != 0;
-    menu.usegamma = cfg.usegamma.clamp(0, 4) as usize;
+    menu.sync_from_config(cfg, display_area);
     pal.set_gamma(menu.usegamma);
-    let view_border = render::viewport::ViewBorder::load(stack, mode);
+    let view_border = render::viewport::ViewBorder::load(stack, backdrop_flat);
     let pause_patch = stack.lump_data_by_name("M_PAUSE").map(|b| b.to_vec());
     let wi_render = render::intermission::IntermissionRenderer::load(stack);
     let fin_render = render::finale::FinaleRenderer::load(stack);
@@ -533,7 +686,7 @@ fn run_interactive_map(
         Some(std::path::Path::new(&cfg.soundfont))
     };
     let mut sound = sound::DoomSound::new(stack, menu.sfx_volume, menu.music_volume, sf_path);
-    sound.set_num_channels(cfg.snd_channels.clamp(1, 8) as usize);
+    sound.set_num_channels(menu.snd_channels as usize);
 
     let mut gamestate = if demo_playback || start.autostart {
         if !(demo_playback && skiptic > 0) {
@@ -784,6 +937,21 @@ fn run_interactive_map(
         window.poll_events();
         if !window.is_open() {
             break;
+        }
+        // Follow platform-driven target changes (async X11 fullscreen resize or
+        // WM/monitor changes) and sync mode changes back to config/menu.
+        sync_presentation_target(&window, &mut present_target, &mut fb, &mut rgb, &mut wipe);
+        let live_mode = window.window_mode();
+        if live_mode != menu.window_mode {
+            menu.window_mode = live_mode;
+            cfg.window_mode = live_mode;
+            display_area = choose_display_area(
+                window.windowed_client_area(),
+                vudu_platform::primary_window_client_area(),
+                display_area,
+            );
+            menu.set_display_area(display_area);
+            let _ = cfg.save(config_path);
         }
         // Vanilla `G_WriteDemoTiccmd` (`g_game.c:1508-1509`): `q` stops recording.
         if recorder.is_some() && window.is_key_down(Key::Char('q')) {
@@ -1058,6 +1226,46 @@ fn run_interactive_map(
                         sound.start_music(stack, sound::title_music(mode));
                         wipe_gamestate = None;
                         gameaction = GameAction::Nothing;
+                    }
+                    render::menu::MenuCommand::SettingsChanged => {
+                        menu.write_to_config(cfg);
+                        if let Err(err) = window.set_window_mode(cfg.window_mode) {
+                            eprintln!("Failed to set window mode: {}", err);
+                        }
+                        let live_mode = window.window_mode();
+                        if live_mode != cfg.window_mode {
+                            cfg.window_mode = live_mode;
+                            menu.window_mode = live_mode;
+                        }
+                        display_area = choose_display_area(
+                            window.windowed_client_area(),
+                            vudu_platform::primary_window_client_area(),
+                            display_area,
+                        );
+                        menu.set_display_area(display_area);
+                        // Resolution/aspect changes resize the existing window in
+                        // place on its current monitor; fullscreen covers the
+                        // monitor and remembers the windowed target for exit.
+                        if window.window_mode() == WindowMode::Windowed {
+                            let (want_w, want_h) = windowed_target_size(cfg, display_area);
+                            if window.client_size() != (want_w, want_h) {
+                                if let Err(err) = window.resize_windowed_client(want_w, want_h) {
+                                    eprintln!(
+                                        "Failed to resize window to {}x{}: {}",
+                                        want_w, want_h, err
+                                    );
+                                }
+                            }
+                        }
+                        let _ = cfg.save(config_path);
+                        sound.set_num_channels(cfg.snd_channels.clamp(1, 8) as usize);
+                        sync_presentation_target(
+                            &window,
+                            &mut present_target,
+                            &mut fb,
+                            &mut rgb,
+                            &mut wipe,
+                        );
                     }
                     render::menu::MenuCommand::Quit => {
                         quit_requested = true;
@@ -1687,86 +1895,114 @@ fn run_interactive_map(
         tables.sync_gamma(&pal, atlas.colormap_lump(), menu.usegamma);
 
         let need_wipe = wipe_gamestate != Some(gamestate);
+        // Full-target snapshots: 4:3 screens already include their black bars,
+        // and gameplay includes the full-width 3D view + statusbar composition.
         let start_pixels = if need_wipe {
             Some(fb.pixels.clone())
         } else {
             None
         };
 
-        match gamestate {
-            GameState::Level => {
-                let screenblocks = menu.screen_size + 3;
-                if automap.is_active() {
-                    // Vanilla `D_Display`: automap replaces the 3D viewport, the
-                    // status bar is forced on (`ST_Drawer` with `automapactive`),
-                    // and the pause pic sits at y = 4 on top of the automap.
-                    automap.draw(
+        let screen = ScreenClass::classify(gamestate, automap.is_active());
+        let screenblocks = menu.screen_size + 3;
+        match screen {
+            ScreenClass::Automap => {
+                // Vanilla `D_Display`: automap replaces the 3D viewport with a
+                // centered 4:3 map, the status bar is forced on (`ST_Drawer`
+                // with `automapactive`), and the pause pic sits at y = 4 on
+                // top of the automap's centered canvas.
+                automap.draw(
+                    &mut fb,
+                    &tables.pal_u32,
+                    &level,
+                    &body,
+                    vp_renderer.mapped_lines(),
+                );
+                if screen.shows_statusbar(screenblocks) {
+                    sbar.draw(&mut fb, &tables.pal_u32, &body);
+                }
+                hud.draw(&mut fb, &tables.pal_u32, true);
+                if paused {
+                    if let Some(patch) = pause_patch.as_deref() {
+                        fb.draw_patch(&tables.pal_u32, 126, 4, patch);
+                    }
+                }
+            }
+            ScreenClass::Gameplay3d => {
+                // On non-4:3 targets clear the full target so letterbox rows
+                // and not-yet-filled statusbar wings stay black.
+                let layout = fb.layout();
+                if !layout.content_is_full_target() {
+                    fb.clear(&tables.pal_u32, 0);
+                }
+                if screenblocks < 10 {
+                    view_border.draw(&mut fb, &tables.pal_u32, screenblocks);
+                }
+                render::viewport::render_viewport(
+                    &mut fb,
+                    &mut vp_renderer,
+                    &tables,
+                    &body,
+                    &level,
+                    &rmap,
+                    &atlas,
+                    screenblocks,
+                    0, // Graphic Detail Low/High removed: always high detail.
+                );
+                if screen.shows_statusbar(screenblocks) {
+                    sbar.draw(&mut fb, &tables.pal_u32, &body);
+                    // At the maximum display with the statusbar still visible
+                    // (`screenblocks == 10`), the screenblocks bottom border
+                    // forms the upper part of the statusbar side wings; the
+                    // centered STBAR content drawn above stays untouched.
+                    view_border.draw_statusbar_wing_border(
                         &mut fb,
                         &tables.pal_u32,
-                        &level,
-                        &body,
-                        vp_renderer.mapped_lines(),
-                    );
-                    sbar.draw(&mut fb, &tables.pal_u32, &body);
-                    hud.draw(&mut fb, &tables.pal_u32, true);
-                    if paused {
-                        if let Some(patch) = pause_patch.as_deref() {
-                            fb.draw_patch(&tables.pal_u32, 126, 4, patch);
-                        }
-                    }
-                } else {
-                    if screenblocks < 10 {
-                        view_border.draw(&mut fb, &tables.pal_u32, screenblocks);
-                    }
-                    render::viewport::render_viewport(
-                        &mut fb,
-                        &mut vp_renderer,
-                        &tables,
-                        &body,
-                        &level,
-                        &rmap,
-                        &atlas,
                         screenblocks,
-                        menu.detail_level,
                     );
-                    if screenblocks < 11 {
-                        sbar.draw(&mut fb, &tables.pal_u32, &body);
-                    }
-                    hud.draw(&mut fb, &tables.pal_u32, false);
-                    if paused {
-                        if let Some(patch) = pause_patch.as_deref() {
-                            let view = render::viewport::virtual_view_rect(screenblocks);
-                            let px = view.x as i32 + (view.width as i32 - 68) / 2;
-                            let py = view.y as i32 + 4;
-                            fb.draw_patch(&tables.pal_u32, px, py, patch);
-                        }
+                }
+                hud.draw(&mut fb, &tables.pal_u32, false);
+                if paused {
+                    if let Some(patch) = pause_patch.as_deref() {
+                        let view = render::viewport::virtual_view_rect(screenblocks);
+                        let px = view.x as i32 + (view.width as i32 - 68) / 2;
+                        let py = view.y as i32 + 4;
+                        fb.draw_patch(&tables.pal_u32, px, py, patch);
                     }
                 }
             }
-            GameState::Intermission => {
+            ScreenClass::Intermission => {
                 if let Some(wi) = intermission.as_ref() {
                     wi_render.draw(&mut fb, &tables.pal_u32, wi);
+                } else {
+                    // 4:3 screen with no data: still clear the full target so
+                    // widescreen/letterbox bars stay black.
+                    fb.clear(&tables.pal_u32, 0);
                 }
             }
-            GameState::Finale => {
+            ScreenClass::Finale => {
                 if let Some(fin) = finale.as_ref() {
                     fin_render.draw(&mut fb, &tables.pal_u32, fin, &atlas);
                 } else {
                     fb.clear(&tables.pal_u32, 0);
                 }
             }
-            GameState::DemoScreen => {
+            ScreenClass::DemoScreen => {
                 menu.draw_title(&mut fb, &tables.pal_u32);
             }
         }
 
         if let Some(start) = start_pixels {
+            // The next frame (including black bars for 4:3 screens) is the end
+            // image; the melt spans the entire presentation target.
             let end = fb.pixels.clone();
             wipe_gamestate = Some(gamestate);
             if !run_screen_wipe(
                 &mut window,
                 &tables.pal_u32,
+                &mut present_target,
                 &mut fb,
+                &mut rgb,
                 &mut wipe,
                 &start,
                 &end,
@@ -1778,13 +2014,23 @@ fn run_interactive_map(
                 break;
             }
         } else {
+            // Menus/pause/modal text are 4:3 content-anchored overlays for
+            // every screen class; they never clear the background behind them.
             menu.draw(&mut fb, &tables.pal_u32);
             let pal_idx = if gamestate == GameState::Level {
                 body.active_palette()
             } else {
                 0
             };
-            if tables.apply_flash(pal_idx, &fb.pixels, &mut rgb) {
+            // Gameplay flashes the whole frame (3D view, STBAR, statusbar
+            // wings). Automap is a 4:3 map screen: only `content` is tinted
+            // while side bars and statusbar wings stay at the base palette.
+            let flashed = if screen == ScreenClass::Automap {
+                tables.apply_flash_content_only(pal_idx, &fb.pixels, &mut rgb, fb.layout())
+            } else {
+                tables.apply_flash(pal_idx, &fb.pixels, &mut rgb)
+            };
+            if flashed {
                 // Base-palette render plus gamma-aware SWAR flash tint.
                 window.present_argb(&rgb, fb.width, fb.height);
             } else {
@@ -1806,13 +2052,7 @@ fn run_interactive_map(
     finalize_recording!();
 
     // Sync in-game menu settings back to `DoomConfig` and persist (`M_SaveDefaults`).
-    cfg.screenblocks = menu.screen_size as i32 + 3;
-    cfg.detaillevel = menu.detail_level as i32;
-    cfg.sfx_volume = menu.sfx_volume as i32;
-    cfg.music_volume = menu.music_volume as i32;
-    cfg.mouse_sensitivity = menu.mouse_sensitivity as i32;
-    cfg.show_messages = i32::from(menu.show_messages);
-    cfg.usegamma = menu.usegamma as i32;
+    menu.write_to_config(cfg);
     let _ = cfg.save(config_path);
 }
 
@@ -1825,7 +2065,6 @@ fn main() {
     let mut tel_csv: Option<String> = None;
     let mut trace_rng: Option<(usize, usize)> = None;
     let mut trace_sim: Option<(usize, usize)> = None;
-    let mut setup_mode = false;
     let mut ep_arg: Option<u8> = None;
     let mut warp_args: Option<Vec<u8>> = None;
     let mut skill_arg: Option<u8> = None;
@@ -2014,7 +2253,6 @@ fn main() {
                     i += 1;
                 }
             }
-            "--setup" => setup_mode = true,
             "-nomonsters" => nomonsters = true,
             "-fast" => fast = true,
             "-respawn" => respawn = true,
@@ -2100,13 +2338,6 @@ fn main() {
     }
 
     let mut cfg = config::DoomConfig::load(&config_path);
-
-    if setup_mode {
-        let outcome = setup::run_setup(&mut cfg, &config_path);
-        if outcome != setup::SetupOutcome::LaunchGame || args.is_empty() {
-            return;
-        }
-    }
 
     if let Some(demo_name) = playdemo_arg {
         if args.len() != 1 {
@@ -2863,6 +3094,164 @@ mod tests {
     }
 
     #[test]
+    fn display_target_helpers_prefer_current_monitor_and_build_full_target() {
+        assert_eq!(
+            choose_display_area(Some((1600, 900)), Some((1920, 1040)), (640, 480)),
+            (1600, 900)
+        );
+        assert_eq!(
+            choose_display_area(None, Some((1920, 1040)), (640, 480)),
+            (1920, 1040)
+        );
+        assert_eq!(choose_display_area(Some((0, 0)), None, (640, 480)), (640, 480));
+
+        let mut cfg = config::DoomConfig::default();
+        cfg.aspect_ratio = config::AspectRatio::Ratio16x9;
+        cfg.resolution_width = 1280;
+        cfg.resolution_height = 720;
+        // Windowed resolution is remembered independently of fullscreen.
+        let win = windowed_target_size(&cfg, (1600, 900));
+        assert_eq!(win, (1280, 720));
+        // The framebuffer is full presentation target; only the 4:3 content
+        // rectangle is centered inside it by FrameLayout.
+        assert_eq!(presentation_framebuffer_size(win), (1280, 720));
+        let win_layout = render::FrameLayout::new(win.0, win.1);
+        assert_eq!(
+            (
+                win_layout.content.x,
+                win_layout.content.y,
+                win_layout.content.width,
+                win_layout.content.height
+            ),
+            (160, 0, 960, 720)
+        );
+        let wide = presentation_framebuffer_size((1920, 1080));
+        assert_eq!(wide, (1920, 1080));
+        let wide_layout = render::FrameLayout::new(wide.0, wide.1);
+        assert_eq!(
+            (
+                wide_layout.content.x,
+                wide_layout.content.y,
+                wide_layout.content.width,
+                wide_layout.content.height
+            ),
+            (240, 0, 1440, 1080)
+        );
+        let tall = presentation_framebuffer_size((1280, 1024));
+        assert_eq!(tall, (1280, 1024));
+        let tall_layout = render::FrameLayout::new(tall.0, tall.1);
+        assert_eq!(
+            (
+                tall_layout.content.x,
+                tall_layout.content.y,
+                tall_layout.content.width,
+                tall_layout.content.height
+            ),
+            (0, 32, 1280, 960)
+        );
+        // Returning to windowed reuses the persisted remembered resolution.
+        assert_eq!(windowed_target_size(&cfg, (1600, 900)), (1280, 720));
+        // System Native ignores the remembered resolution.
+        cfg.aspect_ratio = config::AspectRatio::SystemNative;
+        let native = windowed_target_size(&cfg, (1366, 768));
+        assert_eq!(native, (1366, 768));
+        assert_eq!(presentation_framebuffer_size(native), (1366, 768));
+        let native_layout = render::FrameLayout::new(native.0, native.1);
+        assert_eq!(
+            (
+                native_layout.content.x,
+                native_layout.content.y,
+                native_layout.content.width,
+                native_layout.content.height
+            ),
+            (171, 0, 1024, 768)
+        );
+    }
+
+    #[test]
+    fn apply_presentation_target_rebuilds_full_target_scratch_and_wipe() {
+        let mut present_target = (640usize, 480usize);
+        let mut fb = render::Framebuffer::new(640, 480);
+        fb.clear_u32(7);
+        let mut rgb = vec![9u32; 640 * 480];
+        let mut wipe = render::wipe::ScreenWipe::new();
+        let old = vec![1u32; 640 * 480];
+        wipe.init_melt(640, 480, &old, &old);
+
+        // Zero dimensions are ignored; re-applying the current target is a
+        // no-op and preserves existing pixels/scratch/wipe state.
+        assert!(!apply_presentation_target(
+            (0, 0),
+            &mut present_target,
+            &mut fb,
+            &mut rgb,
+            &mut wipe
+        ));
+        assert!(!apply_presentation_target(
+            (640, 480),
+            &mut present_target,
+            &mut fb,
+            &mut rgb,
+            &mut wipe
+        ));
+        assert_eq!(present_target, (640, 480));
+        assert!(fb.pixels.iter().all(|&p| p == 7));
+        assert!(rgb.iter().all(|&p| p == 9));
+
+        // Live resize/mode change reallocates full-target fb + scratch 1:1 and
+        // resets in-progress wipe state; FrameLayout derives new centered content.
+        assert!(apply_presentation_target(
+            (1920, 1080),
+            &mut present_target,
+            &mut fb,
+            &mut rgb,
+            &mut wipe
+        ));
+        assert_eq!(present_target, (1920, 1080));
+        assert_eq!((fb.width, fb.height), (1920, 1080));
+        assert_eq!(fb.pixels.len(), 1920 * 1080);
+        assert_eq!(rgb.len(), 1920 * 1080);
+        assert!(rgb.iter().all(|&p| p == 0));
+        let wide_layout = fb.layout();
+        assert_eq!(
+            (
+                wide_layout.content.x,
+                wide_layout.content.y,
+                wide_layout.content.width,
+                wide_layout.content.height
+            ),
+            (240, 0, 1440, 1080)
+        );
+
+        // Letterboxed 5:4 target is also full-target 1:1 (content stays centered).
+        assert!(apply_presentation_target(
+            (1280, 1024),
+            &mut present_target,
+            &mut fb,
+            &mut rgb,
+            &mut wipe
+        ));
+        assert_eq!((fb.width, fb.height), (1280, 1024));
+        assert_eq!(rgb.len(), 1280 * 1024);
+        let tall_layout = fb.layout();
+        assert_eq!(
+            (
+                tall_layout.content.x,
+                tall_layout.content.y,
+                tall_layout.content.width,
+                tall_layout.content.height
+            ),
+            (0, 32, 1280, 960)
+        );
+        // A stale 640x480 wipe cannot survive the target change: stepping the
+        // reset wipe on the old dimensions must be a no-op.
+        let mut stale_fb = render::Framebuffer::new(640, 480);
+        stale_fb.clear_u32(0x00AB_CDEF);
+        assert!(wipe.step_melt(&mut stale_fb));
+        assert!(stale_fb.pixels.iter().all(|&p| p == 0x00AB_CDEF));
+    }
+
+    #[test]
     fn recording_header_encodes_raw_flags_for_all_combinations() {
         for bits in 0..8u8 {
             let raw_respawn = bits & 1 != 0;
@@ -2983,6 +3372,48 @@ mod tests {
             &render::menu::MenuCommand::Quit,
             true
         ));
+        assert!(!recording_blocks_menu_command(
+            &render::menu::MenuCommand::SettingsChanged,
+            true
+        ));
+    }
+
+    #[test]
+    fn screen_classification_separates_gameplay_from_4x3_screens_and_automap() {
+        assert_eq!(
+            ScreenClass::classify(GameState::Level, false),
+            ScreenClass::Gameplay3d
+        );
+        assert_eq!(
+            ScreenClass::classify(GameState::Level, true),
+            ScreenClass::Automap
+        );
+        assert_eq!(
+            ScreenClass::classify(GameState::Intermission, false),
+            ScreenClass::Intermission
+        );
+        assert_eq!(
+            ScreenClass::classify(GameState::Finale, false),
+            ScreenClass::Finale
+        );
+        assert_eq!(
+            ScreenClass::classify(GameState::DemoScreen, false),
+            ScreenClass::DemoScreen
+        );
+
+        // Gameplay hides the statusbar at screenblocks 11; automap always forces
+        // it on; non-gameplay 4:3 screens never draw it.
+        assert!(ScreenClass::Gameplay3d.shows_statusbar(10));
+        assert!(!ScreenClass::Gameplay3d.shows_statusbar(11));
+        assert!(ScreenClass::Automap.shows_statusbar(11));
+        for screen in [
+            ScreenClass::Intermission,
+            ScreenClass::Finale,
+            ScreenClass::DemoScreen,
+        ] {
+            assert!(!screen.shows_statusbar(10));
+            assert!(!screen.shows_statusbar(11));
+        }
     }
 
     #[test]

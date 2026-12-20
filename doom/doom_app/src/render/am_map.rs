@@ -15,7 +15,8 @@ use vudu_platform::Key;
 use crate::cheats::{key_to_doom_byte, CheatSeq};
 
 use super::{
-    virtual_to_native_boundary, Framebuffer, VIRTUAL_HEIGHT, VIRTUAL_VIEW_HEIGHT, VIRTUAL_WIDTH,
+    virtual_to_native_boundary, FrameLayout, Framebuffer, VIRTUAL_HEIGHT, VIRTUAL_VIEW_HEIGHT,
+    VIRTUAL_WIDTH,
 };
 
 // Vanilla automap color table (`am_map.c:52-85`). Colors are palette indices.
@@ -53,13 +54,13 @@ const LEVEL_INIT_SCALE_DIV: Fixed = Fixed(45875); // (int)(0.7 * FRACUNIT)
 const FINIT_WIDTH: i32 = VIRTUAL_WIDTH as i32;
 const FINIT_HEIGHT: i32 = VIRTUAL_VIEW_HEIGHT as i32;
 
-/// Native automap window height above the scaled status bar. Matches the
-/// virtual `168/200` viewport boundary that `StatusBar::draw` paints from.
+/// Native automap window height above the status bar, derived from the
+/// centered 4:3 content height (virtual `168/200` boundary).
 #[inline]
-fn native_map_height(fb_height: usize) -> i32 {
+fn native_map_height(content_height: usize) -> i32 {
     virtual_to_native_boundary(
         VIRTUAL_VIEW_HEIGHT as i32,
-        fb_height,
+        content_height,
         VIRTUAL_HEIGHT,
     ) as i32
 }
@@ -512,15 +513,18 @@ impl Automap {
         self.max_scale_mtof = max_scale_mtof;
     }
 
-    /// Configure the native automap window (`f_x = f_y = 0`, full native width,
-    /// native height above the scaled status bar). Returns `true` when the
-    /// window dimensions changed.
-    fn set_window_size(&mut self, fb_width: usize, fb_height: usize) -> bool {
-        let f_w = fb_width.max(1) as i32;
-        let f_h = native_map_height(fb_height).max(1);
-        if self.f_x != 0 || self.f_y != 0 || self.f_w != f_w || self.f_h != f_h {
-            self.f_x = 0;
-            self.f_y = 0;
+    /// Configure the native automap window as the centered 4:3 content frame
+    /// above the status bar. Returns `true` when the window dimensions changed.
+    fn set_window_size(&mut self, layout: FrameLayout) -> bool {
+        let f_x = layout.content.x as i32;
+        let f_y = layout.content.y as i32;
+        let f_w = layout.content.width.min(layout.target_width).max(1) as i32;
+        let f_h = native_map_height(layout.content.height)
+            .min(layout.target_height as i32)
+            .max(1);
+        if self.f_x != f_x || self.f_y != f_y || self.f_w != f_w || self.f_h != f_h {
+            self.f_x = f_x;
+            self.f_y = f_y;
             self.f_w = f_w;
             self.f_h = f_h;
             true
@@ -612,7 +616,7 @@ impl Automap {
         if self.active {
             self.stop();
         }
-        if self.set_window_size(fb_width, fb_height) {
+        if self.set_window_size(FrameLayout::new(fb_width, fb_height)) {
             // Recompute level bounds/zoom for the new native window.
             self.last_level = -1;
             self.last_episode = -1;
@@ -1432,11 +1436,14 @@ impl Automap {
 
     fn draw_marks(&self, fb: &mut Framebuffer, pal_u32: &[u32; 256]) {
         // Vanilla mark patches are 5x6 virtual pixels (`am_map.c:1315-1316`).
-        // Scale their bounds and drawing to the native automap pixels.
+        // Scale their bounds and drawing to the native 4:3 content pixels.
+        let layout = fb.layout();
+        let content_w = layout.content.width.max(1) as i64;
+        let content_h = layout.content.height.max(1) as i64;
         let w = 5;
         let h = 6;
-        let mark_w = (w as i64 * fb.width as i64 / VIRTUAL_WIDTH as i64) as i32;
-        let mark_h = (h as i64 * fb.height as i64 / VIRTUAL_HEIGHT as i64) as i32;
+        let mark_w = (w as i64 * content_w / VIRTUAL_WIDTH as i64) as i32;
+        let mark_h = (h as i64 * content_h / VIRTUAL_HEIGHT as i64) as i32;
         for i in 0..AM_NUMMARKPOINTS {
             if self.markpoints[i].x != Fixed(-1) {
                 let fx = self.cxmtof(self.markpoints[i].x);
@@ -1449,11 +1456,11 @@ impl Automap {
                     if let Some(patch) = &self.marknums[i] {
                         // Convert the native map anchor back to the virtual 2D
                         // coordinate space; `draw_patch` scales the patch pixels
-                        // to the native framebuffer.
-                        let vx = (fx as i64 * VIRTUAL_WIDTH as i64
-                            / fb.width.max(1) as i64) as i32;
-                        let vy = (fy as i64 * VIRTUAL_HEIGHT as i64
-                            / fb.height.max(1) as i64) as i32;
+                        // to the centered 4:3 content canvas.
+                        let vx = (((fx - layout.content.x as i32) as i64 * VIRTUAL_WIDTH as i64)
+                            / content_w) as i32;
+                        let vy = (((fy - layout.content.y as i32) as i64 * VIRTUAL_HEIGHT as i64)
+                            / content_h) as i32;
                         fb.draw_patch(pal_u32, vx, vy, patch);
                     }
                 }
@@ -1480,13 +1487,15 @@ impl Automap {
         if !self.active {
             return;
         }
-        if self.set_window_size(fb.width, fb.height) {
+        if self.set_window_size(fb.layout()) {
             self.level_init(level);
             self.init_variables(body);
         }
 
         self.sync_palette(pal_u32);
 
+        // Automap is a 4:3 screen: bars outside the centered content stay black.
+        fb.clear(pal_u32, 0);
         self.clear_fb(fb, self.colors.background);
         if self.grid {
             self.draw_grid(fb, level, self.colors.grid);
@@ -1622,25 +1631,125 @@ mod tests {
     }
 
     #[test]
-    fn set_window_size_tracks_native_framebuffer_and_status_bar() {
+    fn set_window_size_tracks_centered_content_and_status_bar() {
         let mut am = Automap::new();
-        assert!(am.set_window_size(1440, 1080));
+        assert!(am.set_window_size(FrameLayout::new(1440, 1080)));
         assert_eq!((am.f_x, am.f_y), (0, 0));
         assert_eq!(am.f_w, 1440);
         assert_eq!(am.f_h, 907);
         assert_eq!(am.f_h, native_map_height(1080));
         // Same dimensions keep the current pan/zoom window untouched.
         am.m_x = Fixed::from_int(123);
-        assert!(!am.set_window_size(1440, 1080));
+        assert!(!am.set_window_size(FrameLayout::new(1440, 1080)));
         assert_eq!(am.m_x, Fixed::from_int(123));
 
-        assert!(am.set_window_size(640, 480));
+        // 16:9: map area is the centered 1440-wide content, bars stay black.
+        assert!(am.set_window_size(FrameLayout::new(1920, 1080)));
+        assert_eq!((am.f_x, am.f_y, am.f_w, am.f_h), (240, 0, 1440, 907));
+
+        // 5:4: centered vertically within the letterboxed 4:3 content.
+        assert!(am.set_window_size(FrameLayout::new(1280, 1024)));
+        assert_eq!((am.f_x, am.f_y, am.f_w, am.f_h), (0, 32, 1280, 806));
+
+        assert!(am.set_window_size(FrameLayout::new(640, 480)));
         assert_eq!((am.f_w, am.f_h), (640, 403));
-        assert!(am.set_window_size(320, 200));
-        assert_eq!((am.f_w, am.f_h), (320, 168));
         // Degenerate size still yields a valid non-empty window.
-        assert!(am.set_window_size(0, 0));
+        assert!(am.set_window_size(FrameLayout::new(0, 0)));
         assert_eq!((am.f_w, am.f_h), (1, 1));
+    }
+
+    fn test_level() -> Level {
+        use doom_wad::map::{MapLinedef, MapLumps, MapSector, MapSidedef, MapVertex};
+
+        let side = MapSidedef {
+            texture_offset: 0,
+            row_offset: 0,
+            top_texture: [0; 8],
+            bottom_texture: [0; 8],
+            mid_texture: [0; 8],
+            sector: 0,
+        };
+        let line = |v1, v2| MapLinedef {
+            v1,
+            v2,
+            flags: 0,
+            special: 0,
+            tag: 0,
+            sidenum: [0, -1],
+        };
+        // Minimal valid 3x3 blockmap header: org (0,0), width 1, height 1.
+        let mut blockmap = vec![0u8; 8];
+        blockmap[4..6].copy_from_slice(&1i16.to_le_bytes());
+        blockmap[6..8].copy_from_slice(&1i16.to_le_bytes());
+        let lumps = MapLumps {
+            things: vec![],
+            linedefs: vec![line(0, 1), line(1, 2), line(2, 3), line(3, 0)],
+            sidedefs: vec![side],
+            vertexes: vec![
+                MapVertex { x: -128, y: -128 },
+                MapVertex { x: 128, y: -128 },
+                MapVertex { x: 128, y: 128 },
+                MapVertex { x: -128, y: 128 },
+            ],
+            segs: vec![],
+            subsectors: vec![],
+            nodes: vec![],
+            sectors: vec![MapSector {
+                floor_height: 0,
+                ceiling_height: 128,
+                floor_pic: [0; 8],
+                ceiling_pic: [0; 8],
+                light_level: 255,
+                special: 0,
+                tag: 0,
+            }],
+            reject: vec![],
+            blockmap,
+        };
+        Level::from_map_lumps(&lumps).expect("minimal test level")
+    }
+
+    #[test]
+    fn automap_draw_stays_in_centered_4x3_frame() {
+        let level = test_level();
+        let body = test_body();
+        let mut pal = [0u32; 256];
+        for (i, slot) in pal.iter_mut().enumerate().skip(1) {
+            *slot = 0x0001_0000 | ((i as u32) << 8) | (255 - i as u32);
+        }
+        let sentinel = 0x00CAFEB0;
+        let mapped = vec![true; level.lines.len()];
+
+        for (fb_w, fb_h) in [(1920usize, 1080usize), (1280, 1024)] {
+            let layout = FrameLayout::new(fb_w, fb_h);
+            let mut fb = Framebuffer::new(fb_w, fb_h);
+            fb.clear_u32(sentinel);
+            let mut am = Automap::new();
+            am.start(1, 1, &level, &body, fb_w, fb_h);
+            am.grid = true;
+            am.draw(&mut fb, &pal, &level, &body, &mapped);
+
+            let mut map_drawn = false;
+            for y in 0..fb_h {
+                for x in 0..fb_w {
+                    let px = fb.pixels[y * fb_w + x];
+                    let in_content_x =
+                        x >= layout.content.x && x < layout.content.right();
+                    if !in_content_x
+                        || y < layout.content.y
+                        || y >= layout.content.bottom()
+                    {
+                        assert_eq!(px, pal[0], "{fb_w}x{fb_h} bar ({x},{y})");
+                    } else if y < layout.statusbar_top() {
+                        map_drawn |= px != pal[0];
+                    } else {
+                        // Statusbar band is left for `StatusBar::draw`.
+                        assert_eq!(px, pal[0], "{fb_w}x{fb_h} statusbar ({x},{y})");
+                    }
+                }
+            }
+            assert!(map_drawn, "{fb_w}x{fb_h} automap map frame should draw");
+        }
     }
 
     #[test]

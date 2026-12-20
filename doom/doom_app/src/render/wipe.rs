@@ -59,12 +59,23 @@ impl ScreenWipe {
     }
 
     /// Initialize a melt wipe from `start` to `end` (`f_wipe.c`: `wipe_initMelt`).
+    /// Snapshots are always full-target dimensions; mismatched/short slices are
+    /// zero-filled so a previous wipe can never leak stale pixels into this one.
     pub fn init_melt(&mut self, width: usize, height: usize, start: &[u32], end: &[u32]) {
+        let Some(total) = width.checked_mul(height) else {
+            self.width = 0;
+            self.height = 0;
+            self.start_pixels.clear();
+            self.end_pixels.clear();
+            self.y.fill(0);
+            return;
+        };
         self.width = width;
         self.height = height;
-        let total = width * height;
         self.start_pixels.resize(total, 0);
         self.end_pixels.resize(total, 0);
+        self.start_pixels.fill(0);
+        self.end_pixels.fill(0);
         let len = total.min(start.len()).min(end.len());
         self.start_pixels[..len].copy_from_slice(&start[..len]);
         self.end_pixels[..len].copy_from_slice(&end[..len]);
@@ -151,6 +162,7 @@ impl ScreenWipe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::FrameLayout;
 
     fn run_to_completion(wipe: &mut ScreenWipe, fb: &mut Framebuffer) -> usize {
         let mut steps = 0usize;
@@ -163,11 +175,17 @@ mod tests {
 
     #[test]
     fn native_column_spans_cover_every_width_without_gaps() {
-        for width in [320usize, 321, 640, 1024, 1440] {
+        for width in [320usize, 321, 640, 1024, 1440, 1920, 2560, 3440, 3840] {
             let mut covered = vec![0u32; width];
             for i in 0..WIPE_COLS {
                 let x0 = i * width / WIPE_COLS;
                 let x1 = (i + 1) * width / WIPE_COLS;
+                if i == 0 {
+                    assert_eq!(x0, 0, "first span at width {width}");
+                }
+                if i + 1 == WIPE_COLS {
+                    assert_eq!(x1, width, "last span at width {width}");
+                }
                 if x1 > x0 {
                     for c in covered.iter_mut().take(x1).skip(x0) {
                         *c += 1;
@@ -196,21 +214,119 @@ mod tests {
     }
 
     #[test]
-    fn melt_column_delays_do_not_depend_on_native_resolution() {
-        let start = vec![0u32; 320 * 200];
-        let end = vec![0u32; 320 * 200];
+    fn full_target_melt_completes_at_widescreen_and_4k_sizes() {
+        for (w, h) in [(1920usize, 1080usize), (2560, 1080), (3440, 1440), (3840, 2160)] {
+            let start = vec![1u32; w * h];
+            let end = vec![2u32; w * h];
+            let mut fb = Framebuffer::new(w, h);
+            fb.clear_u32(0);
+            let mut wipe = ScreenWipe::new();
+            wipe.init_melt(w, h, &start, &end);
+            let steps = run_to_completion(&mut wipe, &mut fb);
+            assert!(steps > 1);
+            assert!(fb.pixels.iter().all(|&p| p == 2), "end image at {w}x{h}");
+            assert_eq!(fb.pixels[0], 2, "left edge at {w}x{h}");
+            assert_eq!(fb.pixels[(h - 1) * w + (w - 1)], 2, "right/bottom edge at {w}x{h}");
+        }
+    }
 
+    #[test]
+    fn melt_between_gameplay_and_4x3_screen_covers_bars_and_content() {
+        for (w, h) in [(1920usize, 1080usize), (1280, 1024)] {
+            let layout = FrameLayout::new(w, h);
+            let mut gameplay = Framebuffer::new(w, h);
+            gameplay.clear_u32(0x0011_1111);
+            let mut screen = Framebuffer::new(w, h);
+            screen.clear_u32(0);
+            for y in layout.content.y..layout.content.bottom() {
+                let row = y * w;
+                screen.pixels[row + layout.content.x..row + layout.content.right()]
+                    .fill(0x0022_2222);
+            }
+
+            // Widescreen gameplay -> 4:3 screen: side/letterbox bars resolve
+            // from gameplay to black in the same full-target melt.
+            let mut wipe = ScreenWipe::new();
+            wipe.init_melt(w, h, &gameplay.pixels, &screen.pixels);
+            let mut out = Framebuffer::new(w, h);
+            out.clear_u32(0);
+            let content_x = layout.content.x + layout.content.width / 2;
+            let content_y = layout.content.y + layout.content.height / 2;
+            let mut saw_bar_split = false;
+            let mut saw_content_split = false;
+            let mut steps = 0usize;
+            loop {
+                let done = wipe.step_melt(&mut out);
+                if !done {
+                    // (0,0) and (0,h-1) are outside content for both 16:9 and
+                    // 5:4 targets, so they exercise pillarbox/letterbox bars.
+                    if out.pixels[0] == 0 && out.pixels[(h - 1) * w] == 0x0011_1111 {
+                        saw_bar_split = true;
+                    }
+                    if out.pixels[content_y * w + content_x] == 0x0022_2222
+                        && out.pixels[(h - 1) * w + content_x] == 0x0011_1111
+                    {
+                        saw_content_split = true;
+                    }
+                    steps += 1;
+                    assert!(steps < 1000, "melt did not finish at {w}x{h}");
+                }
+                if done {
+                    break;
+                }
+            }
+            assert!(saw_bar_split, "bars must participate at {w}x{h}");
+            assert!(saw_content_split, "content must participate at {w}x{h}");
+            assert_eq!(out.pixels, screen.pixels, "end screen snapshot at {w}x{h}");
+
+            // 4:3 screen -> widescreen gameplay: bars melt from black into the
+            // incoming full-width gameplay image.
+            wipe.init_melt(w, h, &screen.pixels, &gameplay.pixels);
+            out.clear_u32(0);
+            let mut saw_bar_reveal = false;
+            let mut steps = 0usize;
+            loop {
+                let done = wipe.step_melt(&mut out);
+                if !done {
+                    if out.pixels[0] == 0x0011_1111 && out.pixels[(h - 1) * w] == 0 {
+                        saw_bar_reveal = true;
+                    }
+                    steps += 1;
+                    assert!(steps < 1000, "reverse melt did not finish at {w}x{h}");
+                }
+                if done {
+                    break;
+                }
+            }
+            assert!(saw_bar_reveal, "bars must melt into gameplay at {w}x{h}");
+            assert_eq!(out.pixels, gameplay.pixels);
+        }
+    }
+
+    #[test]
+    fn melt_column_delays_do_not_depend_on_native_resolution() {
         // Initial delays use the same fixed M_Random stream and 160 virtual
         // columns regardless of runtime framebuffer dimensions.
-        let start2 = vec![0u32; 640 * 400];
-        let end2 = vec![0u32; 640 * 400];
-        let mut w1 = ScreenWipe::new();
-        let mut w2 = ScreenWipe::new();
-        w1.init_melt(320, 200, &start, &end);
-        w2.init_melt(640, 400, &start2, &end2);
-        assert_eq!(w1.y, w2.y);
-        assert_eq!(w1.y.len(), WIPE_COLS);
-        assert!(w1.y.iter().any(|&v| v != 0));
+        let mut reference: Option<Vec<i32>> = None;
+        for (w, h) in [
+            (320usize, 200usize),
+            (640, 400),
+            (1920, 1080),
+            (2560, 1080),
+            (3840, 2160),
+        ] {
+            let start = vec![0u32; w * h];
+            let end = vec![0u32; w * h];
+            let mut wipe = ScreenWipe::new();
+            wipe.init_melt(w, h, &start, &end);
+            assert_eq!(wipe.y.len(), WIPE_COLS);
+            assert_eq!(wipe.m_rnd_index, (VIRTUAL_WIDTH % 256) as u8);
+            assert!(wipe.y.iter().any(|&v| v != 0));
+            match &reference {
+                Some(expected) => assert_eq!(&wipe.y, expected, "delays at {w}x{h}"),
+                None => reference = Some(wipe.y.clone()),
+            }
+        }
     }
 
     #[test]
@@ -223,5 +339,34 @@ mod tests {
         wrong.clear_u32(7);
         assert!(wipe.step_melt(&mut wrong));
         assert!(wrong.pixels.iter().all(|&p| p == 7));
+    }
+
+    #[test]
+    fn init_melt_clears_stale_snapshots_on_mismatched_or_resized_inputs() {
+        let mut wipe = ScreenWipe::new();
+        wipe.init_melt(640, 400, &vec![9u32; 640 * 400], &vec![10u32; 640 * 400]);
+        // Same target size but short/mismatched snapshots: the suffix must be
+        // zeroed, not retain the previous wipe's pixels.
+        wipe.init_melt(640, 400, &vec![1u32; 100], &vec![2u32; 100]);
+        assert!(wipe.start_pixels[..100].iter().all(|&p| p == 1));
+        assert!(wipe.start_pixels[100..].iter().all(|&p| p == 0));
+        assert!(wipe.end_pixels[..100].iter().all(|&p| p == 2));
+        assert!(wipe.end_pixels[100..].iter().all(|&p| p == 0));
+
+        // Shrinking and growing resets all prior frame memory.
+        wipe.init_melt(320, 200, &vec![3u32; 320 * 200], &vec![4u32; 320 * 200]);
+        assert!(wipe.start_pixels.iter().all(|&p| p == 3));
+        wipe.init_melt(1920, 1080, &vec![5u32; 50], &vec![6u32; 50]);
+        assert_eq!(wipe.start_pixels.len(), 1920 * 1080);
+        assert!(wipe.start_pixels[..50].iter().all(|&p| p == 5));
+        assert!(wipe.start_pixels[50..].iter().all(|&p| p == 0));
+        assert!(wipe.end_pixels[50..].iter().all(|&p| p == 0));
+
+        // Overflowing dimensions are rejected without panicking or allocating.
+        wipe.init_melt(usize::MAX, 2, &[], &[]);
+        assert_eq!((wipe.width, wipe.height), (0, 0));
+        assert!(wipe.start_pixels.is_empty() && wipe.end_pixels.is_empty());
+        let mut fb = Framebuffer::new(4, 4);
+        assert!(wipe.step_melt(&mut fb));
     }
 }
