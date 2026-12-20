@@ -1431,6 +1431,31 @@ mod imp {
             if pixels.len() < src_len {
                 return;
             }
+            // Full-target identity presentation (the common uncapped path: the
+            // renderer framebuffer is 1:1 with the client target): hand the
+            // source pixels straight to GDI and skip the scaled_buf copy. At
+            // 120/240 FPS a full-frame copy is a significant part of the frame
+            // budget on software presentation.
+            if width == self.out_width && height == self.out_height {
+                unsafe {
+                    StretchDIBits(
+                        self.hdc,
+                        0,
+                        0,
+                        self.out_width as i32,
+                        self.out_height as i32,
+                        0,
+                        0,
+                        self.out_width as i32,
+                        self.out_height as i32,
+                        pixels.as_ptr() as *const c_void,
+                        &self.bmi,
+                        DIB_RGB_COLORS,
+                        SRCCOPY,
+                    );
+                }
+                return;
+            }
             let layout = (
                 width,
                 height,

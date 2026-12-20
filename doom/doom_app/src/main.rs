@@ -1,16 +1,17 @@
 mod cheats;
 mod config;
 mod demo_io;
+mod input;
 mod render;
 mod save_io;
 mod sound;
+mod timing;
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use doom_sim::compat::{CompatFlags, CompatLevel};
 use doom_sim::demo::{
@@ -301,6 +302,47 @@ fn skips_demo_tic_for_playing_menu(
     recording && menu_pauses_interactive_tick(menu_active, demo_playback)
 }
 
+/// Screens whose `G_BuildTiccmd` input is consumed by the game state.
+/// Intermission and finale/cast read `BT_ATTACK`/`BT_USE` from the ticcmd
+/// (`doom_og/f_finale.c:207-227`, `doom_og/wi_stuff.c:1470-1498`), so mouse
+/// fire/use must remain integrated there; title/demo screens and menus keep
+/// the pointer free.
+fn screen_uses_game_input(gamestate: GameState) -> bool {
+    matches!(
+        gamestate,
+        GameState::Level | GameState::Intermission | GameState::Finale
+    )
+}
+
+/// Pointer capture state for interactive game input, including the finale and
+/// intermission screens (but never while a menu owns the pointer or during
+/// headless `-playdemo`).
+fn wants_mouse_capture(
+    use_mouse: bool,
+    menu_active: bool,
+    demo_playback: bool,
+    gamestate: GameState,
+) -> bool {
+    use_mouse && !menu_active && !demo_playback && screen_uses_game_input(gamestate)
+}
+
+/// `ST_Responder` cheat-sequence input requires interactive play and is
+/// disabled for the whole `-record` session.
+fn cheat_sequence_input_allowed(
+    usergame: bool,
+    demo_playback: bool,
+    recording_session: bool,
+) -> bool {
+    usergame && !demo_playback && !recording_session
+}
+
+/// Vanilla `AM_Responder` handles `iddt` separately from `ST_Responder`
+/// (`doom_og/am_map.c:701`) and does not demo-gate it. Mode masks still apply,
+/// and recording disables it for the whole session.
+fn iddt_input_allowed(recording_session: bool, ctx: &cheats::CheatContext) -> bool {
+    !recording_session && ctx.allows(cheats::IDDT_MASK)
+}
+
 fn load_playdemo_bytes(stack: &WadStack, name: &str) -> Vec<u8> {
     let p = Path::new(name);
     if p.is_file() {
@@ -477,13 +519,35 @@ fn run_screen_wipe(
     wipe: &mut render::wipe::ScreenWipe,
     start_pixels: &[u32],
     end_pixels: &[u32],
-    tic_dur: Duration,
-    next_tic: &mut Instant,
+    time_origin: Instant,
+    uncapped_fps: bool,
+    fps_limit: i32,
     allow_escape_abort: bool,
     menu: Option<&render::menu::Menu>,
 ) -> bool {
     wipe.init_melt(fb.width, fb.height, start_pixels, end_pixels);
-    *next_tic = Instant::now();
+    // Melt progress is driven by real elapsed time at 35 steps/second while
+    // presentation follows the active FPS Limit pacer (re-evaluated each pass
+    // so focus changes still throttle to 35 FPS). The melt state machine stays
+    // on Vanilla's 35 Hz cadence; each presentation frame interpolates between
+    // the previous and next melt column states so the wipe moves smoothly at
+    // the active presentation rate instead of stepping at 35 FPS. The
+    // surrounding simulation clock is frozen for the duration of the wipe and
+    // rebased by the caller on exit, so no catch-up debt accumulates here.
+    //
+    // First frame keeps the historical timing: one melt step is applied
+    // immediately, then the next step is precomputed as the interpolation
+    // target for the following 1/35 s interval.
+    let initial_state_done = wipe.advance_tick();
+    let mut target_done = if initial_state_done {
+        true
+    } else {
+        wipe.advance_tick()
+    };
+    let mut melt_clock = timing::SimAccumulator::new();
+    let mut last_ns = timing::now_ns(time_origin);
+    let mut pacer = timing::FramePacer::new(timing::TIC_HZ as i32);
+    let mut first_step = true;
     loop {
         window.poll_events();
         if !window.is_open() || (allow_escape_abort && window.escape_pressed()) {
@@ -494,10 +558,51 @@ fn run_screen_wipe(
         // the outer loop immediately redraws the transitioned frame at the new
         // dimensions without replaying the wipe.
         if sync_presentation_target(window, present_target, fb, rgb, wipe) {
-            *next_tic = Instant::now();
             return true;
         }
-        let done = wipe.step_melt(fb);
+        let wipe_fps = if uncapped_fps {
+            timing::effective_fps_limit(fps_limit, window.has_focus())
+        } else {
+            timing::TIC_HZ as i32
+        };
+        pacer.set_limit(wipe_fps);
+        let pre_wait_ns = timing::now_ns(time_origin);
+        let deadline = pacer.plan_wait(pre_wait_ns);
+        timing::wait_until(time_origin, deadline);
+        let now_ns = timing::now_ns(time_origin);
+        let initial_step = first_step;
+        if first_step {
+            first_step = false;
+        } else {
+            melt_clock.add_elapsed_ns(now_ns.saturating_sub(last_ns));
+        }
+        last_ns = now_ns;
+        let mut done = false;
+        let frac;
+        if initial_step {
+            // First iteration presents the initial melt frame immediately.
+            done = initial_state_done;
+            frac = if initial_state_done { 1.0 } else { 0.0 };
+        } else {
+            while melt_clock.consume_tic() {
+                if target_done {
+                    done = true;
+                    break;
+                }
+                target_done = wipe.advance_tick();
+            }
+            // Uncapped Off presents the latest melt state once per 35 Hz
+            // boundary (no sub-tic interpolation); Uncapped On interpolates
+            // smoothly between adjacent melt states at the FPS Limit.
+            frac = if done {
+                1.0
+            } else if uncapped_fps {
+                melt_clock.frac()
+            } else {
+                0.0
+            };
+        }
+        wipe.composite_melt(fb, frac);
         if let Some(m) = menu {
             // Menu overlay stays anchored to the centered 4:3 content on top
             // of the full-target melt.
@@ -505,13 +610,7 @@ fn run_screen_wipe(
         }
         // Wipes always present the full target with the base palette (no flash).
         window.present_argb(&fb.pixels, fb.width, fb.height);
-        *next_tic += tic_dur;
-        let now = Instant::now();
-        if *next_tic > now {
-            thread::sleep(*next_tic - now);
-        }
         if done {
-            *next_tic = Instant::now();
             return true;
         }
     }
@@ -663,7 +762,7 @@ fn run_interactive_map(
     let wi_render = render::intermission::IntermissionRenderer::load(stack);
     let fin_render = render::finale::FinaleRenderer::load(stack);
     let mut wipe = render::wipe::ScreenWipe::new();
-    let mut mouse_turn_accum: f64 = 0.0;
+    let mut turn_carry = input::TurnCarry::new();
     let mut mouse_fwd_accum: f64 = 0.0;
     let mut atlas = render::textures::TextureAtlas::load(stack);
     let mut rmap = render::viewport::RenderMap::build(
@@ -713,6 +812,12 @@ fn run_interactive_map(
     let mut app_tic = 0i32;
     let mut cheat_system = cheats::CheatSystem::new();
     let mut deferred_warp: Option<(u8, u8, u8)> = None;
+
+    // Renderer-owned interpolation snapshots (read-only mirror of sim state).
+    // `snap_requested` marks discontinuities (level swaps, respawn, warp,
+    // pause/resume, wipe, demo skip, Uncapped toggle) that must snap.
+    let mut render_interp = render::interp::RenderInterp::new();
+    let mut snap_requested = true;
 
     // Vanilla `G_DoNewGame` + `G_InitNew` (`doom_og/g_game.c:1345-1483`):
     // fresh single-player game state, level/player reload, and tic-boundary swap.
@@ -774,7 +879,7 @@ fn run_interactive_map(
             wipe_gamestate = None;
             gameaction = GameAction::Nothing;
             deferred_warp = None;
-            mouse_turn_accum = 0.0;
+            turn_carry.clear();
             mouse_fwd_accum = 0.0;
         }};
     }
@@ -836,7 +941,7 @@ fn run_interactive_map(
             vp_renderer.reset_mapped(&mut level);
             automap.stop();
             sound.start_level(stack, mode, episode, current_map);
-            mouse_turn_accum = 0.0;
+            turn_carry.clear();
             mouse_fwd_accum = 0.0;
         }};
     }
@@ -930,10 +1035,29 @@ fn run_interactive_map(
         }};
     }
 
-    let tic_dur = Duration::from_nanos(1_000_000_000 / 35);
-    let mut next_tic = Instant::now();
+    // `snap_requested` starts set so the first presentation/tic captures the
+    // startup level/title state (or any startup loadgame commit) cleanly.
 
-    while window.is_open() {
+    // Fixed-timestep presentation scheduler (UNCAPPED_AUDIT.md §2).
+    // `time_origin` anchors all monotonic nanosecond deadlines; the simulation
+    // accumulator is exact integer `nanoseconds * 35` units and never discards
+    // wall-clock debt.
+    let time_origin = Instant::now();
+    let mut sim_clock = timing::SimAccumulator::new();
+    let mut last_sim_ns: u128 = 0;
+    let mut clock_running = false;
+    let mut ui_clock = timing::SimAccumulator::new();
+    let mut last_ui_ns: u128 = 0;
+    let mut frame_pacer = timing::FramePacer::new(if cfg.uncapped_fps {
+        timing::effective_fps_limit(cfg.fps_limit, window.has_focus())
+    } else {
+        timing::TIC_HZ as i32
+    });
+    let mut pending_mouse_dx: f64 = 0.0;
+    let mut pending_mouse_dy: f64 = 0.0;
+    let mut mouse_batch_locked: bool;
+
+    'app: while window.is_open() {
         window.poll_events();
         if !window.is_open() {
             break;
@@ -957,8 +1081,15 @@ fn run_interactive_map(
         if recorder.is_some() && window.is_key_down(Key::Char('q')) {
             finalize_recording!();
         }
-        let prev_app_tic = app_tic;
-        app_tic = app_tic.wrapping_add(1);
+        // Runtime presentation cadence: Uncapped Off always presents at the
+        // 35 Hz tic boundary; Uncapped On follows FPS Limit (or 35 FPS when
+        // the window is unfocused, while simulation keeps full real-time pace).
+        let desired_fps = if cfg.uncapped_fps {
+            timing::effective_fps_limit(cfg.fps_limit, window.has_focus())
+        } else {
+            timing::TIC_HZ as i32
+        };
+        frame_pacer.set_limit(desired_fps);
 
         // Vanilla AM_Responder clears pan/zoom state on key-up events; emulate that
         // from the platform's live key state (no key-up event queue is exposed).
@@ -1025,7 +1156,8 @@ fn run_interactive_map(
                     // demos / network / menu-excluded modes by their masks. While
                     // recording, cheats/idclev are disabled because their state
                     // changes are not encoded in the tic stream.
-                    let cheat_input_allowed = can_play && !recording_session;
+                    let cheat_input_allowed =
+                        cheat_sequence_input_allowed(usergame, demo_playback, recording_session);
                     if cheat_input_allowed {
                         if let Some(byte) = cheats::key_to_doom_byte(key) {
                             if let Some(outcome) =
@@ -1049,8 +1181,7 @@ fn run_interactive_map(
                             }
                         }
                     }
-                    let iddt_allowed =
-                        cheat_input_allowed && cheat_ctx.allows(cheats::IDDT_MASK);
+                    let iddt_allowed = iddt_input_allowed(recording_session, &cheat_ctx);
                     automap_handled = automap.handle_keydown(
                         key,
                         episode,
@@ -1135,6 +1266,11 @@ fn run_interactive_map(
                         gamestate = GameState::Level;
                         wipe_gamestate = None;
                         gameaction = GameAction::Nothing;
+                        turn_carry.clear();
+                        mouse_fwd_accum = 0.0;
+                        pending_mouse_dx = 0.0;
+                        pending_mouse_dy = 0.0;
+                        snap_requested = true;
                     }
                     render::menu::MenuCommand::SaveGame { slot, description }
                     | render::menu::MenuCommand::QuickSave { slot, description } => {
@@ -1195,6 +1331,8 @@ fn run_interactive_map(
                             ) {
                                 Ok(loaded) => {
                                     commit_loaded_game!(loaded);
+                                    pending_mouse_dx = 0.0;
+                                    pending_mouse_dy = 0.0;
                                     // Discard any other key events queued for this
                                     // frame so they cannot act on the loaded level.
                                     break;
@@ -1226,9 +1364,31 @@ fn run_interactive_map(
                         sound.start_music(stack, sound::title_music(mode));
                         wipe_gamestate = None;
                         gameaction = GameAction::Nothing;
+                        turn_carry.clear();
+                        mouse_fwd_accum = 0.0;
+                        pending_mouse_dx = 0.0;
+                        pending_mouse_dy = 0.0;
+                        snap_requested = true;
                     }
                     render::menu::MenuCommand::SettingsChanged => {
+                        let prev_uncapped = cfg.uncapped_fps;
+                        let prev_fps_limit = cfg.fps_limit;
                         menu.write_to_config(cfg);
+                        cfg.fps_limit = timing::clamp_fps_limit(cfg.fps_limit);
+                        let new_fps = if cfg.uncapped_fps {
+                            timing::effective_fps_limit(cfg.fps_limit, window.has_focus())
+                        } else {
+                            timing::TIC_HZ as i32
+                        };
+                        if new_fps != frame_pacer.limit_fps() {
+                            frame_pacer.set_limit(new_fps);
+                        }
+                        if cfg.uncapped_fps != prev_uncapped
+                            || cfg.fps_limit != prev_fps_limit
+                        {
+                            snap_requested = true;
+                            frame_pacer.reset();
+                        }
                         if let Err(err) = window.set_window_mode(cfg.window_mode) {
                             eprintln!("Failed to set window mode: {}", err);
                         }
@@ -1299,9 +1459,6 @@ fn run_interactive_map(
             menu.is_active(),
             demo_playback,
         );
-        if skip_recorded_menu_tic {
-            app_tic = prev_app_tic;
-        }
         if quit_requested {
             break;
         }
@@ -1311,14 +1468,177 @@ fn run_interactive_map(
         // processing, mirroring the interactive NewGame menu path.
         if let Some((warp_skill, warp_episode, warp_map)) = deferred_warp.take() {
             start_new_game!(warp_skill, warp_episode, warp_map);
+            clock_running = false;
+            sim_clock.clear();
+            pending_mouse_dx = 0.0;
+            pending_mouse_dy = 0.0;
         }
 
-        let skipping = demo_playback && demo_tic_idx < skiptic;
-
-        // Always animate the menu skull (`M_Ticker`).
-        if !skipping {
-            menu.tick();
+        // ----------------------------------------------------------------
+        // Fixed-timestep clock and frame pacer (UNCAPPED_AUDIT.md §2, §7).
+        // Events are processed once per pass; simulation tics are detached
+        // from rendered frames below.
+        // ----------------------------------------------------------------
+        let skipping_fast = demo_playback && demo_tic_idx < skiptic;
+        let sim_running_pre = gamestate != GameState::DemoScreen && !menu_pauses_tick;
+        if !skipping_fast {
+            // Never sleep while due simulation tics are waiting: render is
+            // sacrificed before simulation, and wall-clock debt is retained.
+            let backlog_due = clock_running
+                && sim_running_pre
+                && sim_clock.tics_due() > 0;
+            if !backlog_due {
+                let uncapped_off_sim = !cfg.uncapped_fps && sim_running_pre;
+                if uncapped_off_sim {
+                    // Uncapped Off presents once per simulation tic boundary.
+                    // Wake directly on the exact integer accumulator deadline
+                    // instead of an independent 35 Hz pacer so wake jitter can
+                    // never skip a boundary frame. When the clock is not yet
+                    // running there is no deadline; the clock init pass below
+                    // rebases and the following pass waits normally.
+                    if clock_running {
+                        let wait_ns = sim_clock.ns_until_next_tic();
+                        if wait_ns > 0 {
+                            timing::wait_until(
+                                time_origin,
+                                last_sim_ns.saturating_add(wait_ns),
+                            );
+                        }
+                    }
+                } else {
+                    let pre_wait_ns = timing::now_ns(time_origin);
+                    let deadline = frame_pacer.plan_wait(pre_wait_ns);
+                    timing::wait_until(time_origin, deadline);
+                }
+            }
+            // Drain OS input that arrived during the pacer sleep before the
+            // frame's tic/render work so raw mouse motion is not delayed by an
+            // extra presentation slot.
+            window.poll_events();
+            if !window.is_open() {
+                break;
+            }
         }
+        // Single monotonic sample after any pacer wait; used for the
+        // simulation accumulator, UI ticker, and render fraction.
+        let now_ns = timing::now_ns(time_origin);
+
+        if !skipping_fast {
+            ui_clock.add_elapsed_ns(now_ns.saturating_sub(last_ui_ns));
+            last_ui_ns = now_ns;
+            while ui_clock.consume_tic() {
+                menu.tick();
+            }
+        } else {
+            // `-skiptic` fast-forwards without pacing or UI ticks.
+            last_ui_ns = now_ns;
+        }
+
+        let sim_running = gamestate != GameState::DemoScreen && !menu_pauses_tick;
+        if skipping_fast {
+            sim_clock.clear();
+            clock_running = false;
+            last_sim_ns = now_ns;
+        } else if sim_running {
+            if !clock_running {
+                // Entering a running state (startup/menu close/pause resume):
+                // rebase without a catch-up burst.
+                clock_running = true;
+                sim_clock.clear();
+                last_sim_ns = now_ns;
+                snap_requested = true;
+            } else {
+                // Credit all elapsed wall time; never clamp/drop low-FPS debt.
+                sim_clock.add_elapsed_ns(now_ns.saturating_sub(last_sim_ns));
+                last_sim_ns = now_ns;
+            }
+        } else {
+            if clock_running {
+                clock_running = false;
+                snap_requested = true;
+            }
+            sim_clock.clear();
+            last_sim_ns = now_ns;
+        }
+
+        // Pointer capture is evaluated once per presentation pass; raw mouse
+        // displacement is accumulated here and consumed once by the first
+        // simulation tic of the batch (never multiplied across catch-up tics).
+        let want_capture =
+            wants_mouse_capture(cfg.use_mouse != 0, menu.is_active(), demo_playback, gamestate);
+        window.set_mouse_capture(want_capture);
+        // Capture loss (focus loss, alt-tab, UI release) must not replay stale
+        // accumulated mouse motion once play resumes. Keep requesting capture
+        // as before, but only feed input/carry while the window is focused.
+        let capture_active = want_capture && window.has_focus();
+        let (raw_dx, raw_dy) = window.take_mouse_delta();
+        if capture_active {
+            pending_mouse_dx += raw_dx;
+            pending_mouse_dy += raw_dy;
+        } else {
+            pending_mouse_dx = 0.0;
+            pending_mouse_dy = 0.0;
+            turn_carry.clear();
+            mouse_fwd_accum = 0.0;
+        }
+        // Whether the current frame's pending mouse X maps to strafing rather
+        // than turning (same rule as the per-tic input builder below). Used
+        // only to project immediate visual yaw on render-only frames.
+        let strafe_held = {
+            let key_down_now = |code: i32| {
+                config::doom_code_to_platform_key(code).is_some_and(|k| {
+                    if automap.consumes_arrow_keys()
+                        && matches!(k, Key::Up | Key::Down | Key::Left | Key::Right)
+                    {
+                        false
+                    } else {
+                        window.is_key_down(k)
+                    }
+                })
+            };
+            let mouse_down_now = |code: i32| -> bool {
+                if !capture_active {
+                    return false;
+                }
+                match code {
+                    0 => window.is_mouse_button_down(MouseButton::Left),
+                    1 => window.is_mouse_button_down(MouseButton::Right),
+                    2 => window.is_mouse_button_down(MouseButton::Middle),
+                    _ => false,
+                }
+            };
+            key_down_now(cfg.key_strafe) || mouse_down_now(cfg.mouseb_strafe)
+        };
+        mouse_batch_locked = false;
+
+        let mut tics_done: usize = 0;
+        let mut skip_completed = false;
+        let mut quit_app = false;
+        loop {
+            let skipping = demo_playback && demo_tic_idx < skiptic;
+            if skipping {
+                if tics_done >= timing::MAX_CATCHUP_BATCH {
+                    break;
+                }
+            } else if !sim_running
+                || tics_done >= timing::MAX_CATCHUP_BATCH
+                || sim_clock.tics_due() == 0
+            {
+                break;
+            }
+            // `app_tic` advances once per simulation tic (never per render
+            // frame). The menu-paused recording path keeps its old restore.
+            // Move the last post-tic snapshot into `prev` before any sim
+            // mutation. Pending snaps skip this so the new state is captured
+            // cleanly after the tic without mixing level epochs.
+            if !skipping && !snap_requested {
+                render_interp.before_tic();
+            }
+            let prev_app_tic = app_tic;
+            app_tic = app_tic.wrapping_add(1);
+            if skip_recorded_menu_tic {
+                app_tic = prev_app_tic;
+            }
 
         // Vanilla `G_Ticker`: during demo playback, `PST_REBORN` reloads the current level
         // at the start of the tic (matching `G_DoReborn` -> `G_DoLoadLevel`).
@@ -1360,6 +1680,11 @@ fn run_interactive_map(
                 wipe_gamestate = None;
             }
             level_time = 0;
+            turn_carry.clear();
+            mouse_fwd_accum = 0.0;
+            pending_mouse_dx = 0.0;
+            pending_mouse_dy = 0.0;
+            snap_requested = true;
         }
 
         // Process pending GameAction at start of tic (`G_Ticker`), except while
@@ -1436,6 +1761,7 @@ fn run_interactive_map(
                         }
                         gamestate = GameState::Intermission;
                     }
+                    snap_requested = true;
                 }
                 GameAction::WorldDone => {
                     gameaction = GameAction::Nothing;
@@ -1518,22 +1844,18 @@ fn run_interactive_map(
                     }
                     level_time = 0;
                     gamestate = GameState::Level;
+                    turn_carry.clear();
+                    mouse_fwd_accum = 0.0;
+                    pending_mouse_dx = 0.0;
+                    pending_mouse_dy = 0.0;
+                    snap_requested = true;
                 }
                 GameAction::Nothing => {}
             }
         }
 
-        // Capture pointer only during active interactive gameplay; keep cursor uncaptured
-        // and visible on title/demo screens, menu, intermission, finale, and `-playdemo`.
-        let want_capture = cfg.use_mouse != 0
-            && !menu.is_active()
-            && !demo_playback
-            && gamestate == GameState::Level;
-        window.set_mouse_capture(want_capture);
-        let (raw_dx, raw_dy) = window.take_mouse_delta();
-
         let mouse_btn_down = |code: i32| -> bool {
-            if !want_capture {
+            if !capture_active {
                 return false;
             }
             match code {
@@ -1580,7 +1902,7 @@ fn run_interactive_map(
         if key_down(cfg.key_strafeleft) {
             side_move_i32 -= SIDEMOVE[speed] as i32;
         }
-        let mut angle_turn: i16 = 0;
+        let mut keyboard_turn: i16 = 0;
         if strafe {
             if key_down(cfg.key_right) {
                 side_move_i32 += SIDEMOVE[speed] as i32;
@@ -1590,24 +1912,36 @@ fn run_interactive_map(
             }
         } else {
             if key_down(cfg.key_left) {
-                angle_turn = angle_turn.saturating_add(ANGLETURN[speed]);
+                keyboard_turn = keyboard_turn.saturating_add(ANGLETURN[speed]);
             }
             if key_down(cfg.key_right) {
-                angle_turn = angle_turn.saturating_sub(ANGLETURN[speed]);
+                keyboard_turn = keyboard_turn.saturating_sub(ANGLETURN[speed]);
             }
         }
 
-        // Unaccelerated raw mouse input (pure linear sensitivity, zero acceleration).
-        if want_capture {
+        // Unaccelerated raw mouse input (pure linear sensitivity, zero
+        // acceleration). The pending frame displacement is consumed once by
+        // the first simulation tic of this batch; later catch-up tics see only
+        // held state. Mouse turn enters the legal turn carry; overflow is
+        // retained across tics rather than clamped and discarded.
+        let mut mouse_turn_delta: f64 = 0.0;
+        if capture_active {
+            let (raw_dx, raw_dy) = if !mouse_batch_locked {
+                mouse_batch_locked = true;
+                let dx = pending_mouse_dx;
+                let dy = pending_mouse_dy;
+                pending_mouse_dx = 0.0;
+                pending_mouse_dy = 0.0;
+                (dx, dy)
+            } else {
+                (0.0, 0.0)
+            };
             let sens = (menu.mouse_sensitivity as f64 + 5.0) * 1.6;
             if strafe {
-                side_move_i32 += (raw_dx * (menu.mouse_sensitivity as f64 + 5.0) * 0.2).round() as i32;
+                side_move_i32 +=
+                    (raw_dx * (menu.mouse_sensitivity as f64 + 5.0) * 0.2).round() as i32;
             } else {
-                mouse_turn_accum -= raw_dx * sens;
-                let turn_delta = mouse_turn_accum.trunc();
-                mouse_turn_accum -= turn_delta;
-                let clamped = turn_delta.clamp(i16::MIN as f64, i16::MAX as f64) as i16;
-                angle_turn = angle_turn.saturating_add(clamped);
+                mouse_turn_delta = -raw_dx * sens;
             }
             if cfg.novert == 0 {
                 mouse_fwd_accum -= raw_dy * (menu.mouse_sensitivity as f64 + 5.0) * 0.1;
@@ -1618,8 +1952,11 @@ fn run_interactive_map(
                 mouse_fwd_accum = 0.0;
             }
         } else {
-            mouse_turn_accum = 0.0;
+            turn_carry.clear();
             mouse_fwd_accum = 0.0;
+        }
+        if capture_active {
+            turn_carry.add(mouse_turn_delta);
         }
 
         let forward_move = forward_move_i32.clamp(-MAXPLMOVE, MAXPLMOVE) as i8;
@@ -1641,6 +1978,24 @@ fn run_interactive_map(
             }
         }
 
+        // Legal turn quantum for this tic: recorded shorttics steer on 256-unit
+        // steps so `encode_short_tic` preserves our already-legal value; normal
+        // play keeps full i16 precision. Residual/overflow stays in turn_carry.
+        let turn_mode = if !demo_playback
+            && !skip_recorded_menu_tic
+            && recorder.is_some()
+        {
+            input::TurnQuantum::ShortTic
+        } else {
+            input::TurnQuantum::Unit
+        };
+        let angle_turn = if demo_playback {
+            turn_carry.clear();
+            keyboard_turn
+        } else {
+            turn_carry.take(turn_mode, keyboard_turn)
+        };
+
         let mut cmd = if demo_playback {
             if let Some(demo) = playdemo.as_ref() {
                 if let Some(&demo_cmd) = demo.tics.get(demo_tic_idx) {
@@ -1653,6 +2008,7 @@ fn run_interactive_map(
                 } else {
                     // Vanilla `G_CheckDemoStatus` (`g_game.c:1660`): quit cleanly when `singledemo`.
                     if singledemo {
+                        quit_app = true;
                         break;
                     }
                     demo_playback = false;
@@ -1756,6 +2112,11 @@ fn run_interactive_map(
                             );
                             level_time = 0;
                             wipe_gamestate = None;
+                            turn_carry.clear();
+                            mouse_fwd_accum = 0.0;
+                            pending_mouse_dx = 0.0;
+                            pending_mouse_dy = 0.0;
+                            snap_requested = true;
                         }
                         if skipping {
                             level.sound_events.clear();
@@ -1850,9 +2211,17 @@ fn run_interactive_map(
             }
         }
 
+        if !skipping {
+            if snap_requested {
+                render_interp.snap_all(&body, &level);
+                snap_requested = false;
+            } else {
+                render_interp.after_tic(&body, &level);
+            }
+        }
+
         if skipping {
             wipe_gamestate = Some(gamestate);
-            next_tic = Instant::now();
             if demo_tic_idx >= skiptic {
                 println!(
                     "Skipping complete: starting playback at gametic {} ({})",
@@ -1879,9 +2248,55 @@ fn run_interactive_map(
                     }
                     GameState::DemoScreen => {}
                 }
+                skip_completed = true;
+                tics_done += 1;
+                break;
             }
+            tics_done += 1;
             continue;
         }
+
+        // Consume exactly one accumulator tic for this executed simulation
+        // tick. Wall-clock debt for any remaining tics stays in the clock.
+        if !sim_clock.consume_tic() {
+            break;
+        }
+        tics_done += 1;
+        } // end per-tic loop
+
+        if skip_completed {
+            // Real-time playback starts cleanly without catch-up debt.
+            sim_clock.clear();
+            clock_running = false;
+            last_sim_ns = now_ns;
+            snap_requested = true;
+            continue 'app;
+        }
+        if skipping_fast && demo_playback && demo_tic_idx < skiptic {
+            continue 'app;
+        }
+        if quit_app {
+            break 'app;
+        }
+        // More wall-clock tics due: skip render/pacing, poll events, and run
+        // the next catch-up batch immediately. Simulation is never slowed.
+        if sim_running && sim_clock.tics_due() > 0 {
+            continue 'app;
+        }
+        // Uncapped Off: no render-only frames while a simulation is running;
+        // present once per tic boundary at the latest state (frac = 1.0).
+        if !cfg.uncapped_fps && sim_running && tics_done == 0 {
+            continue 'app;
+        }
+
+        // Presentation interpolation factor from the same post-wait clock
+        // sample/accumulator state used to execute tics. Uncapped Off always
+        // samples the latest tic (`frac = 1.0`).
+        let render_frac = if cfg.uncapped_fps {
+            sim_clock.frac()
+        } else {
+            1.0
+        };
 
         sound.set_sfx_volume(menu.sfx_volume);
         sound.set_music_volume(menu.music_volume);
@@ -1895,6 +2310,39 @@ fn run_interactive_map(
         tables.sync_gamma(&pal, atlas.colormap_lump(), menu.usegamma);
 
         let need_wipe = wipe_gamestate != Some(gamestate);
+        if need_wipe {
+            snap_requested = true;
+        }
+        if snap_requested {
+            render_interp.snap_all(&body, &level);
+            snap_requested = false;
+        }
+        // Live single-player mouse look: present the latest executed sim yaw
+        // plus input not yet consumed by a simulation tic. This keeps turns
+        // frame-rate smooth with zero tic interpolation lag and prevents mouse
+        // input overflow from visibly spinning the view while sim catches up.
+        // Recording (shorttics-exact aim), demo playback, death and pauses keep
+        // standard shortest-arc tic interpolation.
+        let immediate_yaw_units = if capture_active
+            && !demo_playback
+            && recorder.is_none()
+            && gamestate == GameState::Level
+            && body.player_state == doom_sim::player::PlayerState::Live
+            && body.reactiontime == 0
+            && !paused
+            && !menu_pauses_tick
+        {
+            let sens = (menu.mouse_sensitivity as f64 + 5.0) * 1.6;
+            let pending_mouse_turn = if strafe_held {
+                0.0
+            } else {
+                -pending_mouse_dx * sens
+            };
+            Some(turn_carry.pending() + pending_mouse_turn)
+        } else {
+            None
+        };
+        let frame_state = render_interp.sample_with_yaw(render_frac, immediate_yaw_units);
         // Full-target snapshots: 4:3 screens already include their black bars,
         // and gameplay includes the full-width 3D view + statusbar composition.
         let start_pixels = if need_wipe {
@@ -1911,12 +2359,13 @@ fn run_interactive_map(
                 // centered 4:3 map, the status bar is forced on (`ST_Drawer`
                 // with `automapactive`), and the pause pic sits at y = 4 on
                 // top of the automap's centered canvas.
-                automap.draw(
+                automap.draw_interpolated(
                     &mut fb,
                     &tables.pal_u32,
                     &level,
                     &body,
                     vp_renderer.mapped_lines(),
+                    Some(frame_state),
                 );
                 if screen.shows_statusbar(screenblocks) {
                     sbar.draw(&mut fb, &tables.pal_u32, &body);
@@ -1944,6 +2393,7 @@ fn run_interactive_map(
                     &tables,
                     &body,
                     &level,
+                    frame_state,
                     &rmap,
                     &atlas,
                     screenblocks,
@@ -2006,13 +2456,27 @@ fn run_interactive_map(
                 &mut wipe,
                 &start,
                 &end,
-                tic_dur,
-                &mut next_tic,
+                time_origin,
+                cfg.uncapped_fps,
+                cfg.fps_limit,
                 false,
                 Some(&menu),
             ) {
                 break;
             }
+            // The blocking melt freezes simulation by pausing the outer
+            // clock. Rebase on exit so no catch-up burst is owed and no
+            // pointer motion from the transition leaks into the new screen.
+            let _ = window.take_mouse_delta();
+            pending_mouse_dx = 0.0;
+            pending_mouse_dy = 0.0;
+            sim_clock.clear();
+            clock_running = false;
+            last_sim_ns = timing::now_ns(time_origin);
+            last_ui_ns = last_sim_ns;
+            ui_clock.clear();
+            turn_carry.clear();
+            snap_requested = true;
         } else {
             // Menus/pause/modal text are 4:3 content-anchored overlays for
             // every screen class; they never clear the background behind them.
@@ -2037,11 +2501,6 @@ fn run_interactive_map(
                 // Palette 0 or an identity/missing flash palette: present
                 // directly without a per-frame copy.
                 window.present_argb(&fb.pixels, fb.width, fb.height);
-            }
-            next_tic += tic_dur;
-            let now = Instant::now();
-            if next_tic > now {
-                thread::sleep(next_tic - now);
             }
         }
 
@@ -3091,6 +3550,59 @@ mod tests {
             parse_maxdemo_bytes("999999999999999999999999999999999999"),
             None
         );
+    }
+
+    #[test]
+    fn iddt_allowed_during_demo_while_other_cheats_and_recording_stay_gated() {
+        let demo = cheats::CheatContext {
+            mode: GameMode::Doom1,
+            skill: 2,
+            deathmatch: false,
+            coop: false,
+            netgame: false,
+            menu_active: false,
+            demo: true,
+            deh_active: false,
+            nightmare: false,
+        };
+        // Vanilla AM_Responder iddt is not demo-gated; ST_Responder cheats are.
+        assert!(iddt_input_allowed(false, &demo));
+        assert!(!cheat_sequence_input_allowed(true, true, false));
+        assert!(!cheat_sequence_input_allowed(false, true, false));
+        // Recording still disables every cheat, including iddt.
+        assert!(!iddt_input_allowed(true, &demo));
+        assert!(!cheat_sequence_input_allowed(true, false, true));
+        // Non-demo interactive single-player remains unchanged.
+        assert!(cheat_sequence_input_allowed(true, false, false));
+        let live = cheats::CheatContext {
+            demo: false,
+            ..demo
+        };
+        assert!(iddt_input_allowed(false, &live));
+        // Other exclusion masks (deathmatch/network/nightmare) still hold for iddt.
+        let dm = cheats::CheatContext {
+            deathmatch: true,
+            netgame: true,
+            ..demo
+        };
+        assert!(!iddt_input_allowed(false, &dm));
+        let nightmare = cheats::CheatContext {
+            nightmare: true,
+            skill: 4,
+            ..live
+        };
+        assert!(!iddt_input_allowed(false, &nightmare));
+    }
+
+    #[test]
+    fn mouse_capture_follows_game_input_screens_including_finale_and_intermission() {
+        for state in [GameState::Level, GameState::Intermission, GameState::Finale] {
+            assert!(wants_mouse_capture(true, false, false, state), "{state:?}");
+            assert!(!wants_mouse_capture(false, false, false, state), "{state:?}");
+            assert!(!wants_mouse_capture(true, true, false, state), "{state:?}");
+            assert!(!wants_mouse_capture(true, false, true, state), "{state:?}");
+        }
+        assert!(!wants_mouse_capture(true, false, false, GameState::DemoScreen));
     }
 
     #[test]

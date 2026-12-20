@@ -11,6 +11,7 @@ use doom_wad::map::{
 };
 use doom_wad::stack::WadStack;
 
+use crate::render::interp::{f64_to_fixed, rad_to_bam, RenderFrameState};
 use crate::render::textures::{
     clip_patch_post_length, next_patch_post_top, TextureAtlas, WallTexture,
 };
@@ -87,6 +88,27 @@ fn visplane_buffer_len(render_width: usize) -> usize {
 #[inline]
 fn initial_clip_arrays(render_width: usize, view_height: usize) -> (Vec<i32>, Vec<i32>) {
     (vec![0; render_width], vec![view_height as i32; render_width])
+}
+
+/// Unified half-open pixel-center fill rule (`UNCAPPED_AUDIT.md` §6.2):
+/// a continuous coordinate `c` lies in the first pixel/column whose center
+/// `i + 0.5` is at or past it: `ceil(c - 0.5)`.
+#[inline]
+fn pixel_index(coord: f64) -> i32 {
+    (coord - 0.5).ceil() as i32
+}
+
+/// Convert a continuous horizontal/vertical interval `[start, end)` into
+/// half-open render-grid indices `[i0, i1)`, clamped to `[0, limit]`.
+#[inline]
+fn pixel_span(start: f64, end: f64, limit: i32) -> Option<(i32, i32)> {
+    if !start.is_finite() || !end.is_finite() || limit <= 0 {
+        return None;
+    }
+    let lim = limit as f64;
+    let i0 = pixel_index(start.clamp(0.0, lim)).clamp(0, limit);
+    let i1 = pixel_index(end.clamp(0.0, lim)).clamp(0, limit);
+    (i0 < i1).then_some((i0, i1))
 }
 
 /// Convert a continuous source-row coordinate (`0.0..=31.0`, 0 brightest)
@@ -626,7 +648,7 @@ struct SectorVisual {
 
 /// Vanilla `visplane_t` (`r_plane.c`) for deferred floor/ceiling flat rendering.
 struct Visplane {
-    height: i32,
+    height: f64,
     pic: [u8; 8],
     is_sky: bool,
     is_ceil: bool,
@@ -896,6 +918,7 @@ struct RenderCtx<'a> {
     fb: &'a mut Framebuffer,
     tables: &'a ColorTables,
     level: &'a Level,
+    frame: &'a RenderFrameState,
     rmap: &'a RenderMap,
     atlas: &'a TextureAtlas,
     view: ViewRect,
@@ -904,8 +927,6 @@ struct RenderCtx<'a> {
     vx: f64,
     vy: f64,
     vz: f64,
-    view_fx: Fixed,
-    view_fy: Fixed,
     angle_rad: f64,
     cos_a: f64,
     sin_a: f64,
@@ -1015,12 +1036,10 @@ impl<'a> RenderCtx<'a> {
         if !any_in_front {
             return false;
         }
-        if max_sx < 0.0 || min_sx >= self.render_width as f64 {
+        let Some((x1, x2_excl)) = pixel_span(min_sx, max_sx, self.render_width as i32) else {
             return false;
-        }
-        let x1 = (min_sx.floor() as i32).max(0) as usize;
-        let x2 = (max_sx.ceil() as i32).min((self.render_width as i32) - 1) as usize;
-        for x in x1..=x2 {
+        };
+        for x in (x1 as usize)..(x2_excl as usize) {
             if self.ceiling_clip[x] < self.floor_clip[x] {
                 return true;
             }
@@ -1098,7 +1117,7 @@ impl<'a> RenderCtx<'a> {
     fn reset_visplane(
         &mut self,
         idx: usize,
-        height: i32,
+        height: f64,
         pic: [u8; 8],
         is_sky: bool,
         is_ceil: bool,
@@ -1141,7 +1160,7 @@ impl<'a> RenderCtx<'a> {
     /// Vanilla `R_FindPlane` (`r_plane.c:217-259`).
     fn find_plane(
         &mut self,
-        mut height: i32,
+        mut height: f64,
         pic: [u8; 8],
         is_sky: bool,
         is_ceil: bool,
@@ -1149,7 +1168,7 @@ impl<'a> RenderCtx<'a> {
         sector_idx: usize,
     ) -> usize {
         if is_sky {
-            height = 0;
+            height = 0.0;
             light_level = 0;
         }
         let count = *self.visplane_count;
@@ -1241,7 +1260,7 @@ impl<'a> RenderCtx<'a> {
             }
             let is_sky = self.visplanes[i].is_sky;
             let is_ceil = self.visplanes[i].is_ceil;
-            let height_f = fixed_to_f64(Fixed(self.visplanes[i].height));
+            let height_f = self.visplanes[i].height;
             let light_level = self.visplanes[i].light_level;
             let pic = self.visplanes[i].pic;
             let sec_idx = self.visplanes[i].sector_idx;
@@ -1297,29 +1316,33 @@ impl<'a> RenderCtx<'a> {
         }
         let front_sec = &self.level.sectors[front_sec_idx];
         let front_vis = &self.rmap.sectors[front_sec_idx];
-        let front_floor_f = fixed_to_f64(front_sec.floor_height);
-        let front_ceil_f = fixed_to_f64(front_sec.ceiling_height);
+        let front_floor_f = self.frame.sector_floor(front_sec_idx);
+        let front_ceil_f = self.frame.sector_ceiling(front_sec_idx);
+        let floor_pic = front_sec.floor_pic;
+        let ceil_pic = front_vis.ceil_pic;
+        let ceil_is_sky = front_vis.ceil_is_sky;
+        let light_level = front_sec.light_level;
 
         let floorplane = if front_floor_f < self.vz {
-            let floor_is_sky = front_sec.floor_pic.starts_with(b"F_SKY1");
+            let floor_is_sky = floor_pic.starts_with(b"F_SKY1");
             Some(self.find_plane(
-                front_sec.floor_height.0,
-                front_sec.floor_pic,
+                front_floor_f,
+                floor_pic,
                 floor_is_sky,
                 false,
-                front_sec.light_level,
+                light_level,
                 front_sec_idx,
             ))
         } else {
             None
         };
-        let ceilingplane = if front_ceil_f > self.vz || front_vis.ceil_is_sky {
+        let ceilingplane = if front_ceil_f > self.vz || ceil_is_sky {
             Some(self.find_plane(
-                front_sec.ceiling_height.0,
-                front_vis.ceil_pic,
-                front_vis.ceil_is_sky,
+                front_ceil_f,
+                ceil_pic,
+                ceil_is_sky,
                 true,
-                front_sec.light_level,
+                light_level,
                 front_sec_idx,
             ))
         } else {
@@ -1343,8 +1366,8 @@ impl<'a> RenderCtx<'a> {
         let seg = &self.rmap.segs[seg_idx];
         let front_sec = &self.level.sectors[seg.front_sector];
         let front_vis = &self.rmap.sectors[seg.front_sector];
-        let front_floor = fixed_to_f64(front_sec.floor_height);
-        let front_ceil = fixed_to_f64(front_sec.ceiling_height);
+        let front_floor = self.frame.sector_floor(seg.front_sector);
+        let front_ceil = self.frame.sector_ceiling(seg.front_sector);
 
         // Transform endpoints into camera space (tz = forward, tx = right)
         let dx1 = seg.x1 - self.vx;
@@ -1357,7 +1380,7 @@ impl<'a> RenderCtx<'a> {
         let mut tz2 = dx2 * self.cos_a + dy2 * self.sin_a;
         let mut tx2 = dx2 * self.sin_a - dy2 * self.cos_a;
         let scroll = if seg.scrolls {
-            self.level.level_time as f64
+            self.frame.render_level_time
         } else {
             0.0
         };
@@ -1439,18 +1462,13 @@ impl<'a> RenderCtx<'a> {
             return;
         }
 
-        // Snap FOV-clipped endpoints onto the viewport edges before rounding to
-        // integer columns. Without this, a seg clipped exactly at x = 0 can
-        // project to a tiny positive value (e.g. 1e-14) due to f64 rounding,
-        // and `ceil()` drops the leftmost viewport column (leaving an unfilled
-        // strip); do the same on the right edge for symmetry.
-        const EDGE_EPS: f64 = 1e-4;
-        let ix1 = ((sx1 - EDGE_EPS).ceil() as i32).max(0);
-        let ix2 = (((sx2 + EDGE_EPS).ceil() as i32) - 1)
-            .min((self.render_width as i32) - 1);
-        if ix1 > ix2 {
+        // Unified half-open pixel-center span: fill columns whose centers
+        // satisfy sx1 <= j + 0.5 < sx2. Clamped to the viewport; no
+        // asymmetric EDGE_EPS bias.
+        let Some((ix1, ix2_excl)) = pixel_span(sx1, sx2, self.render_width as i32) else {
             return;
-        }
+        };
+        let ix2 = ix2_excl - 1;
 
         let span = (sx2 - sx1).max(1e-6);
         let inv_z1 = 1.0 / tz1;
@@ -1473,8 +1491,8 @@ impl<'a> RenderCtx<'a> {
             let bsec = &self.level.sectors[bidx];
             let bvis = &self.rmap.sectors[bidx];
             (
-                fixed_to_f64(bsec.floor_height),
-                fixed_to_f64(bsec.ceiling_height),
+                self.frame.sector_floor(bidx),
+                self.frame.sector_ceiling(bidx),
                 bvis.ceil_is_sky,
                 bsec.floor_pic,
                 bvis.ceil_pic,
@@ -1578,7 +1596,7 @@ impl<'a> RenderCtx<'a> {
                 continue;
             }
 
-            let t = ((x as f64) - sx1) / span;
+            let t = (((x as f64) + 0.5) - sx1) / span;
             let inv_z = inv_z1 + t * (inv_z2 - inv_z1);
             if inv_z <= 0.0 {
                 continue;
@@ -1601,10 +1619,11 @@ impl<'a> RenderCtx<'a> {
             };
             let shade = self.scalelight(front_sec.light_level, dist, contrast);
 
-            // Exact Vanilla vertical rounding (`doom_og/r_segs.c:222, 243`):
-            // top edges round up (`ceil`), bottom edges round down (`floor` inclusive -> `floor + 1` exclusive).
-            let top_y = (half_h - ((effective_front_ceil - self.vz) * focal_y) * inv_z).ceil() as i32;
-            let bot_y = (half_h - ((front_floor - self.vz) * focal_y) * inv_z).floor() as i32 + 1;
+            // Unified half-open vertical span for this column's pixel centers.
+            let top_y =
+                pixel_index(half_h - ((effective_front_ceil - self.vz) * focal_y) * inv_z);
+            let bot_y =
+                pixel_index(half_h - ((front_floor - self.vz) * focal_y) * inv_z);
 
             // 1. Mark ceiling visplane above wall
             if let Some(cp) = cplane {
@@ -1645,13 +1664,11 @@ impl<'a> RenderCtx<'a> {
                     self.solid_cols += 1;
                 }
                 Some((back_floor, back_ceil, back_sky, _, _, _)) => {
-                    // Exact Vanilla tier rounding (`doom_og/r_segs.c:297, 325`):
-                    // upper-wall bottom rounds down (`floor` inclusive -> `floor + 1` exclusive),
-                    // lower-wall top rounds up (`ceil`).
+                    // Same pixel-center rule for the inner tier boundaries.
                     let btop_y =
-                        (half_h - ((back_ceil - self.vz) * focal_y) * inv_z).floor() as i32 + 1;
+                        pixel_index(half_h - ((back_ceil - self.vz) * focal_y) * inv_z);
                     let bbot_y =
-                        (half_h - ((back_floor - self.vz) * focal_y) * inv_z).ceil() as i32;
+                        pixel_index(half_h - ((back_floor - self.vz) * focal_y) * inv_z);
 
                     // Upper wall (Vanilla `r_segs.c:294`: only if `toptexture` is present)
                     let has_upper = top_tex.is_some()
@@ -1779,7 +1796,7 @@ impl<'a> RenderCtx<'a> {
         let row = tables.row(shade);
         if let Some(t) = tex {
             for y in y0..y1 {
-                let world_z = self.vz - ((y as f64) - half_h) * inv_focal;
+                let world_z = self.vz - (((y as f64) + 0.5) - half_h) * inv_focal;
                 let v = (v_anchor - world_z).floor() as i32;
                 let px = row[t.sample(u, v) as usize];
                 self.put_pixel(x, y as usize, px);
@@ -1800,12 +1817,12 @@ impl<'a> RenderCtx<'a> {
         if let Some(sky) = sky_tex {
             let half_w = (self.render_width as f64) * 0.5;
             let focal_x = self.focal_x_render.max(1e-9);
-            let col_angle = self.angle_rad - (((x as f64) - half_w) / focal_x).atan();
+            let col_angle = self.angle_rad - ((((x as f64) + 0.5) - half_w) / focal_x).atan();
             let u = ((col_angle / std::f64::consts::TAU) * 1024.0).floor() as i32;
             let centery = (self.view.height as f64) * 0.5;
             let inv_scale = self.sky_vscale;
             for y in y0..y1 {
-                let v = (100.0 + ((y as f64) - centery) * inv_scale).floor() as i32;
+                let v = (100.0 + (((y as f64) + 0.5) - centery) * inv_scale).floor() as i32;
                 let idx = sky.sample(u, v);
                 // Doom's Vanilla sky path ignores fixedcolormap; apply the
                 // active fixed colormap (invulnerability/infrared) here while
@@ -1847,7 +1864,7 @@ impl<'a> RenderCtx<'a> {
         let half_h = (self.view.height as f64) * 0.5;
         let focal_x = self.focal_x_render.max(1e-9);
         let focal_y = self.focal_y;
-        let rx = ((x as f64) - half_w) / focal_x;
+        let rx = (((x as f64) + 0.5) - half_w) / focal_x;
         let dir_x = self.cos_a + rx * self.sin_a;
         let dir_y = self.sin_a - rx * self.cos_a;
 
@@ -1901,11 +1918,10 @@ impl<'a> RenderCtx<'a> {
             return;
         };
         let front_sec = &self.level.sectors[seg.front_sector];
-        let back_sec = &self.level.sectors[back_idx];
-        let front_floor = fixed_to_f64(front_sec.floor_height);
-        let front_ceil = fixed_to_f64(front_sec.ceiling_height);
-        let back_floor = fixed_to_f64(back_sec.floor_height);
-        let back_ceil = fixed_to_f64(back_sec.ceiling_height);
+        let front_floor = self.frame.sector_floor(seg.front_sector);
+        let front_ceil = self.frame.sector_ceiling(seg.front_sector);
+        let back_floor = self.frame.sector_floor(back_idx);
+        let back_ceil = self.frame.sector_ceiling(back_idx);
 
         // Vanilla `r_segs.c:144-156` vertical anchoring for masked mid-textures
         let v_anchor = if (seg.flags & ML_DONTPEGBOTTOM) != 0 {
@@ -1949,7 +1965,7 @@ impl<'a> RenderCtx<'a> {
                 let tables = self.tables;
                 let row = tables.row(shade);
                 for y in ct..cb {
-                    let world_z = self.vz - ((y as f64) - half_h) * inv_focal;
+                    let world_z = self.vz - (((y as f64) + 0.5) - half_h) * inv_focal;
                     let v = (v_anchor - world_z).floor() as i32;
                     if let Some(color) = tex.sample_masked(u, v) {
                         let shaded = row[color as usize];
@@ -1988,13 +2004,23 @@ impl<'a> RenderCtx<'a> {
         let focal_x = self.focal_x_render;
         let focal_y = self.focal_y;
 
-        let mut vis: Vec<(SpriteSrc, f64, f64)> = Vec::new();
+        // (source, tz, tx, world_x, world_y, world_z)
+        let mut vis: Vec<(SpriteSrc, f64, f64, f64, f64, f64)> = Vec::new();
         for (ti, th) in self.level.things.iter().enumerate() {
-            if !th.active || (th.flags & doom_sim::things::MF_NOSECTOR) != 0 {
+            let frame_thing = self.frame.thing(ti);
+            let active = frame_thing.map(|t| t.active).unwrap_or(th.active);
+            if !active || (th.flags & doom_sim::things::MF_NOSECTOR) != 0 {
                 continue;
             }
-            let dx = fixed_to_f64(th.x) - self.vx;
-            let dy = fixed_to_f64(th.y) - self.vy;
+            let (wx, wy, wz) = frame_thing
+                .map(|t| (t.x, t.y, t.z))
+                .unwrap_or((
+                    fixed_to_f64(th.x),
+                    fixed_to_f64(th.y),
+                    fixed_to_f64(th.z),
+                ));
+            let dx = wx - self.vx;
+            let dy = wy - self.vy;
             let tz = dx * self.cos_a + dy * self.sin_a;
             if tz < 4.0 {
                 continue;
@@ -2003,14 +2029,18 @@ impl<'a> RenderCtx<'a> {
             if tx.abs() > tz * 4.0 {
                 continue;
             }
-            vis.push((SpriteSrc::Thing(ti), tz, tx));
+            vis.push((SpriteSrc::Thing(ti), tz, tx, wx, wy, wz));
         }
         for (mi, m) in self.level.missiles.iter().enumerate() {
             if !m.active {
                 continue;
             }
-            let dx = fixed_to_f64(m.x) - self.vx;
-            let dy = fixed_to_f64(m.y) - self.vy;
+            // Legacy compacted list has no stable render identity: snap to curr.
+            let wx = fixed_to_f64(m.x);
+            let wy = fixed_to_f64(m.y);
+            let wz = fixed_to_f64(m.z);
+            let dx = wx - self.vx;
+            let dy = wy - self.vy;
             let tz = dx * self.cos_a + dy * self.sin_a;
             if tz < 4.0 {
                 continue;
@@ -2019,14 +2049,18 @@ impl<'a> RenderCtx<'a> {
             if tx.abs() > tz * 4.0 {
                 continue;
             }
-            vis.push((SpriteSrc::Missile(mi), tz, tx));
+            vis.push((SpriteSrc::Missile(mi), tz, tx, wx, wy, wz));
         }
         for (pi, p) in self.level.puffs.iter().enumerate() {
             if !p.active {
                 continue;
             }
-            let dx = fixed_to_f64(p.x) - self.vx;
-            let dy = fixed_to_f64(p.y) - self.vy;
+            // Compaction-safe policy: draw puffs at current state.
+            let wx = fixed_to_f64(p.x);
+            let wy = fixed_to_f64(p.y);
+            let wz = fixed_to_f64(p.z);
+            let dx = wx - self.vx;
+            let dy = wy - self.vy;
             let tz = dx * self.cos_a + dy * self.sin_a;
             if tz < 4.0 {
                 continue;
@@ -2035,14 +2069,19 @@ impl<'a> RenderCtx<'a> {
             if tx.abs() > tz * 4.0 {
                 continue;
             }
-            vis.push((SpriteSrc::Puff(pi), tz, tx));
+            vis.push((SpriteSrc::Puff(pi), tz, tx, wx, wy, wz));
         }
         for (fi, f) in self.level.teleport_fogs.iter().enumerate() {
-            if !f.active {
+            let ff = self.frame.fog(f.origin_id);
+            let active = ff.map(|x| x.active).unwrap_or(f.active);
+            if !active {
                 continue;
             }
-            let dx = fixed_to_f64(f.x) - self.vx;
-            let dy = fixed_to_f64(f.y) - self.vy;
+            let (wx, wy, wz) = ff
+                .map(|x| (x.x, x.y, x.z))
+                .unwrap_or((fixed_to_f64(f.x), fixed_to_f64(f.y), fixed_to_f64(f.z)));
+            let dx = wx - self.vx;
+            let dy = wy - self.vy;
             let tz = dx * self.cos_a + dy * self.sin_a;
             if tz < 4.0 {
                 continue;
@@ -2051,7 +2090,7 @@ impl<'a> RenderCtx<'a> {
             if tx.abs() > tz * 4.0 {
                 continue;
             }
-            vis.push((SpriteSrc::TeleportFog(fi), tz, tx));
+            vis.push((SpriteSrc::TeleportFog(fi), tz, tx, wx, wy, wz));
         }
         // Sort back-to-front (far to near)
         vis.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -2061,16 +2100,19 @@ impl<'a> RenderCtx<'a> {
         let fuzz_cell_w = fuzz_cell_h.max(1usize << self.detail_shift);
         let mut fuzzpos = *self.fuzzpos;
         let mut fuzz_colheight = *self.fuzz_colheight;
-        let view_fx = self.view_fx;
-        let view_fy = self.view_fy;
 
-        for (src, tz, tx) in vis {
-            let (wx, wy, wz, radius, fullbright, fuzzy, trans_id, patch_opt) = match src {
+        for (src, tz, tx, wx, wy, wz) in vis {
+            let (radius, fullbright, fuzzy, trans_id, patch_opt) = match src {
                 SpriteSrc::Thing(ti) => {
                     let th = self.level.things[ti];
-                    let ang = doom_sim::level::point_to_angle(view_fx, view_fy, th.x, th.y);
-                    let rot = (ang
-                        .wrapping_sub(th.angle)
+                    let thing_angle = self
+                        .frame
+                        .thing(ti)
+                        .map(|t| t.angle)
+                        .unwrap_or(th.angle);
+                    let dir_bam = rad_to_bam((wy - self.vy).atan2(wx - self.vx));
+                    let rot = (dir_bam
+                        .wrapping_sub(thing_angle)
                         .wrapping_add((ANG45 / 2).wrapping_mul(9))
                         >> 29) as usize;
                     let frame = (th.frame & doom_sim::things::FF_FRAMEMASK) as u8;
@@ -2078,16 +2120,7 @@ impl<'a> RenderCtx<'a> {
                     let is_fuzzy = (th.flags & doom_sim::things::MF_SHADOW) != 0;
                     let trans = (th.flags & doom_sim::info::MF_TRANSLATION) >> 26;
                     let patch_opt = self.atlas.get_sprite(th.sprite, frame, rot);
-                    (
-                        th.x,
-                        th.y,
-                        th.z,
-                        th.radius,
-                        fb,
-                        is_fuzzy,
-                        trans,
-                        patch_opt,
-                    )
+                    (th.radius, fb, is_fuzzy, trans, patch_opt)
                 }
                 SpriteSrc::Missile(mi) => {
                     let m = self.level.missiles[mi];
@@ -2103,8 +2136,8 @@ impl<'a> RenderCtx<'a> {
                         None
                     };
                     let patch_opt = if let Some(spr_num) = rot_spr {
-                        let ang = doom_sim::level::point_to_angle(view_fx, view_fy, m.x, m.y);
-                        let rot = (ang
+                        let dir_bam = rad_to_bam((wy - self.vy).atan2(wx - self.vx));
+                        let rot = (dir_bam
                             .wrapping_sub(m.angle)
                             .wrapping_add((ANG45 / 2).wrapping_mul(9))
                             >> 29) as usize;
@@ -2112,15 +2145,12 @@ impl<'a> RenderCtx<'a> {
                     } else {
                         self.atlas.get_fx_sprite(spr, frame).map(|p| (p, false))
                     };
-                    (m.x, m.y, m.z, m.radius, fb, false, 0, patch_opt)
+                    (m.radius, fb, false, 0, patch_opt)
                 }
                 SpriteSrc::Puff(pi) => {
                     let p = self.level.puffs[pi];
                     let fb = p.frame == 0;
                     (
-                        p.x,
-                        p.y,
-                        p.z,
                         Fixed::from_int(16),
                         fb,
                         false,
@@ -2135,9 +2165,6 @@ impl<'a> RenderCtx<'a> {
                         .copied()
                         .unwrap_or(0);
                     (
-                        f.x,
-                        f.y,
-                        f.z,
                         Fixed::from_int(16),
                         true,
                         false,
@@ -2165,27 +2192,31 @@ impl<'a> RenderCtx<'a> {
             let scale_x = focal_x / tz;
             let scale_y = focal_y / tz;
             let screen_x = half_w + tx * scale_x;
-            let x1 = (screen_x - (left_offset as f64) * scale_x).floor() as i32;
-            let x2 = (screen_x + ((width - left_offset) as f64) * scale_x).floor() as i32 - 1;
-            if x2 < 0 || x1 >= self.render_width as i32 {
+            let sprite_left = screen_x - (left_offset as f64) * scale_x;
+            let sprite_right = screen_x + ((width - left_offset) as f64) * scale_x;
+            let Some((x1, x2_excl)) = pixel_span(sprite_left, sprite_right, self.render_width as i32)
+            else {
                 continue;
-            }
+            };
+            let x2 = x2_excl - 1;
 
-            let th_z = fixed_to_f64(wz);
+            let th_z = wz;
             let top_world_z = th_z + (top_offset as f64);
             // Render-only sector association from the sprite's AABB: the sprite
             // is visible when any touched sector was visited (avoids ledge/lift
             // flicker as the center crosses a subsector boundary). Prefer the
             // center sector for lighting when it is visible, otherwise use the
             // first visited touched sector. No sim fields are modified.
-            let center_ss = self.level.point_in_subsector(wx, wy);
+            let wx_fx = f64_to_fixed(wx);
+            let wy_fy = f64_to_fixed(wy);
+            let center_ss = self.level.point_in_subsector(wx_fx, wy_fy);
             let center_sec = self
                 .level
                 .subsectors
                 .get(center_ss)
                 .map(|s| s.sector)
                 .unwrap_or(0);
-            let touched = self.touched_sectors_for_box(wx, wy, radius);
+            let touched = self.touched_sectors_for_box(wx_fx, wy_fy, radius);
             let mut light_sec = None;
             for &s in &touched {
                 if self.visited_sectors.get(s).copied().unwrap_or(false) {
@@ -2286,7 +2317,7 @@ impl<'a> RenderCtx<'a> {
                             let ct = cliptop[sp_col];
                             let cb = clipbot[sp_col];
                             if ct < cb {
-                                let raw_col = (((sx as f64) - screen_x) * inv_scale_x
+                                let raw_col = ((((sx as f64) + 0.5) - screen_x) * inv_scale_x
                                     + (left_offset as f64))
                                     .floor() as i32;
                                 let col = if flip { width - 1 - raw_col } else { raw_col };
@@ -2335,14 +2366,8 @@ impl<'a> RenderCtx<'a> {
                                                         top_world_z - (abs_top as f64);
                                                     let post_bot_z =
                                                         post_top_z - (length as f64);
-                                                    let sy0 = (half_h
-                                                        - (post_top_z - self.vz) * scale_y)
-                                                        .ceil()
-                                                        as i32;
-                                                    let sy1 = (half_h
-                                                        - (post_bot_z - self.vz) * scale_y)
-                                                        .ceil()
-                                                        as i32;
+                                                    let sy0 = pixel_index(half_h - (post_top_z - self.vz) * scale_y);
+                                                    let sy1 = pixel_index(half_h - (post_bot_z - self.vz) * scale_y);
                                                     let cy0 = sy0.max(min_y);
                                                     let cy1 = sy1.min(max_y);
                                                     if cy0 < cy1 {
@@ -2385,8 +2410,9 @@ impl<'a> RenderCtx<'a> {
                 if ct >= cb {
                     continue;
                 }
-                let raw_col = (((sx as f64) - screen_x) * inv_scale_x + (left_offset as f64))
-                    .floor() as i32;
+                let raw_col =
+                    ((((sx as f64) + 0.5) - screen_x) * inv_scale_x + (left_offset as f64))
+                        .floor() as i32;
                 let col = if flip { width - 1 - raw_col } else { raw_col };
                 if col < 0 || col >= width {
                     continue;
@@ -2422,15 +2448,15 @@ impl<'a> RenderCtx<'a> {
                     if length > 0 {
                         let post_top_z = top_world_z - (abs_top as f64);
                         let post_bot_z = post_top_z - (length as f64);
-                        let sy0 = (half_h - (post_top_z - self.vz) * scale_y).ceil() as i32;
-                        let sy1 = (half_h - (post_bot_z - self.vz) * scale_y).ceil() as i32;
+                        let sy0 = pixel_index(half_h - (post_top_z - self.vz) * scale_y);
+                        let sy1 = pixel_index(half_h - (post_bot_z - self.vz) * scale_y);
                         let cy0 = sy0.max(ct);
                         let cy1 = sy1.min(cb);
                         if cy0 < cy1 {
                             col_height += cy1 - cy0;
                         }
                         for sy in cy0..cy1 {
-                            let wz = self.vz - ((sy as f64) - half_h) * inv_scale_y;
+                            let wz = self.vz - (((sy as f64) + 0.5) - half_h) * inv_scale_y;
                             let row = (post_top_z - wz).floor() as i32;
                             if row >= 0 && (row as usize) < length {
                                 let raw_px = patch[data_start + (row as usize)];
@@ -2509,6 +2535,17 @@ fn draw_psprite(
     let center_x = (view.width as f64) * 0.5;
     let center_y = (view.height as f64) * 0.5;
     let origin_x = ps_sx - (left_offset as f64);
+    let render_w = view.width >> detail_shift;
+    let block = (1usize << detail_shift) as f64;
+    let sx_left_native = center_x + (origin_x - 160.0) * scale_x;
+    let sx_right_native = center_x + (origin_x + width as f64 - 160.0) * scale_x;
+    let Some((sprite_col0, sprite_col1)) = pixel_span(
+        sx_left_native / block,
+        sx_right_native / block,
+        render_w as i32,
+    ) else {
+        return;
+    };
 
     let shade = if let Some(cm) = fixed_colormap {
         ShadeRow::exact_row(cm)
@@ -2528,10 +2565,8 @@ fn draw_psprite(
         reset_fuzz_col(fuzzpos, *fuzz_colheight, fuzz_cell_h);
         let abs_view_x0 = view.x as i32;
         let abs_view_x1 = (view.x + view.width) as i32;
-        let sprite_abs_start =
-            abs_view_x0 + (center_x + (origin_x - 160.0) * scale_x).ceil() as i32;
-        let sprite_abs_end =
-            abs_view_x0 + (center_x + (origin_x + width as f64 - 160.0) * scale_x).ceil() as i32;
+        let sprite_abs_start = abs_view_x0 + (sprite_col0 << detail_shift);
+        let sprite_abs_end = abs_view_x0 + (sprite_col1 << detail_shift);
         let cell = fuzz_cell_w as i32;
         let max_y = (view.height as i32) - 1;
         let mut cell_start = abs_view_x0.div_euclid(cell) * cell;
@@ -2548,7 +2583,8 @@ fn draw_psprite(
             {
                 let local_native = right_x - abs_view_x0;
                 let vx = (local_native >> detail_shift) << detail_shift;
-                let virtual_x = 160.0 + ((vx as f64) - center_x) * inv_scale_x;
+                let center_native = (vx as f64) + 0.5 * block;
+                let virtual_x = 160.0 + (center_native - center_x) * inv_scale_x;
                 let col = (virtual_x - origin_x).floor() as i32;
                 if col >= 0 && col < width {
                     let ofs_pos = 8 + (col as usize) * 4;
@@ -2585,10 +2621,9 @@ fn draw_psprite(
                                 if length > 0 {
                                     let base_y =
                                         ps_sy - 100.0 - (top_offset as f64) + (abs_top as f64);
-                                    let sy0 = (center_y + base_y * scale_y).ceil() as i32;
+                                    let sy0 = pixel_index(center_y + base_y * scale_y);
                                     let sy1 =
-                                        (center_y + (base_y + (length as f64)) * scale_y).ceil()
-                                            as i32;
+                                        pixel_index(center_y + (base_y + (length as f64)) * scale_y);
                                     let cy0 = sy0.max(1);
                                     let cy1 = sy1.min(max_y);
                                     if cy0 < cy1 {
@@ -2621,10 +2656,10 @@ fn draw_psprite(
         return;
     }
 
-    let render_w = view.width >> detail_shift;
-    for col_idx in 0..render_w {
-        let vx = col_idx << detail_shift;
-        let virtual_x = 160.0 + ((vx as f64) - center_x) * inv_scale_x;
+    for col_idx in sprite_col0..sprite_col1 {
+        let vx = (col_idx as usize) << detail_shift;
+        let center_native = (vx as f64) + 0.5 * block;
+        let virtual_x = 160.0 + (center_native - center_x) * inv_scale_x;
         let col = (virtual_x - origin_x).floor() as i32;
         if col < 0 || col >= width {
             continue;
@@ -2661,15 +2696,16 @@ fn draw_psprite(
             let length = clip_patch_post_length(patch_height, abs_top, raw_length);
             if length > 0 {
                 let base_y = ps_sy - 100.0 - (top_offset as f64) + (abs_top as f64);
-                let sy0 = (center_y + base_y * scale_y).ceil() as i32;
-                let sy1 = (center_y + (base_y + (length as f64)) * scale_y).ceil() as i32;
+                let sy0 = pixel_index(center_y + base_y * scale_y);
+                let sy1 = pixel_index(center_y + (base_y + (length as f64)) * scale_y);
                 let cy0 = sy0.max(0);
                 let cy1 = sy1.min(view.height as i32);
                 if cy0 < cy1 {
                     col_height += cy1 - cy0;
                 }
                 for sy in cy0..cy1 {
-                    let row = (((sy as f64) - center_y) * inv_scale_y - base_y).floor() as i32;
+                    let row = ((((sy as f64) + 0.5) - center_y) * inv_scale_y - base_y).floor()
+                        as i32;
                     if row >= 0 && (row as usize) < length {
                         let dst_y = view.y + (sy as usize);
                         if dst_y >= fb.height || screen_x >= fb.width {
@@ -2697,6 +2733,7 @@ fn draw_player_sprites(
     tables: &ColorTables,
     body: &PlayerBody,
     level: &Level,
+    frame: &RenderFrameState,
     atlas: &TextureAtlas,
     layout: FrameLayout,
     view: ViewRect,
@@ -2705,7 +2742,9 @@ fn draw_player_sprites(
     fuzzpos: &mut usize,
     fuzz_colheight: &mut i32,
 ) {
-    let ss_idx = level.point_in_subsector(body.x, body.y);
+    let body_fx = f64_to_fixed(frame.view_x);
+    let body_fy = f64_to_fixed(frame.view_y);
+    let ss_idx = level.point_in_subsector(body_fx, body_fy);
     let sec_idx = level.subsectors.get(ss_idx).map(|s| s.sector).unwrap_or(0);
     let sector_light = level.sectors.get(sec_idx).map(|s| s.light_level).unwrap_or(255);
     // Vanilla `R_DrawPSprite` uses `spritelights[MAXLIGHTSCALE-1]`
@@ -2718,8 +2757,8 @@ fn draw_player_sprites(
     let fuzzy = body.invisibility_tics > 4 * 32
         || (body.invisibility_tics > 0 && (body.invisibility_tics & 8) != 0);
 
-    let ps_sx = fixed_to_f64(body.weapons.ps_sx);
-    let ps_sy = fixed_to_f64(body.weapons.ps_sy);
+    let ps_sx = frame.ps_sx;
+    let ps_sy = frame.ps_sy;
 
     if let Some(frame) = body.weapons.weapon_frame(level.level_time) {
         draw_psprite(
@@ -2767,6 +2806,7 @@ pub fn render_viewport(
     tables: &ColorTables,
     body: &PlayerBody,
     level: &Level,
+    frame: &RenderFrameState,
     rmap: &RenderMap,
     atlas: &TextureAtlas,
     screenblocks: u8,
@@ -2793,15 +2833,8 @@ pub fn render_viewport(
         let row_start = (view.y + vy) * fb_width + view.x;
         fb.pixels[row_start..row_start + view.width].fill(clear_color);
     }
-    let angle_rad = (body.angle as f64) * (std::f64::consts::TAU / 4_294_967_296.0);
-    let bob_f = fixed_to_f64(body.bob);
-    let view_bob = if body.z <= body.floorz {
-        (bob_f * 0.5) * (((level.level_time as f64) * std::f64::consts::TAU) / 20.0).sin()
-    } else {
-        0.0
-    };
-    let vz = (fixed_to_f64(body.z) + fixed_to_f64(body.viewheight) + view_bob)
-        .min(fixed_to_f64(body.ceilingz) - 4.0);
+    let angle_rad = frame.body_angle_rad;
+    let vz = frame.view_z;
 
     let fixed_colormap = if body.invulnerability_tics > 4 * 32
         || (body.invulnerability_tics > 0 && (body.invulnerability_tics & 8) != 0)
@@ -2825,16 +2858,15 @@ pub fn render_viewport(
         fb,
         tables,
         level,
+        frame,
         rmap,
         atlas,
         view,
         detail_shift,
         render_width,
-        vx: fixed_to_f64(body.x),
-        vy: fixed_to_f64(body.y),
+        vx: frame.view_x,
+        vy: frame.view_y,
         vz,
-        view_fx: body.x,
-        view_fy: body.y,
         angle_rad,
         cos_a: angle_rad.cos(),
         sin_a: angle_rad.sin(),
@@ -2871,6 +2903,7 @@ pub fn render_viewport(
         tables,
         body,
         level,
+        frame,
         atlas,
         layout,
         view,
@@ -3350,8 +3383,12 @@ mod tests {
         let max_x = lit.iter().map(|p| p.0).max().unwrap();
         let min_y = lit.iter().map(|p| p.1).min().unwrap();
         let max_y = lit.iter().map(|p| p.1).max().unwrap();
-        assert_eq!((min_x, max_x), (771, 777));
-        assert_eq!((min_y, max_y), (454, 461));
+        // Pixel-center half-open span: local columns 483..489 (centers
+        // 483.5..488.5) fill, absolute 771..=776.
+        assert_eq!((min_x, max_x), (771, 776));
+        // Pixel-center vertical rule: top edge at local 302.5 includes row
+        // 302 (center 302.5), shifting the old ceil baseline by one row.
+        assert_eq!((min_y, max_y), (453, 460));
     }
 
     #[test]
@@ -3506,6 +3543,45 @@ mod tests {
             assert!(
                 fb.pixels.iter().all(|&p| p == sentinel),
                 "unexpected border at {screenblocks} / {fb_w}x{fb_h}"
+            );
+        }
+    }
+
+    #[test]
+    fn pixel_center_spans_are_half_open_and_tile_without_gaps() {
+        assert_eq!(pixel_index(0.0), 0);
+        assert_eq!(pixel_index(0.5), 0); // exact center belongs to column 0
+        assert_eq!(pixel_index(0.500_001), 1);
+        assert_eq!(pixel_index(100.8), 101);
+        assert_eq!(pixel_span(0.0, 0.4, 100), None);
+        // [0, 0.5) excludes the center at 0.5 (half-open); [0, 0.6) includes it.
+        assert_eq!(pixel_span(0.0, 0.5, 100), None);
+        assert_eq!(pixel_span(0.0, 0.6, 100), Some((0, 1)));
+        assert_eq!(pixel_span(0.0, 100.0, 100), Some((0, 100)));
+        assert_eq!(pixel_span(-10.0, 100.0, 100), Some((0, 100)));
+        assert_eq!(pixel_span(100.0, 120.0, 100), None);
+
+        // Adjacent fractional intervals share their boundary with right/bottom
+        // ownership: every column/row center is covered exactly once.
+        let widths = [320i32, 1440, 1920];
+        let boundaries = [
+            -13.3, 0.0, 0.5, 0.5001, 1.49, 1.5, 1.51, 7.5, 63.25, 119.7, 319.5, 400.5,
+            2500.5,
+        ];
+        for limit in widths {
+            let mut coverage = vec![0u8; limit as usize];
+            for pair in boundaries.windows(2) {
+                let Some((i0, i1)) = pixel_span(pair[0], pair[1], limit) else {
+                    continue;
+                };
+                for c in &mut coverage[i0 as usize..i1 as usize] {
+                    *c += 1;
+                }
+            }
+            // Intervals span [-13.3, 400.5), covering the full clamped width.
+            assert!(
+                coverage.iter().all(|&c| c == 1),
+                "pixel-center spans overlapped or cracked at width {limit}: {coverage:?}"
             );
         }
     }

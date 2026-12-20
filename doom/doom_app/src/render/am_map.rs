@@ -14,6 +14,7 @@ use vudu_platform::Key;
 
 use crate::cheats::{key_to_doom_byte, CheatSeq};
 
+use super::interp::{f64_to_fixed, fixed_to_f64 as fixed_to_f64_fs, RenderFrameState};
 use super::{
     virtual_to_native_boundary, FrameLayout, Framebuffer, VIRTUAL_HEIGHT, VIRTUAL_VIEW_HEIGHT,
     VIRTUAL_WIDTH,
@@ -418,15 +419,19 @@ impl Automap {
         x.mul(self.scale_mtof).0 >> FRACBITS
     }
 
+    // These transforms produce coordinates local to the map frame
+    // (`0..f_w`, `0..f_h`), matching Vanilla's framebuffer-space clipping and
+    // Bresenham drawing. `put_fb` applies the `(f_x, f_y)` content offset once
+    // when writing to the full-target framebuffer. (CXMTOF/CYMTOF in
+    // `am_map.c` add `f_x`/`f_y`, but Vanilla always keeps those at zero.)
     #[inline]
     fn cxmtof(&self, x: Fixed) -> i32 {
-        self.f_x.wrapping_add(self.mtof(x - self.m_x))
+        self.mtof(x - self.m_x)
     }
 
     #[inline]
     fn cymtof(&self, y: Fixed) -> i32 {
-        self.f_y
-            .wrapping_add(self.f_h.wrapping_sub(self.mtof(y - self.m_y)))
+        self.f_h.wrapping_sub(self.mtof(y - self.m_y))
     }
 
     // -----------------------------------------------------------------------
@@ -514,7 +519,10 @@ impl Automap {
     }
 
     /// Configure the native automap window as the centered 4:3 content frame
-    /// above the status bar. Returns `true` when the window dimensions changed.
+    /// above the status bar. The frame dimensions (`f_w`, `f_h`) drive the map
+    /// transform/zoom bounds; `(f_x, f_y)` is the target-space offset applied
+    /// once when drawing into the full-target framebuffer. Returns `true` when
+    /// the window dimensions changed.
     fn set_window_size(&mut self, layout: FrameLayout) -> bool {
         let f_x = layout.content.x as i32;
         let f_y = layout.content.y as i32;
@@ -1215,6 +1223,7 @@ impl Automap {
         fb: &mut Framebuffer,
         level: &Level,
         body: &PlayerBody,
+        frame: Option<&RenderFrameState>,
         mapped: &[bool],
     ) {
         for (i, line) in level.lines.iter().enumerate() {
@@ -1279,13 +1288,29 @@ impl Automap {
                         );
                         continue;
                     };
-                    if bs.floor_height != fs.floor_height {
+                    let (front_floor, back_floor, front_ceil, back_ceil) = if let Some(f) = frame
+                    {
+                        (
+                            f.sector_floor(front),
+                            f.sector_floor(back),
+                            f.sector_ceiling(front),
+                            f.sector_ceiling(back),
+                        )
+                    } else {
+                        (
+                            fixed_to_f64_fs(fs.floor_height),
+                            fixed_to_f64_fs(bs.floor_height),
+                            fixed_to_f64_fs(fs.ceiling_height),
+                            fixed_to_f64_fs(bs.ceiling_height),
+                        )
+                    };
+                    if back_floor != front_floor {
                         self.draw_mline(
                             fb,
                             &ml,
                             self.shaded_color(FDWALLCOLORS, self.colors.fd_wall),
                         );
-                    } else if bs.ceiling_height != fs.ceiling_height {
+                    } else if back_ceil != front_ceil {
                         self.draw_mline(
                             fb,
                             &ml,
@@ -1355,29 +1380,31 @@ impl Automap {
         }
     }
 
-    fn draw_players(&self, fb: &mut Framebuffer, level: &Level, body: &PlayerBody) {
+    fn draw_players(
+        &self,
+        fb: &mut Framebuffer,
+        level: &Level,
+        body: &PlayerBody,
+        frame: Option<&RenderFrameState>,
+    ) {
+        let (body_x, body_y, body_angle) = frame
+            .map(|f| (f64_to_fixed(f.view_x), f64_to_fixed(f.view_y), f.body_angle))
+            .unwrap_or((body.x, body.y, body.angle));
         if !level.netgame {
-            if self.cheating != 0 {
-                self.draw_line_character(
-                    fb,
-                    &CHEAT_PLAYER_ARROW,
-                    Fixed::ZERO,
-                    body.angle,
-                    self.colors.your,
-                    body.x,
-                    body.y,
-                );
+            let lineguy: &[MLine] = if self.cheating != 0 {
+                &CHEAT_PLAYER_ARROW
             } else {
-                self.draw_line_character(
-                    fb,
-                    &PLAYER_ARROW,
-                    Fixed::ZERO,
-                    body.angle,
-                    self.colors.your,
-                    body.x,
-                    body.y,
-                );
-            }
+                &PLAYER_ARROW
+            };
+            self.draw_line_character(
+                fb,
+                lineguy,
+                Fixed::ZERO,
+                body_angle,
+                self.colors.your,
+                body_x,
+                body_y,
+            );
             return;
         }
 
@@ -1395,19 +1422,24 @@ impl Automap {
             } else {
                 self.colors.player[i.min(MAXPLAYERS - 1)]
             };
+            let (x, y, angle) = if i == body.player_index {
+                (body_x, body_y, body_angle)
+            } else {
+                (p.x, p.y, p.angle)
+            };
             self.draw_line_character(
                 fb,
                 &PLAYER_ARROW,
                 Fixed::ZERO,
-                p.angle,
+                angle,
                 color,
-                p.x,
-                p.y,
+                x,
+                y,
             );
         }
     }
 
-    fn draw_things(&self, fb: &mut Framebuffer, level: &Level) {
+    fn draw_things(&self, fb: &mut Framebuffer, level: &Level, frame: Option<&RenderFrameState>) {
         let color = self.shaded_color(THINGCOLORS, self.colors.thing);
         for sector in &level.sectors {
             let mut t = sector.thinglist;
@@ -1420,14 +1452,19 @@ impl Automap {
                 let Some(mobj) = level.things.get(idx) else {
                     break;
                 };
+                let (tx, ty, angle) = frame
+                    .and_then(|f| f.thing(idx))
+                    .filter(|t| t.active)
+                    .map(|t| (f64_to_fixed(t.x), f64_to_fixed(t.y), t.angle))
+                    .unwrap_or((mobj.x, mobj.y, mobj.angle));
                 self.draw_line_character(
                     fb,
                     &THIN_TRIANGLE,
                     Fixed(16 << FRACBITS),
-                    mobj.angle,
+                    angle,
                     color,
-                    mobj.x,
-                    mobj.y,
+                    tx,
+                    ty,
                 );
                 t = mobj.snext;
             }
@@ -1448,18 +1485,21 @@ impl Automap {
             if self.markpoints[i].x != Fixed(-1) {
                 let fx = self.cxmtof(self.markpoints[i].x);
                 let fy = self.cymtof(self.markpoints[i].y);
-                if fx >= self.f_x
-                    && fx <= self.f_x + self.f_w - mark_w
-                    && fy >= self.f_y
-                    && fy <= self.f_y + self.f_h - mark_h
+                if fx >= 0
+                    && fx <= self.f_w - mark_w
+                    && fy >= 0
+                    && fy <= self.f_h - mark_h
                 {
                     if let Some(patch) = &self.marknums[i] {
-                        // Convert the native map anchor back to the virtual 2D
-                        // coordinate space; `draw_patch` scales the patch pixels
-                        // to the centered 4:3 content canvas.
-                        let vx = (((fx - layout.content.x as i32) as i64 * VIRTUAL_WIDTH as i64)
+                        // Convert the map-frame-relative anchor to target
+                        // coordinates, then back to the virtual 2D space;
+                        // `draw_patch` scales the patch pixels to the centered
+                        // 4:3 content canvas.
+                        let sx = self.f_x + fx;
+                        let sy = self.f_y + fy;
+                        let vx = (((sx - layout.content.x as i32) as i64 * VIRTUAL_WIDTH as i64)
                             / content_w) as i32;
-                        let vy = (((fy - layout.content.y as i32) as i64 * VIRTUAL_HEIGHT as i64)
+                        let vy = (((sy - layout.content.y as i32) as i64 * VIRTUAL_HEIGHT as i64)
                             / content_h) as i32;
                         fb.draw_patch(pal_u32, vx, vy, patch);
                     }
@@ -1476,6 +1516,7 @@ impl Automap {
     }
 
     /// Vanilla `AM_Drawer` in native framebuffer coordinates.
+    #[cfg(test)]
     pub fn draw(
         &mut self,
         fb: &mut Framebuffer,
@@ -1483,6 +1524,18 @@ impl Automap {
         level: &Level,
         body: &PlayerBody,
         mapped_lines: &[bool],
+    ) {
+        self.draw_interpolated(fb, pal_u32, level, body, mapped_lines, None);
+    }
+
+    pub fn draw_interpolated(
+        &mut self,
+        fb: &mut Framebuffer,
+        pal_u32: &[u32; 256],
+        level: &Level,
+        body: &PlayerBody,
+        mapped_lines: &[bool],
+        frame: Option<&RenderFrameState>,
     ) {
         if !self.active {
             return;
@@ -1500,10 +1553,10 @@ impl Automap {
         if self.grid {
             self.draw_grid(fb, level, self.colors.grid);
         }
-        self.draw_walls(fb, level, body, mapped_lines);
-        self.draw_players(fb, level, body);
+        self.draw_walls(fb, level, body, frame, mapped_lines);
+        self.draw_players(fb, level, body, frame);
         if self.cheating == 2 {
-            self.draw_things(fb, level);
+            self.draw_things(fb, level, frame);
         }
         self.draw_crosshair(fb);
         self.draw_marks(fb, pal_u32);
@@ -1601,6 +1654,124 @@ mod tests {
         assert_eq!(am.take_message(), Some("All Marks Cleared"));
         assert_eq!(am.markpointnum, 0);
         assert_eq!(am.markpoints[0].x, Fixed(-1));
+    }
+
+    #[test]
+    fn clip_and_draw_use_local_map_frame_with_content_offset_once() {
+        let mut am = Automap::new();
+        am.f_x = 240;
+        am.f_y = 0;
+        am.f_w = 1440;
+        am.f_h = 907;
+        am.m_x = Fixed::from_int(0);
+        am.m_y = Fixed::from_int(0);
+        am.m_w = Fixed::from_int(1440);
+        am.m_h = Fixed::from_int(907);
+        am.m_x2 = am.m_x + am.m_w;
+        am.m_y2 = am.m_y + am.m_h;
+        am.scale_mtof = Fixed::ONE;
+        am.scale_ftom = Fixed::ONE;
+
+        // A line crossing the whole map frame clips to local 0..f_w-1 and
+        // draws at the centered content edges, not shifted by f_x again.
+        let spanning = MLine {
+            a: mp(-100 << FRACBITS, 500 << FRACBITS),
+            b: mp(1540 << FRACBITS, 500 << FRACBITS),
+        };
+        let fl = am.clip_mline(&spanning).expect("spanning line should clip");
+        assert_eq!(fl.a, FPoint { x: 0, y: 407 });
+        assert_eq!(fl.b, FPoint { x: 1439, y: 407 });
+
+        let mut fb = Framebuffer::new(1920, 1080);
+        let miss = 0x0011_2233;
+        fb.clear_u32(miss);
+        let color = 0x00AA_BBCC;
+        am.draw_fline(&mut fb, &fl, color);
+        assert_eq!(fb.pixels[407 * 1920 + 240], color, "content left edge");
+        assert_eq!(fb.pixels[407 * 1920 + 1679], color, "content right edge");
+        assert_eq!(fb.pixels[407 * 1920 + 239], miss, "left bar untouched");
+        assert_eq!(fb.pixels[407 * 1920 + 1680], miss, "right bar untouched");
+
+        // The crosshair uses the local frame center and the same single offset.
+        fb.clear_u32(miss);
+        am.draw_crosshair(&mut fb);
+        let idx = am.f_w * (am.f_h + 1) / 2;
+        let cx = am.f_x as usize + (idx % am.f_w) as usize;
+        let cy = am.f_y as usize + (idx / am.f_w) as usize;
+        assert_eq!(fb.pixels[cy * 1920 + cx], am.colors.crosshair);
+
+        // Vertical letterbox offset (5:4 target) is also applied exactly once.
+        am.f_x = 0;
+        am.f_y = 32;
+        am.f_w = 1280;
+        am.f_h = 806;
+        am.m_x = Fixed::from_int(0);
+        am.m_y = Fixed::from_int(0);
+        am.m_w = Fixed::from_int(1280);
+        am.m_h = Fixed::from_int(806);
+        am.m_x2 = am.m_x + am.m_w;
+        am.m_y2 = am.m_y + am.m_h;
+        let letterboxed = MLine {
+            a: mp(-100 << FRACBITS, 406 << FRACBITS),
+            b: mp(1380 << FRACBITS, 406 << FRACBITS),
+        };
+        let fl = am
+            .clip_mline(&letterboxed)
+            .expect("letterboxed line should clip");
+        assert_eq!(fl.a, FPoint { x: 0, y: 400 });
+        assert_eq!(fl.b, FPoint { x: 1279, y: 400 });
+        let mut fb = Framebuffer::new(1280, 1024);
+        fb.clear_u32(miss);
+        am.draw_fline(&mut fb, &fl, color);
+        assert_eq!(fb.pixels[(32 + 400) * 1280], color, "content top-offset row");
+        assert_eq!(fb.pixels[400 * 1280], miss, "letterbox row untouched");
+    }
+
+    #[test]
+    fn marks_anchor_in_map_frame_with_content_offset() {
+        let level = test_level();
+        let body = test_body();
+        let mut pal = [0u32; 256];
+        let marker = 0x00FF_00FF;
+        pal[200] = marker;
+        let sentinel = 0x0011_2233;
+        let mapped = vec![true; level.lines.len()];
+        let fb_w = 1920usize;
+        let fb_h = 1080usize;
+        let layout = FrameLayout::new(fb_w, fb_h);
+
+        let mut fb = Framebuffer::new(fb_w, fb_h);
+        fb.clear_u32(sentinel);
+        let mut am = Automap::new();
+        am.marknums[0] = Some(crate::render::test_solid_patch(5, 6, 0, 0, 200));
+        am.start(1, 1, &level, &body, fb_w, fb_h);
+        am.markpoints[0] = mp(0, 0);
+        am.markpointnum = 1;
+        am.draw(&mut fb, &pal, &level, &body, &mapped);
+
+        let mut min_x = usize::MAX;
+        let mut max_x = 0usize;
+        let mut min_y = usize::MAX;
+        let mut max_y = 0usize;
+        for y in 0..fb_h {
+            for x in 0..fb_w {
+                if fb.pixels[y * fb_w + x] == marker {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        assert!(min_x != usize::MAX, "mark should be drawn");
+        // The marker anchors at the centered map-frame center (once), not
+        // shifted by an extra content.x offset.
+        let center_x = layout.content.x + layout.content.width / 2;
+        assert!(
+            min_x >= center_x - 8 && max_x <= center_x + 40,
+            "mark x range {min_x}..={max_x} around content center {center_x}"
+        );
+        assert!(min_y > 0 && max_y < layout.statusbar_top());
     }
 
     #[test]

@@ -139,6 +139,10 @@ pub struct DoomConfig {
     pub resolution_width: i32,
     /// Selected windowed presentation-target height; `0` means Auto.
     pub resolution_height: i32,
+    /// Uncapped render interpolation / presentation cadence (default on).
+    pub uncapped_fps: bool,
+    /// Writable uncapped presentation FPS limit (clamped to 35..=720; default 120).
+    pub fps_limit: i32,
 }
 
 impl Default for DoomConfig {
@@ -202,6 +206,8 @@ impl Default for DoomConfig {
             aspect_ratio: AspectRatio::Ratio4x3,
             resolution_width: 0,
             resolution_height: 0,
+            uncapped_fps: true,
+            fps_limit: crate::timing::FPS_LIMIT_DEFAULT,
         }
     }
 }
@@ -345,6 +351,11 @@ impl DoomConfig {
             "aspect_ratio" => self.aspect_ratio = AspectRatio::from_i32(v),
             "resolution_width" => self.resolution_width = v.max(0),
             "resolution_height" => self.resolution_height = v.max(0),
+            "uncapped_fps" => self.uncapped_fps = v != 0,
+            // Writable custom limit: valid supported range is 35..=720 fps.
+            // Values outside it clamp deterministically; missing/non-numeric
+            // keys keep the default so old configs stay compatible.
+            "fps_limit" => self.fps_limit = crate::timing::clamp_fps_limit(v),
             _ => {}
         }
     }
@@ -441,6 +452,14 @@ impl DoomConfig {
         if self.resolution_width != 0 || self.resolution_height != 0 {
             wi!("resolution_width", self.resolution_width);
             wi!("resolution_height", self.resolution_height);
+        }
+        // Presentation extensions omit default values (Uncapped On / 120)
+        // so untouched configs remain Vanilla-compatible.
+        if !self.uncapped_fps {
+            wi!("uncapped_fps", 0);
+        }
+        if self.fps_limit != crate::timing::FPS_LIMIT_DEFAULT {
+            wi!("fps_limit", crate::timing::clamp_fps_limit(self.fps_limit));
         }
 
         out
@@ -719,6 +738,54 @@ mod tests {
         assert_eq!(loaded.aspect_ratio, AspectRatio::SystemNative);
         assert_eq!(loaded.resolution_width, 0);
         assert_eq!(loaded.resolution_height, 0);
+    }
+
+    #[test]
+    fn uncapped_fps_and_limit_defaults_clamp_and_roundtrip() {
+        let cfg = DoomConfig::default();
+        assert!(cfg.uncapped_fps);
+        assert_eq!(cfg.fps_limit, 120);
+        let default_text = cfg.to_vanilla_string();
+        assert_eq!(default_text.lines().count(), 42);
+        assert!(!default_text.contains("uncapped_fps"));
+        assert!(!default_text.contains("fps_limit"));
+
+        let mut disabled = DoomConfig::default();
+        disabled.uncapped_fps = false;
+        let text = disabled.to_vanilla_string();
+        assert_eq!(text.lines().count(), 43);
+        assert!(text.contains("uncapped_fps\t\t0\n"));
+        let mut loaded = DoomConfig::default();
+        loaded.parse_str(&text);
+        assert_eq!(loaded, disabled);
+
+        let mut custom = DoomConfig::default();
+        custom.fps_limit = 144;
+        let text = custom.to_vanilla_string();
+        assert_eq!(text.lines().count(), 43);
+        assert!(text.contains("fps_limit\t\t144\n"));
+        let mut loaded = DoomConfig::default();
+        loaded.parse_str(&text);
+        assert_eq!(loaded, custom);
+
+        // Missing or non-numeric keys keep the new defaults.
+        let mut missing = DoomConfig::default();
+        missing.parse_str("fps_limit\t\tabc\nuncapped_fps\t\tabc\n");
+        assert!(missing.uncapped_fps);
+        assert_eq!(missing.fps_limit, 120);
+
+        // Out-of-range manual values clamp deterministically into 35..=720.
+        let mut low = DoomConfig::default();
+        low.parse_str("fps_limit\t\t0\nuncapped_fps\t\t0\n");
+        assert_eq!(low.fps_limit, crate::timing::FPS_LIMIT_MIN);
+        assert!(!low.uncapped_fps);
+        let mut high = DoomConfig::default();
+        high.parse_str("fps_limit\t\t9999\n");
+        assert_eq!(high.fps_limit, crate::timing::FPS_LIMIT_MAX);
+        let mut custom = DoomConfig::default();
+        custom.fps_limit = 99_999;
+        let text = custom.to_vanilla_string();
+        assert!(text.contains("fps_limit\t\t720\n"));
     }
 
     #[test]

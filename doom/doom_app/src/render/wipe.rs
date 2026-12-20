@@ -38,6 +38,10 @@ pub struct ScreenWipe {
     start_pixels: Vec<u32>,
     end_pixels: Vec<u32>,
     y: Vec<i32>,
+    /// Previous 35 Hz melt state; presentation interpolates `prev_y -> y`
+    /// across the current melt interval for smooth sub-tic wipe motion while
+    /// preserving Vanilla's discrete state/RNG cadence.
+    prev_y: Vec<i32>,
 }
 
 impl ScreenWipe {
@@ -49,6 +53,7 @@ impl ScreenWipe {
             start_pixels: Vec::new(),
             end_pixels: Vec::new(),
             y: vec![0i32; WIPE_COLS],
+            prev_y: vec![0i32; WIPE_COLS],
         }
     }
 
@@ -68,6 +73,7 @@ impl ScreenWipe {
             self.start_pixels.clear();
             self.end_pixels.clear();
             self.y.fill(0);
+            self.prev_y.fill(0);
             return;
         };
         self.width = width;
@@ -100,17 +106,18 @@ impl ScreenWipe {
             }
             prev = v;
         }
+        self.prev_y.copy_from_slice(&self.y);
     }
 
-    /// Advance the melt wipe by 1 tic (35Hz) and composite into `fb` (`f_wipe.c`: `wipe_doMelt`).
-    /// Returns `true` when all columns have finished melting.
-    pub fn step_melt(&mut self, fb: &mut Framebuffer) -> bool {
-        if self.width != fb.width || self.height != fb.height || self.width == 0 {
+    /// Advance the melt state by one 35 Hz step (`f_wipe.c`: `wipe_doMelt`)
+    /// without drawing. Returns `true` when all columns have finished melting.
+    pub fn advance_tick(&mut self) -> bool {
+        if self.width == 0 || self.height == 0 {
             return true;
         }
+        self.prev_y.copy_from_slice(&self.y);
         let mut done = true;
         let height = self.height as i32;
-        let height_usize = self.height;
         // Vanilla 8px/tick at 200 rows; DSDA-style scaling to keep melt duration.
         let max_step = (self.height as i32 / 25).max(1);
 
@@ -130,9 +137,40 @@ impl ScreenWipe {
                 self.y[i] += dy;
                 done = false;
             }
+        }
+        done
+    }
+
+    /// Composite the melt at fractional progress `frac` between `prev_y`
+    /// (state at the start of the current 1/35 s interval) and `y` (the next
+    /// state). `0.0` draws `prev_y`, `1.0` draws `y`; intermediate values
+    /// interpolate each column's split row for smooth uncapped wipe motion
+    /// without changing the melt state machine, duration, or `M_Random` use.
+    pub fn composite_melt(&self, fb: &mut Framebuffer, frac: f64) {
+        if self.width != fb.width || self.height != fb.height || self.width == 0 {
+            return;
+        }
+        let frac = if frac.is_finite() {
+            frac.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let height = self.height as i32;
+        let height_usize = self.height;
+
+        for i in 0..WIPE_COLS {
+            let from = self.prev_y[i];
+            let to = self.y[i];
+            let split = if frac <= 0.0 {
+                from
+            } else if frac >= 1.0 {
+                to
+            } else {
+                (from as f64 + (to - from) as f64 * frac).round() as i32
+            }
+            .clamp(0, height) as usize;
 
             // Composite this column's scaled native span into `fb`.
-            let split = self.y[i].clamp(0, height) as usize;
             let x0 = i * self.width / WIPE_COLS;
             let x1 = (i + 1) * self.width / WIPE_COLS;
             if x1 <= x0 {
@@ -154,7 +192,17 @@ impl ScreenWipe {
                     .copy_from_slice(&self.start_pixels[src_idx..src_idx + span]);
             }
         }
+    }
 
+    /// Advance the melt wipe by 1 tic (35Hz) and composite into `fb` (`f_wipe.c`: `wipe_doMelt`).
+    /// Returns `true` when all columns have finished melting.
+    #[cfg(test)]
+    pub fn step_melt(&mut self, fb: &mut Framebuffer) -> bool {
+        if self.width != fb.width || self.height != fb.height || self.width == 0 {
+            return true;
+        }
+        let done = self.advance_tick();
+        self.composite_melt(fb, 1.0);
         done
     }
 }
@@ -368,5 +416,37 @@ mod tests {
         assert!(wipe.start_pixels.is_empty() && wipe.end_pixels.is_empty());
         let mut fb = Framebuffer::new(4, 4);
         assert!(wipe.step_melt(&mut fb));
+    }
+
+    #[test]
+    fn composite_interpolates_between_adjacent_melt_states() {
+        let (w, h) = (640usize, 200usize);
+        let start = vec![1u32; w * h];
+        let end = vec![2u32; w * h];
+        let mut wipe = ScreenWipe::new();
+        wipe.init_melt(w, h, &start, &end);
+        // Advance into the active scrolling portion where column deltas are
+        // large enough that a half-step lies strictly between two melt states.
+        for _ in 0..24 {
+            assert!(!wipe.advance_tick());
+        }
+        let mut prev = Framebuffer::new(w, h);
+        let mut mid = Framebuffer::new(w, h);
+        let mut curr = Framebuffer::new(w, h);
+        wipe.composite_melt(&mut prev, 0.0);
+        wipe.composite_melt(&mut mid, 0.5);
+        wipe.composite_melt(&mut curr, 1.0);
+        assert_ne!(prev.pixels, curr.pixels, "adjacent melt states differ");
+        assert_ne!(mid.pixels, prev.pixels, "half step ahead of previous state");
+        assert_ne!(mid.pixels, curr.pixels, "half step behind target state");
+        assert!(mid.pixels.iter().all(|&p| p == 1 || p == 2));
+
+        // Fractional compositing does not mutate the melt state machine or
+        // its isolated M_Random index.
+        let rnd = wipe.m_rnd_index;
+        let y = wipe.y.clone();
+        wipe.composite_melt(&mut mid, 0.25);
+        assert_eq!(wipe.m_rnd_index, rnd);
+        assert_eq!(wipe.y, y);
     }
 }

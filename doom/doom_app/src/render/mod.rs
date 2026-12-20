@@ -1,6 +1,7 @@
 pub mod am_map;
 pub mod finale;
 pub mod hud;
+pub mod interp;
 pub mod intermission;
 pub mod menu;
 pub mod statusbar;

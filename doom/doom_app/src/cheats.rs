@@ -34,11 +34,13 @@ pub const NOT_DEMO: u32 = 1 << 4;
 pub const NOT_DEH: u32 = 1 << 5;
 pub const NOT_NIGHTMARE: u32 = 1 << 6;
 
-/// Every cheat is disabled in all excluded modes. This intentionally closes
-/// the Vanilla gaps (Vanilla 1.10 left `gameskill != sk_nightmare` commented
-/// out and checked `idclev` outside the `!netgame` block): per review, no cheat
-/// may fire on Nightmare, in demo playback, or in any network/co-op/deathmatch
-/// game, in addition to menus and DeHackEd modes.
+/// Every cheat-sequence entry is disabled in all excluded modes. This
+/// intentionally closes the Vanilla gaps (Vanilla 1.10 left `gameskill !=
+/// sk_nightmare` commented out and checked `idclev` outside the `!netgame`
+/// block): per review, no `ST_Responder` cheat may fire on Nightmare, in demo
+/// playback, or in any network/co-op/deathmatch game, in addition to menus and
+/// DeHackEd modes. Automap `iddt` is the per-bug-fix demo-playback exception
+/// (`IDDT_MASK`).
 pub const ALL_CHEAT_EXCLUSIONS: u32 =
     NOT_DM | NOT_COOP | NOT_NET | NOT_MENU | NOT_DEMO | NOT_DEH | NOT_NIGHTMARE;
 
@@ -46,8 +48,11 @@ pub const ALL_CHEAT_EXCLUSIONS: u32 =
 pub const STANDARD_CHEAT_MASK: u32 = ALL_CHEAT_EXCLUSIONS;
 /// `idclev` change-level cheat.
 pub const CLEV_MASK: u32 = ALL_CHEAT_EXCLUSIONS;
-/// Automap `iddt` cheat.
-pub const IDDT_MASK: u32 = ALL_CHEAT_EXCLUSIONS;
+/// Automap `iddt` cheat. Unlike the `ST_Responder` cheat sequences, Vanilla
+/// handles `iddt` in `AM_Responder` and does not demo-gate it
+/// (`doom_og/am_map.c:701`: only `!deathmatch`), so presentation-only `iddt`
+/// remains available during demo playback.
+pub const IDDT_MASK: u32 = ALL_CHEAT_EXCLUSIONS & !NOT_DEMO;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheatKind {
@@ -591,9 +596,11 @@ mod tests {
         assert_eq!(cheat_mask(CheatKind::Clev), CLEV_MASK);
         assert_eq!(cheat_mask(CheatKind::MyPos), STANDARD_CHEAT_MASK);
         assert_eq!(IDDT_MASK & NOT_DM, NOT_DM);
-        // Every cheat—including idclev and iddt—is disabled in all modes.
+        assert_eq!(IDDT_MASK & NOT_DEMO, 0);
+        // Cheat-sequence cheats and idclev are disabled in all modes, while
+        // automap iddt is the demo-playback exception (Vanilla AM_Responder).
         assert_eq!(CLEV_MASK, ALL_CHEAT_EXCLUSIONS);
-        assert_eq!(IDDT_MASK, ALL_CHEAT_EXCLUSIONS);
+        assert_eq!(IDDT_MASK, ALL_CHEAT_EXCLUSIONS & !NOT_DEMO);
         assert_eq!(STANDARD_CHEAT_MASK, ALL_CHEAT_EXCLUSIONS);
 
         let mut body = test_body();
@@ -609,6 +616,9 @@ mod tests {
             demo: true,
             ..ctx(GameMode::Doom1)
         };
+        assert!(demo.allows(IDDT_MASK));
+        assert!(!demo.allows(STANDARD_CHEAT_MASK));
+        assert!(!demo.allows(CLEV_MASK));
         feed(&mut sys, "idfa", &demo, &mut body);
         assert_eq!(body.armorpoints, 0);
         let deh = CheatContext {

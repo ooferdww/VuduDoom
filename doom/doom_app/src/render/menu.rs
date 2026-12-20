@@ -111,6 +111,8 @@ enum OptionField {
     ScreenSize,
     Gamma,
     Messages,
+    UncappedFps,
+    FpsLimit,
     SfxVolume,
     MusicVolume,
     SoundChannels,
@@ -160,6 +162,8 @@ const DISPLAY_ENTRIES: &[OptionEntry] = &[
     OptionEntry { field: OptionField::ScreenSize, label: "Screen Size", alpha_key: 's' },
     OptionEntry { field: OptionField::Gamma, label: "Gamma Correction", alpha_key: 'g' },
     OptionEntry { field: OptionField::Messages, label: "Messages", alpha_key: 'm' },
+    OptionEntry { field: OptionField::UncappedFps, label: "Uncapped FPS", alpha_key: 'u' },
+    OptionEntry { field: OptionField::FpsLimit, label: "FPS Limit", alpha_key: 'f' },
 ];
 
 const SOUND_ENTRIES: &[OptionEntry] = &[
@@ -240,6 +244,12 @@ struct SaveEditor {
 }
 
 #[derive(Debug, Clone)]
+struct FpsEditor {
+    old_value: i32,
+    text: String,
+}
+
+#[derive(Debug, Clone)]
 struct PendingPromptSave {
     slot: u8,
     description: String,
@@ -301,6 +311,8 @@ pub struct Menu {
     pub aspect_ratio: AspectRatio,
     pub resolution_width: usize,
     pub resolution_height: usize,
+    pub uncapped_fps: bool,
+    pub fps_limit: i32,
     pub key_right: i32,
     pub key_left: i32,
     pub key_up: i32,
@@ -333,6 +345,9 @@ pub struct Menu {
     message_action: PromptAction,
     pending_hud_message: Option<(&'static str, bool)>,
     pending_sound: Option<doom_sim::sound::SfxId>,
+
+    /// Active numeric editor for the writable FPS Limit option.
+    fps_editor: Option<FpsEditor>,
 
     // Save/load slots and description editing (`M_ReadSaveStrings` / saveStringEnter)
     slot_summaries: [SlotSummary; SAVE_SLOT_COUNT],
@@ -405,6 +420,8 @@ impl Menu {
             aspect_ratio: AspectRatio::Ratio4x3,
             resolution_width: 0,
             resolution_height: 0,
+            uncapped_fps: true,
+            fps_limit: crate::timing::FPS_LIMIT_DEFAULT,
             key_right: crate::config::KEY_RIGHTARROW,
             key_left: crate::config::KEY_LEFTARROW,
             key_up: b'w' as i32,
@@ -433,6 +450,7 @@ impl Menu {
             message_action: PromptAction::None,
             pending_hud_message: None,
             pending_sound: None,
+            fps_editor: None,
             slot_summaries: std::array::from_fn(|_| SlotSummary::default()),
             save_strings: std::array::from_fn(|_| EMPTY_SLOT.to_string()),
             save_editor: None,
@@ -457,6 +475,9 @@ impl Menu {
         self.snd_channels = cfg.snd_channels.clamp(1, 8) as u8;
         self.window_mode = cfg.window_mode;
         self.aspect_ratio = cfg.aspect_ratio;
+        self.uncapped_fps = cfg.uncapped_fps;
+        self.fps_limit = crate::timing::clamp_fps_limit(cfg.fps_limit);
+        self.fps_editor = None;
         self.display_area = display_area;
         if self.aspect_ratio == AspectRatio::SystemNative {
             self.resolution_width = 0;
@@ -508,6 +529,8 @@ impl Menu {
         cfg.snd_channels = self.snd_channels as i32;
         cfg.window_mode = self.window_mode;
         cfg.aspect_ratio = self.aspect_ratio;
+        cfg.uncapped_fps = self.uncapped_fps;
+        cfg.fps_limit = crate::timing::clamp_fps_limit(self.fps_limit);
         if self.aspect_ratio == AspectRatio::SystemNative
             || self.resolution_width == 0
             || self.resolution_height == 0
@@ -674,6 +697,7 @@ impl Menu {
     pub fn clear_menus(&mut self) {
         self.active = false;
         self.save_editor = None;
+        self.fps_editor = None;
         self.key_capture = None;
     }
 
@@ -720,6 +744,7 @@ impl Menu {
     fn setup_next_menu(&mut self, next: MenuPage) {
         self.save_last_on();
         self.key_capture = None;
+        self.fps_editor = None;
         self.page = next;
         self.item_on = match next {
             MenuPage::Main => self.last_on_main,
@@ -858,6 +883,7 @@ impl Menu {
                         {
                             0
                         }
+                        OptionField::FpsLimit if !self.uncapped_fps => 0,
                         OptionField::ScreenSize | OptionField::Gamma => 2,
                         _ => 1,
                     };
@@ -1002,6 +1028,50 @@ impl Menu {
         }
     }
 
+    fn handle_fps_editor_key(&mut self, key: Key) -> Option<MenuCommand> {
+        let Some(mut editor) = self.fps_editor.take() else {
+            return None;
+        };
+        match key {
+            Key::Escape => {
+                self.fps_limit = editor.old_value;
+                self.pending_sound = Some(doom_sim::sound::SfxId::Swtchx);
+                None
+            }
+            Key::Backspace => {
+                editor.text.pop();
+                self.fps_editor = Some(editor);
+                None
+            }
+            Key::Enter => {
+                let Ok(value) = editor.text.parse::<i32>() else {
+                    // Empty/invalid entry cancels and restores the old value.
+                    self.fps_limit = editor.old_value;
+                    self.pending_sound = Some(doom_sim::sound::SfxId::Swtchx);
+                    return None;
+                };
+                let next = crate::timing::clamp_fps_limit(value);
+                let changed = next != editor.old_value;
+                self.fps_limit = next;
+                if changed {
+                    self.pending_sound = Some(doom_sim::sound::SfxId::Stnmov);
+                    Some(MenuCommand::SettingsChanged)
+                } else {
+                    None
+                }
+            }
+            Key::Char(ch) if ch.is_ascii_digit() && editor.text.len() < 4 => {
+                editor.text.push(ch);
+                self.fps_editor = Some(editor);
+                None
+            }
+            _ => {
+                self.fps_editor = Some(editor);
+                None
+            }
+        }
+    }
+
     fn emit_save(&mut self, slot: u8, description: String, quick: bool) -> Option<MenuCommand> {
         if self.quick_save_slot == -2 {
             self.quick_save_slot = slot as i32;
@@ -1093,7 +1163,13 @@ impl Menu {
         netgame: bool,
         gametic: i32,
     ) -> Option<MenuCommand> {
-        // 0. Active save-description editor intercepts every key.
+        // 0. Active numeric editor (FPS Limit) intercepts every key so digits
+        // do not trigger option alpha shortcuts or menu navigation.
+        if self.fps_editor.is_some() {
+            return self.handle_fps_editor_key(key);
+        }
+
+        // 0b. Active save-description editor intercepts every key.
         if self.save_editor.is_some() {
             return self.handle_save_editor_key(key);
         }
@@ -1437,6 +1513,18 @@ impl Menu {
             OptionField::ScreenSize => format!("{}", self.screen_size),
             OptionField::Gamma => format!("{}", self.usegamma),
             OptionField::Messages => if self.show_messages { "ON" } else { "OFF" }.to_string(),
+            OptionField::UncappedFps => {
+                if self.uncapped_fps { "ON" } else { "OFF" }.to_string()
+            }
+            OptionField::FpsLimit => {
+                if let Some(editor) = &self.fps_editor {
+                    format!("{}_", editor.text)
+                } else if !self.uncapped_fps {
+                    "N/A".to_string()
+                } else {
+                    format!("{}", crate::timing::clamp_fps_limit(self.fps_limit))
+                }
+            }
             OptionField::SfxVolume => format!("{}", self.sfx_volume),
             OptionField::MusicVolume => format!("{}", self.music_volume),
             OptionField::SoundChannels => format!("{}", self.snd_channels),
@@ -1573,6 +1661,26 @@ impl Menu {
                 self.toggle_messages();
                 true
             }
+            OptionField::UncappedFps => {
+                self.uncapped_fps = !self.uncapped_fps;
+                if !self.uncapped_fps {
+                    // Cancel any in-progress numeric edit when the control is
+                    // disabled; the configured number is retained.
+                    self.fps_editor = None;
+                }
+                true
+            }
+            OptionField::FpsLimit => {
+                if !self.uncapped_fps {
+                    return false;
+                }
+                Self::step_i32(
+                    &mut self.fps_limit,
+                    crate::timing::FPS_LIMIT_MIN,
+                    crate::timing::FPS_LIMIT_MAX,
+                    dir,
+                )
+            }
             OptionField::SfxVolume => {
                 let changed = Self::step_u8(&mut self.sfx_volume, 0, 15, dir);
                 if changed {
@@ -1662,6 +1770,16 @@ impl Menu {
                     self.start_message(ENDGAME_MSG.to_string(), PromptAction::EndGame, true);
                 } else {
                     self.pending_sound = Some(doom_sim::sound::SfxId::Oof);
+                }
+                None
+            }
+            OptionField::FpsLimit => {
+                if self.uncapped_fps {
+                    self.fps_editor = Some(FpsEditor {
+                        old_value: self.fps_limit,
+                        text: format!("{}", crate::timing::clamp_fps_limit(self.fps_limit)),
+                    });
+                    self.pending_sound = Some(doom_sim::sound::SfxId::Swtchn);
                 }
                 None
             }
@@ -2440,6 +2558,8 @@ mod tests {
                     "Screen Size",
                     "Gamma Correction",
                     "Messages",
+                    "Uncapped FPS",
+                    "FPS Limit",
                 ],
             ),
             (
@@ -2717,6 +2837,121 @@ mod tests {
         let mut closed = test_menu();
         assert_eq!(closed.handle_key(Key::F5, true, true, false, 0), None);
         assert!(closed.take_hud_message().is_none());
+    }
+
+    #[test]
+    fn display_uncapped_fps_and_writable_limit_editor() {
+        let mut menu = test_menu();
+        menu.sync_from_config(&DoomConfig::default(), (1920, 1080));
+        open_submenu(&mut menu, 0);
+        let uncapped_index = display_index(OptionField::UncappedFps);
+        let fps_index = display_index(OptionField::FpsLimit);
+        assert_eq!(menu.page_items().len(), 8);
+        assert_eq!(menu.option_value(OptionField::UncappedFps), "ON");
+        assert_eq!(menu.option_value(OptionField::FpsLimit), "120");
+        assert_eq!(menu.page_items()[fps_index].status, 1);
+
+        // Uncapped Off disables FPS Limit (N/A), retains the number, and
+        // navigation skips the disabled row.
+        menu.item_on = uncapped_index;
+        assert_eq!(
+            menu.handle_key(Key::Enter, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert!(!menu.uncapped_fps);
+        assert_eq!(menu.option_value(OptionField::UncappedFps), "OFF");
+        assert_eq!(menu.option_value(OptionField::FpsLimit), "N/A");
+        assert_eq!(menu.page_items()[fps_index].status, 0);
+        assert_eq!(menu.fps_limit, 120);
+        let cmd = menu.handle_key(Key::Down, true, true, false, 0);
+        assert!(cmd.is_none());
+        assert_eq!(menu.item_on, 0, "disabled FPS Limit row is skipped");
+        menu.item_on = fps_index;
+        assert_eq!(menu.handle_key(Key::Enter, true, true, false, 0), None);
+        assert_eq!(menu.handle_key(Key::Right, true, true, false, 0), None);
+        assert_eq!(menu.fps_limit, 120);
+
+        // Re-enable Uncapped and step with Left/Right by one.
+        menu.item_on = uncapped_index;
+        assert_eq!(
+            menu.handle_key(Key::Enter, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert!(menu.uncapped_fps);
+        assert_eq!(menu.option_value(OptionField::FpsLimit), "120");
+        menu.item_on = fps_index;
+        assert_eq!(
+            menu.handle_key(Key::Left, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert_eq!(menu.fps_limit, 119);
+
+        // Enter opens the prefilled numeric editor; digits do not trigger
+        // alpha shortcuts or navigation while editing.
+        assert_eq!(menu.handle_key(Key::Enter, true, true, false, 0), None);
+        assert_eq!(menu.option_value(OptionField::FpsLimit), "119_");
+        for _ in 0..3 {
+            assert_eq!(menu.handle_key(Key::Backspace, true, true, false, 0), None);
+        }
+        type_text(&mut menu, "144");
+        assert_eq!(menu.option_value(OptionField::FpsLimit), "144_");
+        assert_eq!(menu.page, MenuPage::Display);
+        assert_eq!(
+            menu.handle_key(Key::Enter, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert_eq!(menu.fps_limit, 144);
+        assert!(menu.fps_editor.is_none());
+        assert_eq!(menu.option_value(OptionField::FpsLimit), "144");
+
+        // Escape cancels an edit and restores the previous value.
+        assert_eq!(menu.handle_key(Key::Enter, true, true, false, 0), None);
+        assert_eq!(menu.handle_key(Key::Backspace, true, true, false, 0), None);
+        type_text(&mut menu, "0");
+        assert_eq!(menu.handle_key(Key::Escape, true, true, false, 0), None);
+        assert_eq!(menu.fps_limit, 144);
+        assert!(menu.fps_editor.is_none());
+
+        // Invalid/empty input cancels; out-of-range values clamp into 35..=720.
+        assert_eq!(menu.handle_key(Key::Enter, true, true, false, 0), None);
+        for _ in 0..3 {
+            assert_eq!(menu.handle_key(Key::Backspace, true, true, false, 0), None);
+        }
+        assert_eq!(menu.handle_key(Key::Enter, true, true, false, 0), None);
+        assert_eq!(menu.fps_limit, 144);
+        assert!(menu.fps_editor.is_none());
+
+        assert_eq!(menu.handle_key(Key::Enter, true, true, false, 0), None);
+        for _ in 0..3 {
+            assert_eq!(menu.handle_key(Key::Backspace, true, true, false, 0), None);
+        }
+        type_text(&mut menu, "9999");
+        assert_eq!(
+            menu.handle_key(Key::Enter, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert_eq!(menu.fps_limit, crate::timing::FPS_LIMIT_MAX);
+
+        // Config sync/write mirrors the new fields and clamps the limit.
+        let mut cfg = DoomConfig::default();
+        cfg.uncapped_fps = false;
+        cfg.fps_limit = 240;
+        menu.sync_from_config(&cfg, (1920, 1080));
+        assert!(!menu.uncapped_fps);
+        assert_eq!(menu.fps_limit, 240);
+        assert_eq!(menu.option_value(OptionField::FpsLimit), "N/A");
+        let mut written = DoomConfig::default();
+        menu.write_to_config(&mut written);
+        assert_eq!(written.uncapped_fps, false);
+        assert_eq!(written.fps_limit, 240);
+
+        // Closing the menu clears any in-progress editor.
+        menu.uncapped_fps = true;
+        menu.item_on = fps_index;
+        assert_eq!(menu.handle_key(Key::Enter, true, true, false, 0), None);
+        assert!(menu.fps_editor.is_some());
+        assert_eq!(menu.handle_key(Key::Escape, true, true, false, 0), None);
+        assert!(menu.fps_editor.is_none());
     }
 
     #[test]
