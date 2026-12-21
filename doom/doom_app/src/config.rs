@@ -143,6 +143,8 @@ pub struct DoomConfig {
     pub uncapped_fps: bool,
     /// Writable uncapped presentation FPS limit (clamped to 35..=720; default 120).
     pub fps_limit: i32,
+    /// Measured presented-FPS HUD overlay (default off).
+    pub show_fps: bool,
 }
 
 impl Default for DoomConfig {
@@ -208,6 +210,7 @@ impl Default for DoomConfig {
             resolution_height: 0,
             uncapped_fps: true,
             fps_limit: crate::timing::FPS_LIMIT_DEFAULT,
+            show_fps: false,
         }
     }
 }
@@ -356,6 +359,7 @@ impl DoomConfig {
             // Values outside it clamp deterministically; missing/non-numeric
             // keys keep the default so old configs stay compatible.
             "fps_limit" => self.fps_limit = crate::timing::clamp_fps_limit(v),
+            "show_fps" => self.show_fps = v != 0,
             _ => {}
         }
     }
@@ -460,6 +464,9 @@ impl DoomConfig {
         }
         if self.fps_limit != crate::timing::FPS_LIMIT_DEFAULT {
             wi!("fps_limit", crate::timing::clamp_fps_limit(self.fps_limit));
+        }
+        if self.show_fps {
+            wi!("show_fps", 1);
         }
 
         out
@@ -712,6 +719,7 @@ mod tests {
         assert_eq!(cfg.resolution_height, 0);
         assert_eq!(cfg.usegamma, 0);
         assert_eq!(cfg.show_messages, 1);
+        assert!(!cfg.show_fps);
     }
 
     #[test]
@@ -786,6 +794,40 @@ mod tests {
         custom.fps_limit = 99_999;
         let text = custom.to_vanilla_string();
         assert!(text.contains("fps_limit\t\t720\n"));
+    }
+
+    #[test]
+    fn show_fps_default_off_omitted_and_roundtrips() {
+        let cfg = DoomConfig::default();
+        assert!(!cfg.show_fps);
+        let default_text = cfg.to_vanilla_string();
+        assert_eq!(default_text.lines().count(), 42);
+        assert!(!default_text.contains("show_fps"));
+
+        let mut enabled = DoomConfig::default();
+        enabled.show_fps = true;
+        let text = enabled.to_vanilla_string();
+        assert_eq!(text.lines().count(), 43);
+        assert!(text.contains("show_fps\t\t1\n"));
+        let mut loaded = DoomConfig::default();
+        loaded.parse_str(&text);
+        assert_eq!(loaded, enabled);
+
+        let mut zero = DoomConfig::default();
+        zero.show_fps = true;
+        zero.parse_str("show_fps\t\t0\n");
+        assert!(!zero.show_fps);
+        let mut one = DoomConfig::default();
+        one.parse_str("show_fps\t\t1\n");
+        assert!(one.show_fps);
+
+        // Missing or non-numeric keys keep the default off.
+        let mut nonnumeric = DoomConfig::default();
+        nonnumeric.parse_str("show_fps\t\tabc\n");
+        assert!(!nonnumeric.show_fps);
+        let mut missing = DoomConfig::default();
+        missing.parse_str("mouse_sensitivity\t\t5\n");
+        assert!(!missing.show_fps);
     }
 
     #[test]

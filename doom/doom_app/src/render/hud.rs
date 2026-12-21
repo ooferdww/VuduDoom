@@ -22,6 +22,15 @@ const HU_TITLEX: i32 = 0;
 // Vanilla `HU_TITLEY` is `167 - SHORT(hu_font[0]->height)`.
 const HU_TITLEY_BASE: i32 = 167;
 
+// FPS overlay: top-right corner of the full presentation target, keeping the
+// centered 4:3 content pixel scale and vertical origin in virtual 320x200
+// coordinates. Palette indices are verified against the default Doom `PLAYPAL`.
+const FPS_OVERLAY_Y: i32 = 0;
+const FPS_OVERLAY_RIGHT_MARGIN: i32 = 4;
+const FPS_OVERLAY_COLOR_NORMAL: u8 = 84; // PLAYPAL light gray (211,211,211)
+const FPS_OVERLAY_COLOR_WARNING: u8 = 176; // PLAYPAL red (255,0,0)
+const FPS_OVERLAY_MIN_GOOD_FPS: u32 = 35;
+
 /// Logical IWAD mission for the built-in `HU_TITLE*` map-name tables
 /// (`doom_og/hu_stuff.c`, `chocolate-doom/hu_stuff.c`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -333,7 +342,9 @@ impl HudMessenger {
     }
 
     /// `HUlib_drawTextLine`: uppercase each character, draw `!`..`_` patches, advance 4px
-    /// for spaces/other characters, and clip at `VIRTUAL_WIDTH`.
+    /// for spaces/other characters, and clip at `VIRTUAL_WIDTH`. When
+    /// `color_index` is set, every opaque glyph pixel is drawn in that
+    /// gamma-resolved palette color instead of the patch's stored indices.
     fn draw_text_line(
         &self,
         fb: &mut Framebuffer,
@@ -342,6 +353,7 @@ impl HudMessenger {
         y: i32,
         text: &str,
         canvas: ContentRect,
+        color_index: Option<u8>,
     ) {
         for ch in text.bytes() {
             let c = ch.to_ascii_uppercase();
@@ -353,7 +365,17 @@ impl HudMessenger {
                         if x + w > VIRTUAL_WIDTH as i32 {
                             break;
                         }
-                        fb.draw_patch_in_canvas(pal_u32, x, y, patch, canvas);
+                        match color_index {
+                            Some(color_index) => fb.draw_patch_in_canvas_colorized(
+                                pal_u32,
+                                color_index,
+                                x,
+                                y,
+                                patch,
+                                canvas,
+                            ),
+                            None => fb.draw_patch_in_canvas(pal_u32, x, y, patch, canvas),
+                        }
                         x += w;
                         continue;
                     }
@@ -364,6 +386,75 @@ impl HudMessenger {
                 break;
             }
         }
+    }
+
+    /// Horizontal advance of `text` in virtual pixels, matching the per-glyph
+    /// width and 4-pixel space/missing-glyph fallback of `draw_text_line`.
+    fn text_width(&self, text: &str) -> i32 {
+        let mut width = 0;
+        for ch in text.bytes() {
+            let c = ch.to_ascii_uppercase();
+            if c != b' ' && (HU_FONTSTART..=HU_FONTEND).contains(&c) {
+                let idx = (c - HU_FONTSTART) as usize;
+                if let Some(patch) = &self.font[idx] {
+                    if patch.len() >= 2 {
+                        width += i16::from_le_bytes([patch[0], patch[1]]) as i32;
+                        continue;
+                    }
+                }
+            }
+            width += 4;
+        }
+        width
+    }
+
+    /// Format the FPS overlay label (`FPS --` until the first complete window;
+    /// absurd measured values clamp to the layout bound).
+    fn format_fps_overlay(fps: Option<u32>) -> String {
+        match fps {
+            Some(value) => format!("FPS {}", value.min(crate::timing::FPS_DISPLAY_MAX)),
+            None => "FPS --".to_string(),
+        }
+    }
+
+    /// Draw the measured presented-frame rate at the top-right corner of the
+    /// presentation target (`FPS --` before the first complete window). The
+    /// glyphs keep the centered 4:3 content scale/vertical origin but the
+    /// canvas is right-anchored to the full target width so 16:9/21:9
+    /// gameplay places the counter at the screen's top-right edge. Opaque
+    /// glyph pixels are recolored through the gamma-baked `pal_u32` while
+    /// preserving the STCFN shading/outline: light gray at >= 35 fps, red below
+    /// 35 fps.
+    pub fn draw_fps_overlay(
+        &self,
+        fb: &mut Framebuffer,
+        pal_u32: &[u32; 256],
+        fps: Option<u32>,
+    ) {
+        let label = Self::format_fps_overlay(fps);
+        let width = self.text_width(&label);
+        let x = (VIRTUAL_WIDTH as i32 - FPS_OVERLAY_RIGHT_MARGIN - width).max(0);
+        let color_index = match fps {
+            Some(rate) if rate < FPS_OVERLAY_MIN_GOOD_FPS => FPS_OVERLAY_COLOR_WARNING,
+            _ => FPS_OVERLAY_COLOR_NORMAL,
+        };
+        let layout = fb.layout();
+        let content = layout.content;
+        let canvas = ContentRect {
+            x: layout.target_width.saturating_sub(content.width),
+            y: content.y,
+            width: content.width,
+            height: content.height,
+        };
+        self.draw_text_line(
+            fb,
+            pal_u32,
+            x,
+            FPS_OVERLAY_Y,
+            &label,
+            canvas,
+            Some(color_index),
+        );
     }
 
     /// Draw the active message at `(HU_MSGX, HU_MSGY)` anchored at the target's
@@ -388,6 +479,7 @@ impl HudMessenger {
                 HU_MSGY,
                 &self.message,
                 message_canvas,
+                None,
             );
         }
         if automap_active && !self.title.is_empty() {
@@ -399,6 +491,7 @@ impl HudMessenger {
                 y,
                 &self.title,
                 layout.content,
+                None,
             );
         }
     }
@@ -407,7 +500,7 @@ impl HudMessenger {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::{test_solid_patch, FrameLayout};
+    use crate::render::{shade_recolor_pixel, test_solid_patch, FrameLayout};
 
     fn test_pal_u32() -> [u32; 256] {
         let mut pal = [0u32; 256];
@@ -488,5 +581,326 @@ mod tests {
         assert_region(&title_fb, region, pal[7], sentinel);
         assert!(region.0 >= layout.content.x && region.1 <= layout.content.right());
         assert!(region.2 >= layout.content.y && region.3 <= layout.content.bottom());
+    }
+
+    fn test_overlay_hud() -> HudMessenger {
+        let mut stack = WadStack::new();
+        for code in HU_FONTSTART..=HU_FONTEND {
+            let name = format!("STCFN{:03}", code);
+            stack.add_single_lump(&name, test_solid_patch(4, 7, 0, 0, 7));
+        }
+        HudMessenger::load(&stack)
+    }
+
+    fn transparent_test_patch() -> Vec<u8> {
+        // 2x2 patch: row 0 has one opaque pixel in each column using distinct
+        // source palette indices (7 and 8); row 1 is transparent.
+        let mut patch = vec![0u8; 8 + 2 * 4];
+        patch[0..2].copy_from_slice(&2i16.to_le_bytes());
+        patch[2..4].copy_from_slice(&2i16.to_le_bytes());
+        let col0 = patch.len() as u32;
+        patch[8..12].copy_from_slice(&col0.to_le_bytes());
+        patch.extend_from_slice(&[0, 1, 0, 7, 0, 0xff]);
+        let col1 = patch.len() as u32;
+        patch[12..16].copy_from_slice(&col1.to_le_bytes());
+        patch.extend_from_slice(&[0, 1, 0, 8, 0, 0xff]);
+        patch
+    }
+
+    #[test]
+    fn fps_overlay_anchors_top_right_of_target_across_aspects() {
+        let hud = test_overlay_hud();
+        let pal = test_pal_u32();
+        let sentinel = 0x00CAFEB0;
+        let expected_color = shade_recolor_pixel(
+            pal[FPS_OVERLAY_COLOR_NORMAL as usize],
+            pal[7],
+        );
+        for (w, h) in [
+            (640usize, 480usize),
+            (1920, 1080),
+            (2560, 1080),
+            (1280, 1024),
+        ] {
+            let layout = FrameLayout::new(w, h);
+            let content = layout.content;
+            let mut fb = Framebuffer::new(w, h);
+            fb.clear_u32(sentinel);
+            hud.draw_fps_overlay(&mut fb, &pal, Some(120));
+            // "FPS 120" is seven 4px cells: right-aligned to 320-4 on a
+            // content-sized canvas shifted to the full target's right edge.
+            let vx0 = VIRTUAL_WIDTH as i32 - FPS_OVERLAY_RIGHT_MARGIN - 28;
+            let vx1 = VIRTUAL_WIDTH as i32 - FPS_OVERLAY_RIGHT_MARGIN;
+            let canvas_x = w - content.width;
+            let x0 = canvas_x
+                + crate::render::virtual_to_native_boundary(vx0, content.width, VIRTUAL_WIDTH);
+            let x1 = canvas_x
+                + crate::render::virtual_to_native_boundary(vx1, content.width, VIRTUAL_WIDTH);
+            let y0 = content.y
+                + crate::render::virtual_to_native_boundary(
+                    FPS_OVERLAY_Y,
+                    content.height,
+                    crate::render::VIRTUAL_HEIGHT,
+                );
+            let y1 = content.y
+                + crate::render::virtual_to_native_boundary(
+                    FPS_OVERLAY_Y + 7,
+                    content.height,
+                    crate::render::VIRTUAL_HEIGHT,
+                );
+            let mut changed = 0usize;
+            for y in 0..h {
+                for x in 0..w {
+                    let px = fb.pixels[y * w + x];
+                    if px != sentinel {
+                        changed += 1;
+                        assert_eq!(
+                            px, expected_color,
+                            "overlay color at {w}x{h} ({x},{y})"
+                        );
+                        assert!(
+                            x >= x0 && x < x1 && y >= y0 && y < y1,
+                            "overlay outside top-right target span at {w}x{h} \
+                             ({x},{y}) bbox=({x0},{y0})-({x1},{y1})"
+                        );
+                    }
+                }
+            }
+            assert!(changed > 0, "overlay drew nothing at {w}x{h}");
+            assert!(x1 <= w && y0 >= content.y && y1 <= content.bottom());
+            assert!(x0 > w / 2);
+            if w > content.width {
+                assert!(x0 > content.right(), "16:9/21:9 overlay uses full-target right edge");
+            }
+            assert_eq!(fb.pixels[0], sentinel, "top-left message area clear at {w}x{h}");
+            for y in 0..content.y {
+                for x in 0..w {
+                    assert_eq!(
+                        fb.pixels[y * w + x],
+                        sentinel,
+                        "letterbox bar untouched at {w}x{h} ({x},{y})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fps_overlay_formats_labels_and_uses_normal_or_red_color() {
+        assert_eq!(HudMessenger::format_fps_overlay(None), "FPS --");
+        assert_eq!(HudMessenger::format_fps_overlay(Some(35)), "FPS 35");
+        assert_eq!(HudMessenger::format_fps_overlay(Some(120)), "FPS 120");
+        assert_eq!(HudMessenger::format_fps_overlay(Some(12_345)), "FPS 9999");
+
+        let hud = test_overlay_hud();
+        let pal = test_pal_u32();
+        let sentinel = 0x00CAFEB0;
+        let normal = shade_recolor_pixel(pal[FPS_OVERLAY_COLOR_NORMAL as usize], pal[7]);
+        let warning = shade_recolor_pixel(pal[FPS_OVERLAY_COLOR_WARNING as usize], pal[7]);
+        assert_ne!(normal, warning);
+        let draw = |fps: Option<u32>| {
+            let mut fb = Framebuffer::new(640, 480);
+            fb.clear_u32(sentinel);
+            hud.draw_fps_overlay(&mut fb, &pal, fps);
+            fb
+        };
+        for fps in [None, Some(35), Some(120), Some(720)] {
+            let fb = draw(fps);
+            let mut count = 0;
+            for &px in &fb.pixels {
+                if px != sentinel {
+                    assert_eq!(px, normal, "normal color for {fps:?}");
+                    count += 1;
+                }
+            }
+            assert!(count > 0, "overlay drew nothing for {fps:?}");
+        }
+        for fps in [Some(0), Some(1), Some(34)] {
+            let fb = draw(fps);
+            let mut count = 0;
+            for &px in &fb.pixels {
+                if px != sentinel {
+                    assert_eq!(px, warning, "warning color for {fps:?}");
+                    count += 1;
+                }
+            }
+            assert!(count > 0, "overlay drew nothing for {fps:?}");
+        }
+    }
+
+    #[test]
+    fn fps_overlay_missing_font_and_missing_glyphs_do_not_panic() {
+        let pal = test_pal_u32();
+        let sentinel = 0x00CAFEB0;
+        // No font lumps: every glyph falls back to a 4px advance, nothing draws.
+        let empty = HudMessenger::load(&WadStack::new());
+        let mut fb = Framebuffer::new(640, 480);
+        fb.clear_u32(sentinel);
+        empty.draw_fps_overlay(&mut fb, &pal, None);
+        empty.draw_fps_overlay(&mut fb, &pal, Some(120));
+        assert!(fb.pixels.iter().all(|&p| p == sentinel));
+
+        // Partial font (only 'F'): missing glyphs advance without panicking,
+        // and the present glyph still renders in the selected shade.
+        let mut stack = WadStack::new();
+        stack.add_single_lump("STCFN070", test_solid_patch(4, 7, 0, 0, 7));
+        let partial = HudMessenger::load(&stack);
+        let mut fb = Framebuffer::new(640, 480);
+        fb.clear_u32(sentinel);
+        partial.draw_fps_overlay(&mut fb, &pal, Some(10));
+        let warning = shade_recolor_pixel(pal[FPS_OVERLAY_COLOR_WARNING as usize], pal[7]);
+        assert!(fb.pixels.iter().any(|&p| p == warning));
+        assert!(fb.pixels.iter().all(|&p| p == sentinel || p == warning));
+    }
+
+    #[test]
+    fn colorized_canvas_patch_shades_opaque_pixels_and_preserves_transparency() {
+        let mut pal = test_pal_u32();
+        pal[8] = 0x0080_0000; // dimmer source than pal[7]
+        let sentinel = 0x00CAFEB0;
+        let (w, h) = (640usize, 480usize);
+        let mut fb = Framebuffer::new(w, h);
+        fb.clear_u32(sentinel);
+        let canvas = fb.layout().content;
+        let patch = transparent_test_patch();
+        fb.draw_patch_in_canvas_colorized(&pal, 176, 10, 20, &patch, canvas);
+        let x0 = crate::render::virtual_to_native_boundary(10, canvas.width, VIRTUAL_WIDTH);
+        let x1 = crate::render::virtual_to_native_boundary(11, canvas.width, VIRTUAL_WIDTH);
+        let x2 = crate::render::virtual_to_native_boundary(12, canvas.width, VIRTUAL_WIDTH);
+        let y0 = crate::render::virtual_to_native_boundary(
+            20,
+            canvas.height,
+            crate::render::VIRTUAL_HEIGHT,
+        );
+        let y1 = crate::render::virtual_to_native_boundary(
+            21,
+            canvas.height,
+            crate::render::VIRTUAL_HEIGHT,
+        );
+        let target = pal[176];
+        let expected0 = shade_recolor_pixel(target, pal[7]);
+        let expected1 = shade_recolor_pixel(target, pal[8]);
+        assert_ne!(expected0, expected1, "source brightness must affect recolor");
+        let mut painted = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                let inside_y = y >= y0 && y < y1;
+                let expected = if inside_y && x >= x0 && x < x1 {
+                    expected0
+                } else if inside_y && x >= x1 && x < x2 {
+                    expected1
+                } else {
+                    // Transparent row 1 and outside pixels stay untouched.
+                    sentinel
+                };
+                assert_eq!(fb.pixels[y * w + x], expected, "colorized patch ({x},{y})");
+                if expected != sentinel {
+                    painted += 1;
+                }
+            }
+        }
+        assert!(painted > 0);
+    }
+
+    #[test]
+    fn fps_overlay_is_drawn_before_flash_tinting() {
+        use crate::render::{ColorTables, Palette, NUM_PALETTES};
+
+        let mut pal = Palette::from_playpal(&vec![0u8; NUM_PALETTES * 768]);
+        let mut base = [0u32; 256];
+        for i in 0..256usize {
+            let r = i as u32;
+            let g = 255 - i as u32;
+            let b = (i * 7 % 256) as u32;
+            base[i] = (r << 16) | (g << 8) | b;
+        }
+        pal.palettes[0][0] = base;
+        let mut pain = [0u32; 256];
+        for i in 0..256usize {
+            let r = (base[i] >> 16) & 0xFF;
+            let g = (base[i] >> 8) & 0xFF;
+            let b = base[i] & 0xFF;
+            pain[i] = (r << 16) | ((g / 2) << 8) | (b / 4);
+        }
+        pal.palettes[0][1] = pain;
+        let tables = ColorTables::build(&pal, &[], 0);
+
+        let hud = test_overlay_hud();
+        let (w, h) = (1920usize, 1080usize);
+        let layout = FrameLayout::new(w, h);
+        let sentinel = 0x00CAFEB0;
+        let mut fb = Framebuffer::new(w, h);
+        fb.clear_u32(sentinel);
+        hud.draw_fps_overlay(&mut fb, &tables.pal_u32, Some(120));
+        let overlay: Vec<(usize, u32)> = fb
+            .pixels
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, px)| px != sentinel)
+            .collect();
+        assert!(!overlay.is_empty());
+
+        let tint = &tables.flash_tints[1];
+        assert!(!tint.is_identity());
+        let mut full = vec![0u32; w * h];
+        assert!(tables.apply_flash(1, &fb.pixels, &mut full));
+        for &(idx, base_px) in &overlay {
+            assert_eq!(
+                full[idx],
+                tint.apply(base_px),
+                "gameplay full-frame flash must tint the overlay"
+            );
+        }
+        let mut content = vec![0u32; w * h];
+        assert!(tables.apply_flash_content_only(1, &fb.pixels, &mut content, layout));
+        let mut outside_content = 0usize;
+        for &(idx, base_px) in &overlay {
+            let x = idx % w;
+            let y = idx / w;
+            let in_content = x >= layout.content.x
+                && x < layout.content.right()
+                && y >= layout.content.y
+                && y < layout.content.bottom();
+            if in_content {
+                assert_eq!(
+                    content[idx],
+                    tint.apply(base_px),
+                    "automap content-only flash tints overlay pixels inside content"
+                );
+            } else {
+                outside_content += 1;
+                assert_eq!(
+                    content[idx], base_px,
+                    "overlay pixels in widescreen side area stay untinted like bars"
+                );
+            }
+        }
+        assert!(
+            outside_content > 0,
+            "16:9 top-right overlay extends beyond the centered 4:3 content"
+        );
+        assert_eq!(content[0], sentinel, "bars stay untinted in content-only flash");
+
+        // On a 4:3 target the whole overlay is inside content and is tinted by
+        // the content-only flash.
+        let mut fb4 = Framebuffer::new(640, 480);
+        fb4.clear_u32(sentinel);
+        hud.draw_fps_overlay(&mut fb4, &tables.pal_u32, Some(120));
+        let mut content4 = vec![0u32; 640 * 480];
+        assert!(tables.apply_flash_content_only(1, &fb4.pixels, &mut content4, FrameLayout::new(640, 480)));
+        for (idx, &base_px) in fb4.pixels.iter().enumerate() {
+            if base_px != sentinel {
+                assert_eq!(content4[idx], tint.apply(base_px));
+            }
+        }
+
+        // Wipe/base-palette path: palette 0 reports no work; overlay remains in
+        // its base-palette color.
+        let mut untouched = vec![0u32; w * h];
+        assert!(!tables.apply_flash(0, &fb.pixels, &mut untouched));
+        for &(idx, base_px) in &overlay {
+            assert_eq!(fb.pixels[idx], base_px);
+        }
     }
 }

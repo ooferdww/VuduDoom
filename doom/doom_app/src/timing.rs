@@ -27,6 +27,11 @@ pub const FPS_LIMIT_MIN: i32 = 35;
 pub const FPS_LIMIT_MAX: i32 = 720;
 pub const FPS_LIMIT_DEFAULT: i32 = 120;
 
+/// Length of the presented-frame measurement window (monotonic nanoseconds).
+pub const FPS_WINDOW_NS: u128 = 1_000_000_000;
+/// Upper bound on the displayed FPS integer (layout/overflow guard).
+pub const FPS_DISPLAY_MAX: u32 = 9999;
+
 /// Clamp a runtime FPS limit into the supported range.
 pub fn clamp_fps_limit(fps: i32) -> i32 {
     fps.clamp(FPS_LIMIT_MIN, FPS_LIMIT_MAX)
@@ -42,6 +47,67 @@ pub fn effective_fps_limit(configured_fps: i32, focused: bool) -> i32 {
     } else {
         FPS_LIMIT_MIN
     }
+}
+
+/// Fixed non-overlapping 1-second window measuring completed presentation calls.
+///
+/// The first present establishes the window origin and is excluded from the
+/// count; every subsequent present increments the frame count. When elapsed
+/// monotonic time reaches `FPS_WINDOW_NS`, a rounded-nearest integer rate is
+/// published and the current timestamp becomes the next window's origin. This
+/// is presentation telemetry only: it never touches simulation state, RNG, or
+/// the frame pacer decisions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PresentFpsWindow {
+    window_start_ns: Option<u128>,
+    frames: u32,
+    displayed_fps: Option<u32>,
+}
+
+impl PresentFpsWindow {
+    pub const fn new() -> Self {
+        Self {
+            window_start_ns: None,
+            frames: 0,
+            displayed_fps: None,
+        }
+    }
+
+    /// Record one completed presentation at monotonic timestamp `now_ns`.
+    pub fn record_present(&mut self, now_ns: u128) {
+        let Some(start) = self.window_start_ns else {
+            // First present establishes the window origin and is not counted.
+            self.window_start_ns = Some(now_ns);
+            self.frames = 0;
+            return;
+        };
+        self.frames = self.frames.saturating_add(1);
+        let elapsed = now_ns.saturating_sub(start);
+        if elapsed >= FPS_WINDOW_NS {
+            self.displayed_fps = Some(rounded_fps(self.frames, elapsed));
+            self.window_start_ns = Some(now_ns);
+            self.frames = 0;
+        }
+    }
+
+    /// Last published integer presented-frame rate, or `None` before the first
+    /// complete 1-second window.
+    pub fn fps(&self) -> Option<u32> {
+        self.displayed_fps
+    }
+}
+
+/// Rounded-nearest presented frames/second, with zero-elapsed and display
+/// clamps. `u128` arithmetic cannot overflow for any `u32` frame count.
+fn rounded_fps(frames: u32, elapsed_ns: u128) -> u32 {
+    if elapsed_ns == 0 {
+        return 0;
+    }
+    let numerator = (frames as u128)
+        .saturating_mul(FPS_WINDOW_NS)
+        .saturating_add(elapsed_ns / 2);
+    let value = numerator / elapsed_ns;
+    value.min(FPS_DISPLAY_MAX as u128) as u32
 }
 
 /// Exact fixed-step accumulator in `nanoseconds * 35` units.
@@ -373,5 +439,129 @@ mod tests {
         assert!(!pacer.set_limit(144));
         // Reset schedule: next presentation is immediate again.
         assert_eq!(pacer.plan_wait(2_000_000), 2_000_000);
+    }
+
+    /// Feed `hz + 1` evenly spaced presents over exactly one second (including
+    /// the window-origin frame at t=0) and return the published rate.
+    fn run_periodic_window(hz: u128) -> Option<u32> {
+        let mut window = PresentFpsWindow::new();
+        for i in 0..=hz {
+            let now_ns = i * FPS_WINDOW_NS / hz;
+            window.record_present(now_ns);
+        }
+        window.fps()
+    }
+
+    #[test]
+    fn present_fps_window_reports_none_before_first_complete_window() {
+        let mut window = PresentFpsWindow::new();
+        assert_eq!(window.fps(), None);
+        window.record_present(0);
+        assert_eq!(window.fps(), None);
+        // Sub-second presents keep the display at None.
+        for i in 1..35 {
+            window.record_present(i * 28_000_000);
+        }
+        assert_eq!(window.fps(), None);
+    }
+
+    #[test]
+    fn present_fps_window_exact_35_120_and_240_hz() {
+        // Boundary rule: the window-origin frame is excluded from the count,
+        // so a clean periodic schedule reports the exact rate, not rate + 1.
+        assert_eq!(run_periodic_window(35), Some(35));
+        assert_eq!(run_periodic_window(120), Some(120));
+        assert_eq!(run_periodic_window(240), Some(240));
+    }
+
+    #[test]
+    fn present_fps_window_rounds_nearest_without_false_34_at_35hz() {
+        // 35 counted frames over 1.000001 s is 34.999965 fps -> rounds to 35.
+        let mut window = PresentFpsWindow::new();
+        window.record_present(0);
+        for i in 1..=34u128 {
+            window.record_present(i * 1_000_000);
+        }
+        window.record_present(1_000_001_000);
+        assert_eq!(window.fps(), Some(35));
+
+        // 34 counted frames over 1.000001 s is 33.999966 fps -> rounds to 34
+        // (a genuine sustained drop still shows).
+        let mut slow = PresentFpsWindow::new();
+        slow.record_present(0);
+        for i in 1..=33u128 {
+            slow.record_present(i * 1_000_000);
+        }
+        slow.record_present(1_000_001_000);
+        assert_eq!(slow.fps(), Some(34));
+    }
+
+    #[test]
+    fn present_fps_window_handles_stalls_and_resets_boundary() {
+        // A 5-second stall with one counted present reports 0 fps and resets
+        // the window at the stall-ending present.
+        let mut window = PresentFpsWindow::new();
+        window.record_present(0);
+        window.record_present(5_000_000_000);
+        assert_eq!(window.fps(), Some(0));
+
+        // The stall-ending present became the next window origin (excluded);
+        // one further present exactly 1 second later counts that 1 frame.
+        window.record_present(6_000_000_000);
+        assert_eq!(window.fps(), Some(1));
+
+        // 1 frame over 2 s = 0.5 fps, rounded nearest (half up) to 1.
+        let mut half = PresentFpsWindow::new();
+        half.record_present(0);
+        half.record_present(2_000_000_000);
+        assert_eq!(half.fps(), Some(1));
+    }
+
+    #[test]
+    fn present_fps_window_updates_only_at_one_second_boundary() {
+        let mut window = PresentFpsWindow::new();
+        window.record_present(0);
+        for i in 1..=120u128 {
+            window.record_present(i * 1_000_000_000 / 120);
+            if i < 120 {
+                assert_eq!(window.fps(), None, "no publish before 1s (i={i})");
+            }
+        }
+        assert_eq!(window.fps(), Some(120));
+        // Next sub-second presents do not change the published value.
+        window.record_present(1_000_000_000 + 100_000_000);
+        window.record_present(1_000_000_000 + 900_000_000);
+        assert_eq!(window.fps(), Some(120));
+        // Crossing the next boundary publishes the new window.
+        window.record_present(2_000_000_000);
+        assert_eq!(window.fps(), Some(3));
+    }
+
+    #[test]
+    fn present_fps_window_clamps_display_and_guards_overflow() {
+        // 20,000 frames in one second clamps to the layout bound.
+        let mut fast = PresentFpsWindow::new();
+        fast.record_present(0);
+        for _ in 0..19_999 {
+            fast.record_present(500_000_000);
+        }
+        fast.record_present(FPS_WINDOW_NS);
+        assert_eq!(fast.fps(), Some(FPS_DISPLAY_MAX));
+
+        // Huge elapsed durations saturate safely and report 0.
+        let mut huge = PresentFpsWindow::new();
+        huge.record_present(0);
+        huge.record_present(u128::MAX);
+        assert_eq!(huge.fps(), Some(0));
+
+        // Non-monotonic timestamps saturate elapsed to 0 and never publish.
+        let mut backwards = PresentFpsWindow::new();
+        backwards.record_present(1_000_000_000);
+        backwards.record_present(0);
+        assert_eq!(backwards.fps(), None);
+
+        // Zero-elapsed guard in the rate calculation.
+        assert_eq!(rounded_fps(35, 0), 0);
+        assert_eq!(rounded_fps(u32::MAX, 1), FPS_DISPLAY_MAX);
     }
 }

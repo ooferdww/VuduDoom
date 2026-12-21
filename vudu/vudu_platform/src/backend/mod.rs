@@ -1,3 +1,7 @@
+#[cfg(target_os = "windows")]
+pub mod d3d11;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub mod vulkan;
 #[cfg(target_os = "linux")]
 pub mod x11;
 #[cfg(target_os = "linux")]
@@ -6,9 +10,89 @@ pub mod wayland;
 pub mod win32;
 
 use crate::{
-    Key, KeyState, MonitorBounds, MouseButton, PlatformError, PresentFit, WindowConfig,
-    WindowMode,
+    Key, KeyState, MonitorBounds, MouseButton, PlatformError, PresentFit, PresentProfile,
+    WindowConfig, WindowMode,
 };
+
+/// Result of one hardware-present attempt, shared by D3D11 and Vulkan.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GpuPresentResult {
+    /// The frame was submitted/presented by the GPU backend.
+    Presented,
+    /// Transient issue (e.g. minimized/out-of-date); present this frame via the
+    /// software path but retain the GPU presenter for later frames.
+    Fallback,
+    /// Unrecoverable device/swap-chain failure; retire the presenter and use
+    /// the software path from now on.
+    Failed,
+}
+
+/// Present backend preference from `VUDU_PRESENT_BACKEND` (default: auto).
+/// `software` (or `off`/`0`) disables hardware acceleration explicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GpuPresentPreference {
+    Auto,
+    D3d11,
+    Vulkan,
+    Software,
+}
+
+fn parse_gpu_present_preference(value: &str) -> GpuPresentPreference {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "d3d11" => GpuPresentPreference::D3d11,
+        "vulkan" | "vk" => GpuPresentPreference::Vulkan,
+        "software" | "off" | "0" | "gdi" | "x11" => GpuPresentPreference::Software,
+        _ => GpuPresentPreference::Auto,
+    }
+}
+
+pub(crate) fn gpu_present_preference() -> GpuPresentPreference {
+    match std::env::var("VUDU_PRESENT_BACKEND") {
+        Ok(value) => parse_gpu_present_preference(&value),
+        Err(_) => GpuPresentPreference::Auto,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_gpu_present_preference, GpuPresentPreference};
+
+    #[test]
+    fn present_backend_override_parsing() {
+        assert_eq!(
+            parse_gpu_present_preference("d3d11"),
+            GpuPresentPreference::D3d11
+        );
+        assert_eq!(
+            parse_gpu_present_preference(" VULKAN "),
+            GpuPresentPreference::Vulkan
+        );
+        assert_eq!(
+            parse_gpu_present_preference("vk"),
+            GpuPresentPreference::Vulkan
+        );
+        assert_eq!(
+            parse_gpu_present_preference("software"),
+            GpuPresentPreference::Software
+        );
+        assert_eq!(
+            parse_gpu_present_preference("off"),
+            GpuPresentPreference::Software
+        );
+        assert_eq!(
+            parse_gpu_present_preference("0"),
+            GpuPresentPreference::Software
+        );
+        assert_eq!(
+            parse_gpu_present_preference("auto"),
+            GpuPresentPreference::Auto
+        );
+        assert_eq!(
+            parse_gpu_present_preference("unknown"),
+            GpuPresentPreference::Auto
+        );
+    }
+}
 
 /// Largest client area that a standard window can occupy on the primary display.
 pub fn primary_window_client_area() -> Option<(usize, usize)> {
@@ -281,6 +365,28 @@ impl NativeWindow {
             Self::Wayland(w) => w.present_argb(pixels, width, height),
             #[cfg(target_os = "windows")]
             Self::Win32(w) => w.present_argb(pixels, width, height),
+        }
+    }
+
+    pub fn set_present_profiling(&mut self, enabled: bool) {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::X11(w) => w.set_present_profiling(enabled),
+            #[cfg(target_os = "linux")]
+            Self::Wayland(w) => w.set_present_profiling(enabled),
+            #[cfg(target_os = "windows")]
+            Self::Win32(w) => w.set_present_profiling(enabled),
+        }
+    }
+
+    pub fn take_present_profile(&mut self) -> PresentProfile {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::X11(w) => w.take_present_profile(),
+            #[cfg(target_os = "linux")]
+            Self::Wayland(w) => w.take_present_profile(),
+            #[cfg(target_os = "windows")]
+            Self::Win32(w) => w.take_present_profile(),
         }
     }
 }

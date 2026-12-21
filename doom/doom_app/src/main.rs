@@ -2,10 +2,14 @@ mod cheats;
 mod config;
 mod demo_io;
 mod input;
+mod profile;
 mod render;
 mod save_io;
 mod sound;
 mod timing;
+
+#[global_allocator]
+static GLOBAL_ALLOCATOR: profile::CountingAllocator = profile::CountingAllocator;
 
 use std::env;
 use std::fs;
@@ -291,6 +295,23 @@ fn menu_pauses_interactive_tick(menu_active: bool, demo_playback: bool) -> bool 
     menu_active && !demo_playback
 }
 
+/// Repeated-frame reuse is legal for a paused interactive menu (simulation
+/// held by the menu) and for non-gameplay screens whose draw output only
+/// changes on sim tics/menu changes (title, intermission, finale). Wipes always
+/// render fresh, and gameplay with a running simulation is never reused.
+fn repeat_frame_cache_eligible(
+    screen: ScreenClass,
+    menu_pauses_tick: bool,
+    need_wipe: bool,
+) -> bool {
+    !need_wipe
+        && (menu_pauses_tick
+            || matches!(
+                screen,
+                ScreenClass::Intermission | ScreenClass::Finale | ScreenClass::DemoScreen
+            ))
+}
+
 /// While the live pause menu is active during recording on any screen, no
 /// demo tic is written and the game tic counter does not advance; playback is
 /// unaffected.
@@ -453,6 +474,45 @@ impl ScreenClass {
     }
 }
 
+/// Cache key for a fully composed repeated frame (paused menu or static-capable
+/// non-gameplay screen). Every input that can change framebuffer pixels or the
+/// flash/present source is part of the key; any mismatch forces a full redraw.
+/// Presentation still runs every pacer frame through the normal present/FPS
+/// path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RepeatedFrameKey {
+    width: usize,
+    height: usize,
+    gamma: usize,
+    screen: ScreenClass,
+    screenblocks: u8,
+    paused: bool,
+    /// Advances once per executed simulation tic so intermission/finale/automap
+    /// state changes cannot reuse an older frame between tics.
+    tic_serial: u64,
+    flash_palette: usize,
+    show_fps: bool,
+    fps_display: Option<u32>,
+    menu_active: bool,
+    menu_revision: u64,
+    focused: bool,
+    recording: bool,
+    had_key_event: bool,
+}
+
+struct RepeatedFrameCache {
+    key: RepeatedFrameKey,
+    /// `true` when the cached composed frame was flash-tinted into `rgb`.
+    present_rgb: bool,
+}
+
+impl RepeatedFrameCache {
+    /// Return the cached present source flag on an exact key match.
+    fn lookup(&self, key: &RepeatedFrameKey) -> Option<bool> {
+        (self.key == *key).then_some(self.present_rgb)
+    }
+}
+
 fn choose_display_area(
     window_area: Option<(usize, usize)>,
     primary_area: Option<(usize, usize)>,
@@ -509,6 +569,28 @@ fn sync_presentation_target(
     )
 }
 
+/// Present the framebuffer and record one completed presentation for the FPS
+/// counter. The timestamp is sampled after `present_argb` returns so render
+/// and platform-present cost is included; skipped passes never call this.
+fn present_and_record(
+    window: &mut DisplayWindow,
+    pixels: &[u32],
+    width: usize,
+    height: usize,
+    time_origin: Instant,
+    fps_window: &mut timing::PresentFpsWindow,
+    profile: Option<&mut profile::Profiler>,
+) {
+    window.present_argb(pixels, width, height);
+    // Keep the FPS window timestamp sampled immediately after `present_argb`
+    // returns; profiling capture happens after this line so the normal
+    // presentation timing contract is unchanged.
+    fps_window.record_present(timing::now_ns(time_origin));
+    if let Some(p) = profile {
+        p.record_present(window.take_present_profile());
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_screen_wipe(
     window: &mut DisplayWindow,
@@ -524,6 +606,10 @@ fn run_screen_wipe(
     fps_limit: i32,
     allow_escape_abort: bool,
     menu: Option<&render::menu::Menu>,
+    show_fps: bool,
+    hud: &render::hud::HudMessenger,
+    fps_window: &mut timing::PresentFpsWindow,
+    mut profile: Option<&mut profile::Profiler>,
 ) -> bool {
     wipe.init_melt(fb.width, fb.height, start_pixels, end_pixels);
     // Melt progress is driven by real elapsed time at 35 steps/second while
@@ -548,17 +634,37 @@ fn run_screen_wipe(
     let mut last_ns = timing::now_ns(time_origin);
     let mut pacer = timing::FramePacer::new(timing::TIC_HZ as i32);
     let mut first_step = true;
+    let forced_target = profile
+        .as_deref()
+        .and_then(|p| p.forced_resolution())
+        .is_some();
     loop {
+        if let Some(p) = profile.as_mut() {
+            p.begin_frame();
+        }
+        let poll_start = profile.as_ref().map(|p| p.phase_start());
         window.poll_events();
         if !window.is_open() || (allow_escape_abort && window.escape_pressed()) {
+            if let Some(p) = profile.as_deref_mut() {
+                p.abort_frame();
+            }
             return false;
         }
         // A live resize/mode change invalidates both full-target snapshots. Sync
         // the new target (reallocating fb/rgb/wipe) and abort this melt cleanly;
         // the outer loop immediately redraws the transitioned frame at the new
         // dimensions without replaying the wipe.
-        if sync_presentation_target(window, present_target, fb, rgb, wipe) {
+        if !forced_target && sync_presentation_target(window, present_target, fb, rgb, wipe) {
+            if let Some(p) = profile.as_deref_mut() {
+                p.abort_frame();
+            }
             return true;
+        }
+        if profile.is_some() {
+            fb.set_2d_profiling(true);
+            if let Some(p) = profile.as_mut() {
+                p.record_phase(profile::Phase::PollEvents, poll_start);
+            }
         }
         let wipe_fps = if uncapped_fps {
             timing::effective_fps_limit(fps_limit, window.has_focus())
@@ -566,9 +672,14 @@ fn run_screen_wipe(
             timing::TIC_HZ as i32
         };
         pacer.set_limit(wipe_fps);
+        let wait_start = profile.as_ref().map(|p| p.phase_start());
         let pre_wait_ns = timing::now_ns(time_origin);
         let deadline = pacer.plan_wait(pre_wait_ns);
         timing::wait_until(time_origin, deadline);
+        if let Some(p) = profile.as_mut() {
+            p.record_phase(profile::Phase::PacerWait, wait_start);
+        }
+        let melt_start = profile.as_ref().map(|p| p.phase_start());
         let now_ns = timing::now_ns(time_origin);
         let initial_step = first_step;
         if first_step {
@@ -603,13 +714,46 @@ fn run_screen_wipe(
             };
         }
         wipe.composite_melt(fb, frac);
+        if let Some(p) = profile.as_mut() {
+            p.record_phase(profile::Phase::WipeComposite, melt_start);
+        }
         if let Some(m) = menu {
             // Menu overlay stays anchored to the centered 4:3 content on top
             // of the full-target melt.
+            let menu_start = profile.as_ref().map(|p| p.phase_start());
             m.draw(fb, pal_u32);
+            if let Some(p) = profile.as_mut() {
+                p.record_phase(profile::Phase::MenuOverlay, menu_start);
+            }
+        }
+        if show_fps {
+            let fps_start = profile.as_ref().map(|p| p.phase_start());
+            hud.draw_fps_overlay(fb, pal_u32, fps_window.fps());
+            if let Some(p) = profile.as_mut() {
+                p.record_phase(profile::Phase::FpsOverlay, fps_start);
+            }
+        }
+        if let Some(p) = profile.as_mut() {
+            p.add_tag(profile::TAG_WIPE);
         }
         // Wipes always present the full target with the base palette (no flash).
-        window.present_argb(&fb.pixels, fb.width, fb.height);
+        present_and_record(
+            window,
+            &fb.pixels,
+            fb.width,
+            fb.height,
+            time_origin,
+            fps_window,
+            profile.as_deref_mut(),
+        );
+        if let Some(p) = profile.as_deref_mut() {
+            let fb2d = fb.take_2d_profile();
+            p.record_fb2d(fb2d);
+            p.record_focus(window.has_focus());
+            if p.commit_frame() {
+                return false;
+            }
+        }
         if done {
             return true;
         }
@@ -630,7 +774,13 @@ fn run_interactive_map(
     cfg: &mut config::DoomConfig,
     config_path: &std::path::Path,
     compat: CompatFlags,
+    profile_config: profile::ProfileConfig,
 ) {
+    let mut profile = if profile_config.enabled {
+        Some(profile::Profiler::new(profile_config))
+    } else {
+        None
+    };
     // Demo recording is single-player interactive only; `-playdemo` conflict is
     // rejected by CLI parsing as well.
     debug_assert!(record.is_none() || playdemo.is_none());
@@ -721,7 +871,10 @@ fn run_interactive_map(
         "Vudu Doom".to_string()
     };
     let fallback_avail = vudu_platform::primary_window_client_area().unwrap_or((640, 480));
-    let (window_width, window_height) = windowed_target_size(cfg, fallback_avail);
+    let (window_width, window_height) = profile
+        .as_ref()
+        .and_then(|p| p.forced_resolution())
+        .unwrap_or_else(|| windowed_target_size(cfg, fallback_avail));
     let mut window = open_app_window(
         title.as_str(),
         window_width,
@@ -735,7 +888,13 @@ fn run_interactive_map(
     // Reflect the mode actually active after open (for example if a platform
     // fullscreen request fell back to windowed).
     cfg.window_mode = window.window_mode();
-    let mut present_target = window.client_size();
+    // Profiling-only render-target override: the OS may clamp a window larger
+    // than the monitor work area, so keep the framebuffer/target at the
+    // requested profiling resolution and let present compose it into whatever
+    // client the platform actually opened. Disabled unless VUDU_PROFILE_RES
+    // was set at startup.
+    let forced_target = profile.as_ref().and_then(|p| p.forced_resolution());
+    let mut present_target = forced_target.unwrap_or_else(|| window.client_size());
     let mut display_area = choose_display_area(
         window.windowed_client_area(),
         vudu_platform::primary_window_client_area(),
@@ -779,6 +938,29 @@ fn run_interactive_map(
     vp_renderer.reset_mapped(&mut level);
     let mut automap = render::am_map::Automap::load(stack);
     let mut rgb = vec![0u32; fb_width * fb_height];
+    if let Some(p) = profile.as_mut() {
+        let client = window.client_size();
+        p.set_session_info(format!(
+            "iwad={} map={} client={}x{} fb={}x{} window_mode={:?} aspect={:?} cfg_res={}x{} screenblocks={} uncapped={} fps_limit={} show_fps={} sound_channels={}",
+            iwad_path,
+            map_name,
+            client.0,
+            client.1,
+            present_target.0,
+            present_target.1,
+            window.window_mode(),
+            cfg.aspect_ratio,
+            cfg.resolution_width,
+            cfg.resolution_height,
+            cfg.screenblocks,
+            cfg.uncapped_fps,
+            cfg.fps_limit,
+            cfg.show_fps,
+            cfg.snd_channels,
+        ));
+        window.set_present_profiling(true);
+        fb.set_2d_profiling(true);
+    }
     let sf_path = if cfg.soundfont.is_empty() {
         None
     } else {
@@ -1053,21 +1235,38 @@ fn run_interactive_map(
     } else {
         timing::TIC_HZ as i32
     });
+    // Measured presented-frame window: always active (presentation telemetry
+    // only, independent of show_fps/pacer/simulation).
+    let mut fps_window = timing::PresentFpsWindow::new();
+    // Repeated-frame reuse (Rank 10): paused interactive menus and static
+    // title/intermission/finale frames between simulation tics. Cleared on
+    // every non-eligible render/wipe frame.
+    let mut repeated_frame_cache: Option<RepeatedFrameCache> = None;
+    let mut sim_tic_serial: u64 = 0;
     let mut pending_mouse_dx: f64 = 0.0;
     let mut pending_mouse_dy: f64 = 0.0;
     let mut mouse_batch_locked: bool;
 
     'app: while window.is_open() {
+        if let Some(p) = profile.as_mut() {
+            p.begin_frame();
+        }
+        let poll_start = profile.as_ref().map(|p| p.phase_start());
         window.poll_events();
         if !window.is_open() {
             break;
         }
         // Follow platform-driven target changes (async X11 fullscreen resize or
         // WM/monitor changes) and sync mode changes back to config/menu.
-        sync_presentation_target(&window, &mut present_target, &mut fb, &mut rgb, &mut wipe);
+        if forced_target.is_none() {
+            sync_presentation_target(&window, &mut present_target, &mut fb, &mut rgb, &mut wipe);
+        }
+        if profile.is_some() {
+            fb.set_2d_profiling(true);
+        }
         let live_mode = window.window_mode();
         if live_mode != menu.window_mode {
-            menu.window_mode = live_mode;
+            menu.set_window_mode(live_mode);
             cfg.window_mode = live_mode;
             display_area = choose_display_area(
                 window.windowed_client_area(),
@@ -1076,6 +1275,9 @@ fn run_interactive_map(
             );
             menu.set_display_area(display_area);
             let _ = cfg.save(config_path);
+        }
+        if let Some(p) = profile.as_mut() {
+            p.record_phase(profile::Phase::PollEvents, poll_start);
         }
         // Vanilla `G_WriteDemoTiccmd` (`g_game.c:1508-1509`): `q` stops recording.
         if recorder.is_some() && window.is_key_down(Key::Char('q')) {
@@ -1108,7 +1310,9 @@ fn run_interactive_map(
 
         // Route discrete key-down events to the Vanilla menu (`M_Responder`).
         let mut quit_requested = false;
-        for key in window.take_key_events() {
+        let key_events = window.take_key_events();
+        let had_key_event = !key_events.is_empty();
+        for key in key_events {
             if gamestate == GameState::DemoScreen
                 && !menu.is_active()
                 && matches!(key, Key::Enter | Key::Space)
@@ -1383,6 +1587,8 @@ fn run_interactive_map(
                         if new_fps != frame_pacer.limit_fps() {
                             frame_pacer.set_limit(new_fps);
                         }
+                        // Show FPS is display-only and intentionally excluded
+                        // from pacer/interpolation-snap side effects.
                         if cfg.uncapped_fps != prev_uncapped
                             || cfg.fps_limit != prev_fps_limit
                         {
@@ -1395,7 +1601,7 @@ fn run_interactive_map(
                         let live_mode = window.window_mode();
                         if live_mode != cfg.window_mode {
                             cfg.window_mode = live_mode;
-                            menu.window_mode = live_mode;
+                            menu.set_window_mode(live_mode);
                         }
                         display_area = choose_display_area(
                             window.windowed_client_area(),
@@ -1419,13 +1625,15 @@ fn run_interactive_map(
                         }
                         let _ = cfg.save(config_path);
                         sound.set_num_channels(cfg.snd_channels.clamp(1, 8) as usize);
-                        sync_presentation_target(
-                            &window,
-                            &mut present_target,
-                            &mut fb,
-                            &mut rgb,
-                            &mut wipe,
-                        );
+                        if forced_target.is_none() {
+                            sync_presentation_target(
+                                &window,
+                                &mut present_target,
+                                &mut fb,
+                                &mut rgb,
+                                &mut wipe,
+                            );
+                        }
                     }
                     render::menu::MenuCommand::Quit => {
                         quit_requested = true;
@@ -1481,6 +1689,7 @@ fn run_interactive_map(
         // ----------------------------------------------------------------
         let skipping_fast = demo_playback && demo_tic_idx < skiptic;
         let sim_running_pre = gamestate != GameState::DemoScreen && !menu_pauses_tick;
+        let pacer_start = profile.as_ref().map(|p| p.phase_start());
         if !skipping_fast {
             // Never sleep while due simulation tics are waiting: render is
             // sacrificed before simulation, and wall-clock debt is retained.
@@ -1519,10 +1728,14 @@ fn run_interactive_map(
                 break;
             }
         }
+        if let Some(p) = profile.as_mut() {
+            p.record_phase(profile::Phase::PacerWait, pacer_start);
+        }
         // Single monotonic sample after any pacer wait; used for the
         // simulation accumulator, UI ticker, and render fraction.
         let now_ns = timing::now_ns(time_origin);
 
+        let ui_start = profile.as_ref().map(|p| p.phase_start());
         if !skipping_fast {
             ui_clock.add_elapsed_ns(now_ns.saturating_sub(last_ui_ns));
             last_ui_ns = now_ns;
@@ -1532,6 +1745,9 @@ fn run_interactive_map(
         } else {
             // `-skiptic` fast-forwards without pacing or UI ticks.
             last_ui_ns = now_ns;
+        }
+        if let Some(p) = profile.as_mut() {
+            p.record_phase(profile::Phase::UiTick, ui_start);
         }
 
         let sim_running = gamestate != GameState::DemoScreen && !menu_pauses_tick;
@@ -1564,6 +1780,7 @@ fn run_interactive_map(
         // Pointer capture is evaluated once per presentation pass; raw mouse
         // displacement is accumulated here and consumed once by the first
         // simulation tic of the batch (never multiplied across catch-up tics).
+        let input_start = profile.as_ref().map(|p| p.phase_start());
         let want_capture =
             wants_mouse_capture(cfg.use_mouse != 0, menu.is_active(), demo_playback, gamestate);
         window.set_mouse_capture(want_capture);
@@ -1610,10 +1827,14 @@ fn run_interactive_map(
             key_down_now(cfg.key_strafe) || mouse_down_now(cfg.mouseb_strafe)
         };
         mouse_batch_locked = false;
+        if let Some(p) = profile.as_mut() {
+            p.record_phase(profile::Phase::InputBuild, input_start);
+        }
 
         let mut tics_done: usize = 0;
         let mut skip_completed = false;
         let mut quit_app = false;
+        let sim_start = profile.as_ref().map(|p| p.phase_start());
         loop {
             let skipping = demo_playback && demo_tic_idx < skiptic;
             if skipping {
@@ -1626,6 +1847,9 @@ fn run_interactive_map(
             {
                 break;
             }
+            // Any executed tic may change intermission/finale/automap draw
+            // state; invalidate repeated-frame reuse for this pass.
+            sim_tic_serial = sim_tic_serial.wrapping_add(1);
             // `app_tic` advances once per simulation tic (never per render
             // frame). The menu-paused recording path keeps its old restore.
             // Move the last post-tic snapshot into `prev` before any sim
@@ -2263,6 +2487,9 @@ fn run_interactive_map(
         }
         tics_done += 1;
         } // end per-tic loop
+        if let Some(p) = profile.as_mut() {
+            p.record_phase(profile::Phase::SimTicks, sim_start);
+        }
 
         if skip_completed {
             // Real-time playback starts cleanly without catch-up debt.
@@ -2292,6 +2519,7 @@ fn run_interactive_map(
         // Presentation interpolation factor from the same post-wait clock
         // sample/accumulator state used to execute tics. Uncapped Off always
         // samples the latest tic (`frac = 1.0`).
+        let interp_start = profile.as_ref().map(|p| p.phase_start());
         let render_frac = if cfg.uncapped_fps {
             sim_clock.frac()
         } else {
@@ -2343,6 +2571,9 @@ fn run_interactive_map(
             None
         };
         let frame_state = render_interp.sample_with_yaw(render_frac, immediate_yaw_units);
+        if let Some(p) = profile.as_mut() {
+            p.record_phase(profile::Phase::InterpSnapshot, interp_start);
+        }
         // Full-target snapshots: 4:3 screens already include their black bars,
         // and gameplay includes the full-width 3D view + statusbar composition.
         let start_pixels = if need_wipe {
@@ -2353,92 +2584,247 @@ fn run_interactive_map(
 
         let screen = ScreenClass::classify(gamestate, automap.is_active());
         let screenblocks = menu.screen_size + 3;
-        match screen {
-            ScreenClass::Automap => {
-                // Vanilla `D_Display`: automap replaces the 3D viewport with a
-                // centered 4:3 map, the status bar is forced on (`ST_Drawer`
-                // with `automapactive`), and the pause pic sits at y = 4 on
-                // top of the automap's centered canvas.
-                automap.draw_interpolated(
-                    &mut fb,
-                    &tables.pal_u32,
-                    &level,
-                    &body,
-                    vp_renderer.mapped_lines(),
-                    Some(frame_state),
-                );
-                if screen.shows_statusbar(screenblocks) {
-                    sbar.draw(&mut fb, &tables.pal_u32, &body);
-                }
-                hud.draw(&mut fb, &tables.pal_u32, true);
-                if paused {
-                    if let Some(patch) = pause_patch.as_deref() {
-                        fb.draw_patch(&tables.pal_u32, 126, 4, patch);
+        let menu_active = menu.is_active();
+        if let Some(p) = profile.as_mut() {
+            p.add_tag(match screen {
+                ScreenClass::Automap => profile::TAG_AUTOMAP,
+                ScreenClass::Gameplay3d => profile::TAG_GAMEPLAY,
+                ScreenClass::Intermission => profile::TAG_INTERMISSION,
+                ScreenClass::Finale => profile::TAG_FINALE,
+                ScreenClass::DemoScreen => profile::TAG_TITLE,
+            });
+            if menu_active {
+                p.add_tag(profile::TAG_MENU);
+            }
+        }
+        // Compute the palette/flash choice and repeated-frame cache key before
+        // drawing so an unchanged frame can skip both scene and overlay redraw
+        // while still presenting at the normal cadence.
+        let mut repeat_key = None;
+        let mut reused_frame: Option<bool> = None;
+        let pal_idx = if start_pixels.is_none() {
+            let pal_idx = profile
+                .as_ref()
+                .and_then(|p| p.forced_flash_palette())
+                .unwrap_or_else(|| {
+                    if gamestate == GameState::Level {
+                        body.active_palette()
+                    } else {
+                        0
                     }
+                });
+            if let Some(p) = profile.as_mut() {
+                if pal_idx != 0 {
+                    p.add_tag(profile::TAG_FLASH);
                 }
             }
-            ScreenClass::Gameplay3d => {
-                // On non-4:3 targets clear the full target so letterbox rows
-                // and not-yet-filled statusbar wings stay black.
-                let layout = fb.layout();
-                if !layout.content_is_full_target() {
-                    fb.clear(&tables.pal_u32, 0);
-                }
-                if screenblocks < 10 {
-                    view_border.draw(&mut fb, &tables.pal_u32, screenblocks);
-                }
-                render::viewport::render_viewport(
-                    &mut fb,
-                    &mut vp_renderer,
-                    &tables,
-                    &body,
-                    &level,
-                    frame_state,
-                    &rmap,
-                    &atlas,
+            if repeat_frame_cache_eligible(screen, menu_pauses_tick, need_wipe) {
+                let key = RepeatedFrameKey {
+                    width: fb.width,
+                    height: fb.height,
+                    gamma: menu.usegamma,
+                    screen,
                     screenblocks,
-                    0, // Graphic Detail Low/High removed: always high detail.
-                );
-                if screen.shows_statusbar(screenblocks) {
-                    sbar.draw(&mut fb, &tables.pal_u32, &body);
-                    // At the maximum display with the statusbar still visible
-                    // (`screenblocks == 10`), the screenblocks bottom border
-                    // forms the upper part of the statusbar side wings; the
-                    // centered STBAR content drawn above stays untouched.
-                    view_border.draw_statusbar_wing_border(
+                    paused,
+                    tic_serial: sim_tic_serial,
+                    flash_palette: pal_idx,
+                    show_fps: cfg.show_fps,
+                    fps_display: if cfg.show_fps { fps_window.fps() } else { None },
+                    menu_active,
+                    menu_revision: menu.draw_revision(),
+                    focused: window.has_focus(),
+                    recording: recording_session || recorder.is_some(),
+                    had_key_event,
+                };
+                if let Some(cache) = repeated_frame_cache.as_ref() {
+                    reused_frame = cache.lookup(&key);
+                }
+                repeat_key = Some(key);
+            } else {
+                repeated_frame_cache = None;
+            }
+            pal_idx
+        } else {
+            // Wipes always draw in the base palette and force a fresh render
+            // afterwards so stale cached pixels can never leak into or out of
+            // the transition.
+            repeated_frame_cache = None;
+            0
+        };
+        if reused_frame.is_none() {
+            match screen {
+                ScreenClass::Automap => {
+                    // Vanilla `D_Display`: automap replaces the 3D viewport with a
+                    // centered 4:3 map, the status bar is forced on (`ST_Drawer`
+                    // with `automapactive`), and the pause pic sits at y = 4 on
+                    // top of the automap's centered canvas.
+                    let phase_start = profile.as_ref().map(|p| p.phase_start());
+                    automap.draw_interpolated(
                         &mut fb,
                         &tables.pal_u32,
-                        screenblocks,
+                        &level,
+                        &body,
+                        vp_renderer.mapped_lines(),
+                        Some(frame_state),
                     );
-                }
-                hud.draw(&mut fb, &tables.pal_u32, false);
-                if paused {
-                    if let Some(patch) = pause_patch.as_deref() {
-                        let view = render::viewport::virtual_view_rect(screenblocks);
-                        let px = view.x as i32 + (view.width as i32 - 68) / 2;
-                        let py = view.y as i32 + 4;
-                        fb.draw_patch(&tables.pal_u32, px, py, patch);
+                    if let Some(p) = profile.as_mut() {
+                        p.record_phase(profile::Phase::Automap, phase_start);
+                    }
+                    if screen.shows_statusbar(screenblocks) {
+                        let phase_start = profile.as_ref().map(|p| p.phase_start());
+                        sbar.draw(&mut fb, &tables.pal_u32, &body);
+                        if let Some(p) = profile.as_mut() {
+                            p.record_phase(profile::Phase::Statusbar, phase_start);
+                        }
+                    }
+                    let phase_start = profile.as_ref().map(|p| p.phase_start());
+                    hud.draw(&mut fb, &tables.pal_u32, true);
+                    if let Some(p) = profile.as_mut() {
+                        p.record_phase(profile::Phase::Hud, phase_start);
+                    }
+                    if paused {
+                        if let Some(patch) = pause_patch.as_deref() {
+                            let phase_start = profile.as_ref().map(|p| p.phase_start());
+                            fb.draw_patch(&tables.pal_u32, 126, 4, patch);
+                            if let Some(p) = profile.as_mut() {
+                                p.record_phase(profile::Phase::PauseOverlay, phase_start);
+                            }
+                        }
                     }
                 }
-            }
-            ScreenClass::Intermission => {
-                if let Some(wi) = intermission.as_ref() {
-                    wi_render.draw(&mut fb, &tables.pal_u32, wi);
-                } else {
-                    // 4:3 screen with no data: still clear the full target so
-                    // widescreen/letterbox bars stay black.
-                    fb.clear(&tables.pal_u32, 0);
+                ScreenClass::Gameplay3d => {
+                    // The full-width gameplay stage and statusbar band cover
+                    // the target horizontally; only letterbox rows outside the
+                    // centered 4:3 content rectangle are never drawn.
+                    let layout = fb.layout();
+                    let content = layout.content;
+                    let content_bottom = content.bottom().min(fb.height);
+                    let top_bars = content.y.min(fb.height);
+                    let bottom_bars = fb.height.saturating_sub(content_bottom);
+                    if !layout.content_is_full_target() && (top_bars > 0 || bottom_bars > 0) {
+                        let phase_start = profile.as_ref().map(|p| p.phase_start());
+                        let clear_color = tables.pal_u32[0];
+                        if top_bars > 0 {
+                            fb.fill_rect_u32(
+                                render::ContentRect {
+                                    x: 0,
+                                    y: 0,
+                                    width: fb.width,
+                                    height: top_bars,
+                                },
+                                clear_color,
+                            );
+                        }
+                        if bottom_bars > 0 {
+                            fb.fill_rect_u32(
+                                render::ContentRect {
+                                    x: 0,
+                                    y: content_bottom,
+                                    width: fb.width,
+                                    height: bottom_bars,
+                                },
+                                clear_color,
+                            );
+                        }
+                        if let Some(p) = profile.as_mut() {
+                            p.record_phase(profile::Phase::ScreenClear, phase_start);
+                        }
+                    }
+                    if screenblocks < 10 {
+                        let phase_start = profile.as_ref().map(|p| p.phase_start());
+                        view_border.draw_for_viewport(&mut fb, &tables.pal_u32, screenblocks);
+                        if let Some(p) = profile.as_mut() {
+                            p.record_phase(profile::Phase::ViewBorder, phase_start);
+                        }
+                    }
+                    let mut vp_stats = profile
+                        .as_ref()
+                        .map(|_| render::viewport::ViewportStats::default());
+                    render::viewport::render_viewport(
+                        &mut fb,
+                        &mut vp_renderer,
+                        &tables,
+                        &body,
+                        &level,
+                        frame_state,
+                        &rmap,
+                        &atlas,
+                        screenblocks,
+                        0, // Graphic Detail Low/High removed: always high detail.
+                        vp_stats.as_mut(),
+                    );
+                    if let (Some(p), Some(s)) = (profile.as_mut(), vp_stats.as_ref()) {
+                        p.record_viewport_stats(s);
+                    }
+                    if screen.shows_statusbar(screenblocks) {
+                        let phase_start = profile.as_ref().map(|p| p.phase_start());
+                        sbar.draw(&mut fb, &tables.pal_u32, &body);
+                        if let Some(p) = profile.as_mut() {
+                            p.record_phase(profile::Phase::Statusbar, phase_start);
+                        }
+                        // At the maximum display with the statusbar still visible
+                        // (`screenblocks == 10`), the screenblocks bottom border
+                        // forms the upper part of the statusbar side wings; the
+                        // centered STBAR content drawn above stays untouched.
+                        let phase_start = profile.as_ref().map(|p| p.phase_start());
+                        view_border.draw_statusbar_wing_border(
+                            &mut fb,
+                            &tables.pal_u32,
+                            screenblocks,
+                        );
+                        if let Some(p) = profile.as_mut() {
+                            p.record_phase(profile::Phase::StatusbarWings, phase_start);
+                        }
+                    }
+                    let phase_start = profile.as_ref().map(|p| p.phase_start());
+                    hud.draw(&mut fb, &tables.pal_u32, false);
+                    if let Some(p) = profile.as_mut() {
+                        p.record_phase(profile::Phase::Hud, phase_start);
+                    }
+                    if paused {
+                        if let Some(patch) = pause_patch.as_deref() {
+                            let phase_start = profile.as_ref().map(|p| p.phase_start());
+                            let view = render::viewport::virtual_view_rect(screenblocks);
+                            let px = view.x as i32 + (view.width as i32 - 68) / 2;
+                            let py = view.y as i32 + 4;
+                            fb.draw_patch(&tables.pal_u32, px, py, patch);
+                            if let Some(p) = profile.as_mut() {
+                                p.record_phase(profile::Phase::PauseOverlay, phase_start);
+                            }
+                        }
+                    }
                 }
-            }
-            ScreenClass::Finale => {
-                if let Some(fin) = finale.as_ref() {
-                    fin_render.draw(&mut fb, &tables.pal_u32, fin, &atlas);
-                } else {
-                    fb.clear(&tables.pal_u32, 0);
+                ScreenClass::Intermission => {
+                    let phase_start = profile.as_ref().map(|p| p.phase_start());
+                    if let Some(wi) = intermission.as_ref() {
+                        wi_render.draw(&mut fb, &tables.pal_u32, wi);
+                    } else {
+                        // 4:3 screen with no data: still clear the full target so
+                        // widescreen/letterbox bars stay black.
+                        fb.clear(&tables.pal_u32, 0);
+                    }
+                    if let Some(p) = profile.as_mut() {
+                        p.record_phase(profile::Phase::Intermission, phase_start);
+                    }
                 }
-            }
-            ScreenClass::DemoScreen => {
-                menu.draw_title(&mut fb, &tables.pal_u32);
+                ScreenClass::Finale => {
+                    let phase_start = profile.as_ref().map(|p| p.phase_start());
+                    if let Some(fin) = finale.as_ref() {
+                        fin_render.draw(&mut fb, &tables.pal_u32, fin, &atlas);
+                    } else {
+                        fb.clear(&tables.pal_u32, 0);
+                    }
+                    if let Some(p) = profile.as_mut() {
+                        p.record_phase(profile::Phase::Finale, phase_start);
+                    }
+                }
+                ScreenClass::DemoScreen => {
+                    let phase_start = profile.as_ref().map(|p| p.phase_start());
+                    menu.draw_title(&mut fb, &tables.pal_u32);
+                    if let Some(p) = profile.as_mut() {
+                        p.record_phase(profile::Phase::Title, phase_start);
+                    }
+                }
             }
         }
 
@@ -2447,6 +2833,11 @@ fn run_interactive_map(
             // image; the melt spans the entire presentation target.
             let end = fb.pixels.clone();
             wipe_gamestate = Some(gamestate);
+            if profile.is_some() {
+                // Discard 2D counters accumulated while drawing the target
+                // frame; wipe frames report their own compositing work.
+                let _ = fb.take_2d_profile();
+            }
             if !run_screen_wipe(
                 &mut window,
                 &tables.pal_u32,
@@ -2461,8 +2852,12 @@ fn run_interactive_map(
                 cfg.fps_limit,
                 false,
                 Some(&menu),
+                cfg.show_fps,
+                &hud,
+                &mut fps_window,
+                profile.as_mut(),
             ) {
-                break;
+                break 'app;
             }
             // The blocking melt freezes simulation by pausing the outer
             // clock. Rebase on exit so no catch-up burst is owed and no
@@ -2477,30 +2872,104 @@ fn run_interactive_map(
             ui_clock.clear();
             turn_carry.clear();
             snap_requested = true;
+        } else if let Some(cached_present_rgb) = reused_frame {
+            // Repeated frame with identical cache key: `fb`/`rgb` already hold
+            // the complete composed frame (scene, overlay, FPS overlay,
+            // optional flash). Present it again through the normal path so
+            // pacer timing and FPS counting stay unchanged.
+            if cached_present_rgb {
+                present_and_record(
+                    &mut window,
+                    &rgb,
+                    fb.width,
+                    fb.height,
+                    time_origin,
+                    &mut fps_window,
+                    profile.as_mut(),
+                );
+            } else {
+                present_and_record(
+                    &mut window,
+                    &fb.pixels,
+                    fb.width,
+                    fb.height,
+                    time_origin,
+                    &mut fps_window,
+                    profile.as_mut(),
+                );
+            }
+            if let Some(p) = profile.as_mut() {
+                let fb2d = fb.take_2d_profile();
+                p.record_fb2d(fb2d);
+                p.record_focus(window.has_focus());
+                if p.commit_frame() {
+                    break 'app;
+                }
+            }
         } else {
             // Menus/pause/modal text are 4:3 content-anchored overlays for
             // every screen class; they never clear the background behind them.
+            let menu_start = profile.as_ref().map(|p| p.phase_start());
             menu.draw(&mut fb, &tables.pal_u32);
-            let pal_idx = if gamestate == GameState::Level {
-                body.active_palette()
-            } else {
-                0
-            };
+            if let Some(p) = profile.as_mut() {
+                p.record_phase(profile::Phase::MenuOverlay, menu_start);
+            }
+            if cfg.show_fps {
+                let fps_start = profile.as_ref().map(|p| p.phase_start());
+                hud.draw_fps_overlay(&mut fb, &tables.pal_u32, fps_window.fps());
+                if let Some(p) = profile.as_mut() {
+                    p.record_phase(profile::Phase::FpsOverlay, fps_start);
+                }
+            }
             // Gameplay flashes the whole frame (3D view, STBAR, statusbar
             // wings). Automap is a 4:3 map screen: only `content` is tinted
             // while side bars and statusbar wings stay at the base palette.
+            let flash_start = profile.as_ref().map(|p| p.phase_start());
             let flashed = if screen == ScreenClass::Automap {
                 tables.apply_flash_content_only(pal_idx, &fb.pixels, &mut rgb, fb.layout())
             } else {
                 tables.apply_flash(pal_idx, &fb.pixels, &mut rgb)
             };
+            if let Some(p) = profile.as_mut() {
+                p.record_phase(profile::Phase::Flash, flash_start);
+            }
             if flashed {
                 // Base-palette render plus gamma-aware SWAR flash tint.
-                window.present_argb(&rgb, fb.width, fb.height);
+                present_and_record(
+                    &mut window,
+                    &rgb,
+                    fb.width,
+                    fb.height,
+                    time_origin,
+                    &mut fps_window,
+                    profile.as_mut(),
+                );
             } else {
                 // Palette 0 or an identity/missing flash palette: present
                 // directly without a per-frame copy.
-                window.present_argb(&fb.pixels, fb.width, fb.height);
+                present_and_record(
+                    &mut window,
+                    &fb.pixels,
+                    fb.width,
+                    fb.height,
+                    time_origin,
+                    &mut fps_window,
+                    profile.as_mut(),
+                );
+            }
+            if let Some(key) = repeat_key {
+                repeated_frame_cache = Some(RepeatedFrameCache {
+                    key,
+                    present_rgb: flashed,
+                });
+            }
+            if let Some(p) = profile.as_mut() {
+                let fb2d = fb.take_2d_profile();
+                p.record_fb2d(fb2d);
+                p.record_focus(window.has_focus());
+                if p.commit_frame() {
+                    break 'app;
+                }
             }
         }
 
@@ -2797,6 +3266,7 @@ fn main() {
     }
 
     let mut cfg = config::DoomConfig::load(&config_path);
+    let profile_config = profile::ProfileConfig::from_env();
 
     if let Some(demo_name) = playdemo_arg {
         if args.len() != 1 {
@@ -2821,6 +3291,7 @@ fn main() {
             &mut cfg,
             &config_path,
             compat_flags,
+            profile_config,
         );
         return;
     }
@@ -2888,6 +3359,7 @@ fn main() {
             &mut cfg,
             &config_path,
             compat_flags,
+            profile_config,
         );
         return;
     }
@@ -3939,5 +4411,64 @@ mod tests {
         assert!(menu_pauses_interactive_tick(true, false));
         assert!(!menu_pauses_interactive_tick(false, false));
         assert!(!menu_pauses_interactive_tick(true, true));
+        // Cache eligibility: paused interactive menu on any screen, or a
+        // static-capable non-gameplay screen between tics. Running gameplay
+        // (including demo playback with a menu overlay) and wipes never reuse.
+        assert!(repeat_frame_cache_eligible(ScreenClass::Gameplay3d, true, false));
+        assert!(!repeat_frame_cache_eligible(ScreenClass::Gameplay3d, true, true));
+        assert!(!repeat_frame_cache_eligible(ScreenClass::Gameplay3d, false, false));
+        assert!(!repeat_frame_cache_eligible(ScreenClass::Automap, false, false));
+        assert!(repeat_frame_cache_eligible(ScreenClass::Intermission, false, false));
+        assert!(repeat_frame_cache_eligible(ScreenClass::Finale, false, false));
+        assert!(repeat_frame_cache_eligible(ScreenClass::DemoScreen, false, false));
+        assert!(!repeat_frame_cache_eligible(ScreenClass::Intermission, false, true));
+    }
+
+    #[test]
+    fn repeated_frame_cache_invalidates_on_every_key_component() {
+        let base = RepeatedFrameKey {
+            width: 1920,
+            height: 1080,
+            gamma: 0,
+            screen: ScreenClass::Gameplay3d,
+            screenblocks: 10,
+            paused: false,
+            tic_serial: 3,
+            flash_palette: 0,
+            show_fps: false,
+            fps_display: None,
+            menu_active: true,
+            menu_revision: 7,
+            focused: true,
+            recording: false,
+            had_key_event: false,
+        };
+        let cache = RepeatedFrameCache {
+            key: base,
+            present_rgb: true,
+        };
+        assert_eq!(cache.lookup(&base), Some(true));
+
+        let variants = [
+            RepeatedFrameKey { width: 1280, ..base },
+            RepeatedFrameKey { height: 720, ..base },
+            RepeatedFrameKey { gamma: 1, ..base },
+            RepeatedFrameKey { screen: ScreenClass::Automap, ..base },
+            RepeatedFrameKey { screenblocks: 11, ..base },
+            RepeatedFrameKey { paused: true, ..base },
+            RepeatedFrameKey { tic_serial: 4, ..base },
+            RepeatedFrameKey { flash_palette: 1, ..base },
+            RepeatedFrameKey { show_fps: true, fps_display: Some(120), ..base },
+            RepeatedFrameKey { fps_display: Some(60), ..base },
+            RepeatedFrameKey { menu_active: false, ..base },
+            RepeatedFrameKey { menu_revision: 8, ..base },
+            RepeatedFrameKey { focused: false, ..base },
+            RepeatedFrameKey { recording: true, ..base },
+            RepeatedFrameKey { had_key_event: true, ..base },
+        ];
+        for key in variants {
+            assert_ne!(key, base);
+            assert_eq!(cache.lookup(&key), None);
+        }
     }
 }

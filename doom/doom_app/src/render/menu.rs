@@ -113,6 +113,7 @@ enum OptionField {
     Messages,
     UncappedFps,
     FpsLimit,
+    ShowFps,
     SfxVolume,
     MusicVolume,
     SoundChannels,
@@ -164,6 +165,7 @@ const DISPLAY_ENTRIES: &[OptionEntry] = &[
     OptionEntry { field: OptionField::Messages, label: "Messages", alpha_key: 'm' },
     OptionEntry { field: OptionField::UncappedFps, label: "Uncapped FPS", alpha_key: 'u' },
     OptionEntry { field: OptionField::FpsLimit, label: "FPS Limit", alpha_key: 'f' },
+    OptionEntry { field: OptionField::ShowFps, label: "Show FPS", alpha_key: 'p' },
 ];
 
 const SOUND_ENTRIES: &[OptionEntry] = &[
@@ -298,6 +300,9 @@ pub struct Menu {
     // Skull cursor animation (`M_Ticker`)
     skull_anim_counter: i32,
     which_skull: usize,
+    /// Monotonic revision of visible menu draw state. The app's paused-menu
+    /// frame cache only reuses pixels while this stays unchanged.
+    draw_revision: u64,
 
     // Settings mirror (pure UI state; app syncs DoomConfig on SettingsChanged)
     pub show_messages: bool,
@@ -313,6 +318,7 @@ pub struct Menu {
     pub resolution_height: usize,
     pub uncapped_fps: bool,
     pub fps_limit: i32,
+    pub show_fps: bool,
     pub key_right: i32,
     pub key_left: i32,
     pub key_up: i32,
@@ -409,6 +415,7 @@ impl Menu {
             selected_episode: 1,
             skull_anim_counter: 10,
             which_skull: 0,
+            draw_revision: 0,
             show_messages: true,
             screen_size: 7, // screenblocks = 10 (standard status bar view)
             mouse_sensitivity: 5,
@@ -422,6 +429,7 @@ impl Menu {
             resolution_height: 0,
             uncapped_fps: true,
             fps_limit: crate::timing::FPS_LIMIT_DEFAULT,
+            show_fps: false,
             key_right: crate::config::KEY_RIGHTARROW,
             key_left: crate::config::KEY_LEFTARROW,
             key_up: b'w' as i32,
@@ -466,6 +474,7 @@ impl Menu {
     /// Copy persisted `DoomConfig` settings into the pure menu mirror at startup.
     /// `display_area` is the platform client area used to derive resolution choices.
     pub fn sync_from_config(&mut self, cfg: &DoomConfig, display_area: (usize, usize)) {
+        self.mark_draw_dirty();
         self.show_messages = cfg.show_messages != 0;
         self.screen_size = (cfg.screenblocks.clamp(3, 11) - 3) as u8;
         self.sfx_volume = cfg.sfx_volume.clamp(0, 15) as u8;
@@ -477,6 +486,7 @@ impl Menu {
         self.aspect_ratio = cfg.aspect_ratio;
         self.uncapped_fps = cfg.uncapped_fps;
         self.fps_limit = crate::timing::clamp_fps_limit(cfg.fps_limit);
+        self.show_fps = cfg.show_fps;
         self.fps_editor = None;
         self.display_area = display_area;
         if self.aspect_ratio == AspectRatio::SystemNative {
@@ -531,6 +541,7 @@ impl Menu {
         cfg.aspect_ratio = self.aspect_ratio;
         cfg.uncapped_fps = self.uncapped_fps;
         cfg.fps_limit = crate::timing::clamp_fps_limit(self.fps_limit);
+        cfg.show_fps = self.show_fps;
         if self.aspect_ratio == AspectRatio::SystemNative
             || self.resolution_width == 0
             || self.resolution_height == 0
@@ -572,7 +583,29 @@ impl Menu {
     /// Resolution Auto label and choice list (for example after moving to
     /// another monitor or toggling fullscreen).
     pub fn set_display_area(&mut self, display_area: (usize, usize)) {
-        self.display_area = display_area;
+        if self.display_area != display_area {
+            self.display_area = display_area;
+            self.mark_draw_dirty();
+        }
+    }
+
+    /// Update the window-mode mirror when the platform changes mode outside
+    /// the menu (async fullscreen/WM events) so the Display page stays in sync.
+    pub fn set_window_mode(&mut self, mode: WindowMode) {
+        if self.window_mode != mode {
+            self.window_mode = mode;
+            self.mark_draw_dirty();
+        }
+    }
+
+    #[inline]
+    pub fn draw_revision(&self) -> u64 {
+        self.draw_revision
+    }
+
+    #[inline]
+    fn mark_draw_dirty(&mut self) {
+        self.draw_revision = self.draw_revision.wrapping_add(1);
     }
 
     /// Resolutions available for the currently selected aspect-ratio mode
@@ -603,6 +636,7 @@ impl Menu {
 
     /// App service delivers fresh slot summaries read from disk.
     pub fn set_slot_summaries(&mut self, summaries: [SlotSummary; SAVE_SLOT_COUNT]) {
+        self.mark_draw_dirty();
         self.slot_summaries = summaries;
         let labels: [String; SAVE_SLOT_COUNT] = std::array::from_fn(|i| {
             let s = &self.slot_summaries[i];
@@ -691,6 +725,7 @@ impl Menu {
         self.page = MenuPage::Main;
         self.item_on = self.last_on_main;
         self.pending_sound = Some(doom_sim::sound::SfxId::Swtchn);
+        self.mark_draw_dirty();
     }
 
     /// Vanilla `M_ClearMenus` (`m_menu.c:1811`).
@@ -699,6 +734,7 @@ impl Menu {
         self.save_editor = None;
         self.fps_editor = None;
         self.key_capture = None;
+        self.mark_draw_dirty();
     }
 
     /// App request to show a centered modal message (e.g. a load/save error).
@@ -713,6 +749,12 @@ impl Menu {
         if self.skull_anim_counter <= 0 {
             self.which_skull ^= 1;
             self.skull_anim_counter = 8;
+            // The skull is only visible on an active menu page; modal
+            // messages return before drawing it. Inactive/message ticks do
+            // not invalidate the repeated-frame cache.
+            if self.active && self.message_text.is_none() {
+                self.mark_draw_dirty();
+            }
         }
     }
 
@@ -722,6 +764,7 @@ impl Menu {
         self.message_action = action;
         self.message_needs_input = needs_input;
         self.active = true;
+        self.mark_draw_dirty();
     }
 
     fn save_last_on(&mut self) {
@@ -1163,6 +1206,9 @@ impl Menu {
         netgame: bool,
         gametic: i32,
     ) -> Option<MenuCommand> {
+        // Conservatively treat every delivered menu key event as a visible
+        // change; the paused-frame cache may redraw on the next frame.
+        self.mark_draw_dirty();
         // 0. Active numeric editor (FPS Limit) intercepts every key so digits
         // do not trigger option alpha shortcuts or menu navigation.
         if self.fps_editor.is_some() {
@@ -1525,6 +1571,7 @@ impl Menu {
                     format!("{}", crate::timing::clamp_fps_limit(self.fps_limit))
                 }
             }
+            OptionField::ShowFps => if self.show_fps { "ON" } else { "OFF" }.to_string(),
             OptionField::SfxVolume => format!("{}", self.sfx_volume),
             OptionField::MusicVolume => format!("{}", self.music_volume),
             OptionField::SoundChannels => format!("{}", self.snd_channels),
@@ -1680,6 +1727,10 @@ impl Menu {
                     crate::timing::FPS_LIMIT_MAX,
                     dir,
                 )
+            }
+            OptionField::ShowFps => {
+                self.show_fps = !self.show_fps;
+                true
             }
             OptionField::SfxVolume => {
                 let changed = Self::step_u8(&mut self.sfx_volume, 0, 15, dir);
@@ -2560,6 +2611,7 @@ mod tests {
                     "Messages",
                     "Uncapped FPS",
                     "FPS Limit",
+                    "Show FPS",
                 ],
             ),
             (
@@ -2655,6 +2707,7 @@ mod tests {
         assert_eq!(menu.window_mode, WindowMode::Windowed);
         assert_eq!(menu.aspect_ratio, AspectRatio::Ratio4x3);
         assert_eq!((menu.resolution_width, menu.resolution_height), (0, 0));
+        assert!(!menu.show_fps);
         assert_eq!(menu.key_up, b'w' as i32);
         assert_eq!(menu.key_down, b's' as i32);
         assert_eq!(menu.key_strafeleft, b'a' as i32);
@@ -2679,6 +2732,7 @@ mod tests {
         cfg.aspect_ratio = AspectRatio::Ratio16x9;
         cfg.resolution_width = 1280;
         cfg.resolution_height = 720;
+        cfg.show_fps = true;
         cfg.key_up = b'z' as i32;
         cfg.key_down = b'x' as i32;
         cfg.key_left = b'q' as i32;
@@ -2710,6 +2764,7 @@ mod tests {
         assert_eq!(menu.window_mode, WindowMode::BorderlessFullscreen);
         assert_eq!(menu.aspect_ratio, AspectRatio::Ratio16x9);
         assert_eq!((menu.resolution_width, menu.resolution_height), (1280, 720));
+        assert!(menu.show_fps);
         assert!(!menu.use_mouse);
         assert_eq!(menu.mouseb_fire, 2);
         assert_eq!(menu.mouseb_strafe, 0);
@@ -2846,7 +2901,8 @@ mod tests {
         open_submenu(&mut menu, 0);
         let uncapped_index = display_index(OptionField::UncappedFps);
         let fps_index = display_index(OptionField::FpsLimit);
-        assert_eq!(menu.page_items().len(), 8);
+        let show_index = display_index(OptionField::ShowFps);
+        assert_eq!(menu.page_items().len(), 9);
         assert_eq!(menu.option_value(OptionField::UncappedFps), "ON");
         assert_eq!(menu.option_value(OptionField::FpsLimit), "120");
         assert_eq!(menu.page_items()[fps_index].status, 1);
@@ -2865,7 +2921,7 @@ mod tests {
         assert_eq!(menu.fps_limit, 120);
         let cmd = menu.handle_key(Key::Down, true, true, false, 0);
         assert!(cmd.is_none());
-        assert_eq!(menu.item_on, 0, "disabled FPS Limit row is skipped");
+        assert_eq!(menu.item_on, show_index, "disabled FPS Limit row is skipped");
         menu.item_on = fps_index;
         assert_eq!(menu.handle_key(Key::Enter, true, true, false, 0), None);
         assert_eq!(menu.handle_key(Key::Right, true, true, false, 0), None);
@@ -2952,6 +3008,71 @@ mod tests {
         assert!(menu.fps_editor.is_some());
         assert_eq!(menu.handle_key(Key::Escape, true, true, false, 0), None);
         assert!(menu.fps_editor.is_none());
+    }
+
+    #[test]
+    fn display_show_fps_toggle_navigation_and_sync() {
+        let mut menu = test_menu();
+        menu.sync_from_config(&DoomConfig::default(), (1920, 1080));
+        open_submenu(&mut menu, 0);
+        let show_index = display_index(OptionField::ShowFps);
+        assert_eq!(show_index, 8);
+        assert_eq!(menu.page_items()[show_index].status, 1);
+        assert_eq!(menu.option_value(OptionField::ShowFps), "OFF");
+        assert!(!menu.show_fps);
+
+        // Enter toggles ON and emits SettingsChanged.
+        menu.item_on = show_index;
+        assert_eq!(
+            menu.handle_key(Key::Enter, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert!(menu.show_fps);
+        assert_eq!(menu.option_value(OptionField::ShowFps), "ON");
+
+        // Left/Right both toggle too.
+        assert_eq!(
+            menu.handle_key(Key::Right, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert!(!menu.show_fps);
+        assert_eq!(
+            menu.handle_key(Key::Left, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert!(menu.show_fps);
+
+        // Alpha shortcut 'p' selects Show FPS within Display.
+        menu.item_on = 0;
+        assert_eq!(menu.handle_key(Key::Char('p'), true, true, false, 0), None);
+        assert_eq!(menu.item_on, show_index);
+
+        // Show FPS stays selectable/togglable with Uncapped Off (FPS Limit N/A).
+        menu.item_on = display_index(OptionField::UncappedFps);
+        assert_eq!(
+            menu.handle_key(Key::Enter, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert!(!menu.uncapped_fps);
+        assert_eq!(menu.page_items()[show_index].status, 1);
+        // Up from Show FPS skips disabled FPS Limit back to Uncapped FPS.
+        menu.item_on = show_index;
+        assert!(menu.handle_key(Key::Up, true, true, false, 0).is_none());
+        assert_eq!(menu.item_on, display_index(OptionField::UncappedFps));
+
+        // Config sync/write mirrors the new field.
+        let mut cfg = DoomConfig::default();
+        cfg.show_fps = true;
+        menu.sync_from_config(&cfg, (1920, 1080));
+        assert!(menu.show_fps);
+        let mut written = DoomConfig::default();
+        menu.write_to_config(&mut written);
+        assert!(written.show_fps);
+
+        // Layout check: ninth row stays inside the 320x200 virtual canvas.
+        let (_, oy) = menu.page_origin();
+        let row_bottom = oy + show_index as i32 * OPTION_ROW_HEIGHT + 8;
+        assert!(row_bottom <= 200);
     }
 
     #[test]
@@ -3254,5 +3375,67 @@ mod tests {
             .max()
             .unwrap();
         assert_eq!(menu.option_control_x(ox, entries), ox + longest + OPTION_CONTROL_GAP);
+    }
+
+    #[test]
+    fn draw_revision_advances_only_on_visible_changes_and_menu_events() {
+        let mut menu = test_menu();
+        let r0 = menu.draw_revision();
+        // Skull ticks while the menu is closed do not affect drawn pixels.
+        for _ in 0..10 {
+            menu.tick();
+        }
+        assert_eq!(menu.draw_revision(), r0);
+
+        // Opening the menu and advancing to a skull flip bumps the revision.
+        menu.start_control_panel();
+        let r1 = menu.draw_revision();
+        assert_ne!(r1, r0);
+        menu.which_skull = 0;
+        menu.skull_anim_counter = 10;
+        let r_before_flip = menu.draw_revision();
+        for _ in 0..9 {
+            menu.tick();
+        }
+        assert_eq!(menu.draw_revision(), r_before_flip);
+        // 10th tick flips the visible skull frame.
+        menu.tick();
+        let r2 = menu.draw_revision();
+        assert_ne!(r2, r_before_flip);
+        for _ in 0..8 {
+            menu.tick();
+        }
+        assert_eq!(menu.draw_revision(), r2);
+
+        // Any menu key event conservatively advances the revision.
+        menu.handle_key(Key::Escape, false, false, false, 0);
+        let r3 = menu.draw_revision();
+        assert_ne!(r3, r2);
+        assert!(menu.is_active());
+
+        // Display-area/mode changes only bump when the value changes.
+        let default_area = menu.display_area;
+        menu.set_display_area(default_area);
+        assert_eq!(menu.draw_revision(), r3);
+        menu.set_display_area((1024, 768));
+        let r4 = menu.draw_revision();
+        assert_ne!(r4, r3);
+        let default_mode = menu.window_mode;
+        menu.set_window_mode(default_mode);
+        assert_eq!(menu.draw_revision(), r4);
+        let other_mode = if default_mode == WindowMode::Windowed {
+            WindowMode::BorderlessFullscreen
+        } else {
+            WindowMode::Windowed
+        };
+        menu.set_window_mode(other_mode);
+        let r5 = menu.draw_revision();
+        assert_ne!(r5, r4);
+
+        menu.set_slot_summaries(std::array::from_fn(|_| SlotSummary::default()));
+        let r6 = menu.draw_revision();
+        assert_ne!(r6, r5);
+        menu.show_message("test message".to_string(), false);
+        assert_ne!(menu.draw_revision(), r6);
     }
 }

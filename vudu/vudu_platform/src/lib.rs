@@ -10,7 +10,7 @@ pub mod scaler;
 
 pub use audio::music::MusicPlayer;
 pub use audio::{AudioCallback, AudioDevice, AudioSpec, SampleFormat};
-pub use present::{PresentFit, PresentRect};
+pub use present::{PresentFit, PresentPath, PresentProfile, PresentRect};
 pub use scaler::AspectMode;
 
 use std::fmt;
@@ -308,5 +308,17 @@ impl DisplayWindow {
     /// Present a 32-bit `0x00RRGGBB` framebuffer of size `width * height` to the window.
     pub fn present_argb(&mut self, pixels: &[u32], width: usize, height: usize) {
         self.inner.present_argb(pixels, width, height);
+    }
+
+    /// Opt-in profiling hook: when enabled, the active backend times its
+    /// present stages with platform-local clocks. Disabled by default so the
+    /// normal presentation path does no extra timing.
+    pub fn set_present_profiling(&mut self, enabled: bool) {
+        self.inner.set_present_profiling(enabled);
+    }
+
+    /// Return and clear the most recent backend-internal present timing sample.
+    pub fn take_present_profile(&mut self) -> PresentProfile {
+        self.inner.take_present_profile()
     }
 }

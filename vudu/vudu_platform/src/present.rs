@@ -7,6 +7,29 @@
 /// Packed black pixel used for presentation bars (`0x00RRGGBB`).
 pub const BLACK_PIXEL: u32 = 0;
 
+/// Backend path used for one `present_argb` call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PresentPath {
+    #[default]
+    Skipped,
+    /// Full-target identity hand-off (no compose copy).
+    Identity,
+    /// Scaled/composed staging buffer path.
+    Compose,
+}
+
+/// Profiling-only timings captured inside the platform backend for the most
+/// recent `present_argb` call. All durations are nanoseconds; zero when the
+/// backend did not execute that stage. Disabled by default so the normal
+/// presentation path does not read a clock.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PresentProfile {
+    pub total_ns: u64,
+    pub compose_ns: u64,
+    pub blit_ns: u64,
+    pub path: PresentPath,
+}
+
 /// How a source framebuffer is fitted into the current window client area.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PresentFit {

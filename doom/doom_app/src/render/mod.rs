@@ -525,24 +525,41 @@ impl FlashTint {
         self.identity
     }
 
+    #[inline]
+    fn channel(x: u32, gain: i32, bias: i32) -> u32 {
+        let v = ((x as i32) * gain + bias + 128) >> 8;
+        v.clamp(0, 255) as u32
+    }
+
     /// Apply the tint to a packed `0x00RRGGBB` pixel with isolated channels
     /// and independent saturation to `0..=255`.
     #[inline]
+    #[allow(dead_code)] // Reference formula used by flash LUT equivalence tests.
     pub fn apply(&self, pixel: u32) -> u32 {
         if self.identity {
             return pixel;
         }
         let [gr, gg, gb] = self.gain;
         let [br, bg, bb] = self.bias;
-        #[inline]
-        fn channel(x: u32, gain: i32, bias: i32) -> u32 {
-            let v = ((x as i32) * gain + bias + 128) >> 8;
-            v.clamp(0, 255) as u32
-        }
-        let r = channel((pixel >> 16) & 0xFF, gr, br);
-        let g = channel((pixel >> 8) & 0xFF, gg, bg);
-        let b = channel(pixel & 0xFF, gb, bb);
+        let r = Self::channel((pixel >> 16) & 0xFF, gr, br);
+        let g = Self::channel((pixel >> 8) & 0xFF, gg, bg);
+        let b = Self::channel(pixel & 0xFF, gb, bb);
         (r << 16) | (g << 8) | b
+    }
+
+    /// Precompute the exact per-channel output LUTs (`R<<16`, `G<<8`, `B`) for
+    /// this tint. Each entry uses the same integer channel formula as `apply`.
+    fn channel_luts(&self) -> [[u32; 256]; 3] {
+        let mut luts = [[0u32; 256]; 3];
+        if self.identity {
+            return luts;
+        }
+        for x in 0..256u32 {
+            luts[0][x as usize] = Self::channel(x, self.gain[0], self.bias[0]) << 16;
+            luts[1][x as usize] = Self::channel(x, self.gain[1], self.bias[1]) << 8;
+            luts[2][x as usize] = Self::channel(x, self.gain[2], self.bias[2]);
+        }
+        luts
     }
 }
 
@@ -589,6 +606,10 @@ pub struct ColorTables {
     pub fuzz_row: [u32; 256],
     /// Gamma-aware affine tints for `PLAYPAL` flash palettes 1..14.
     pub flash_tints: [FlashTint; NUM_PALETTES],
+    /// Per-channel shifted output LUTs for each flash tint. Entry `c` maps an
+    /// 8-bit source channel directly to its already-shifted `0x00RRGGBB` lane,
+    /// bit-identical to `FlashTint::apply` but without per-pixel multiply/clamp.
+    flash_luts: Vec<[[u32; 256]; 3]>,
     /// Deterministic `pal_u32` -> lowest source index map, used by parity fuzz.
     reverse_pal: HashMap<u32, u8>,
 }
@@ -652,6 +673,10 @@ impl ColorTables {
         for (p, slot) in flash_tints.iter_mut().enumerate().skip(1) {
             *slot = FlashTint::fit(&pal.palettes[gamma][0], &pal.palettes[gamma][p]);
         }
+        let flash_luts = flash_tints
+            .iter()
+            .map(|tint| tint.channel_luts())
+            .collect();
 
         Self {
             gamma,
@@ -661,6 +686,7 @@ impl ColorTables {
             invuln_row,
             fuzz_row,
             flash_tints,
+            flash_luts,
             reverse_pal,
         }
     }
@@ -732,22 +758,36 @@ impl ColorTables {
         self.fuzz_row[best]
     }
 
+    #[inline]
+    fn apply_flash_lut(luts: &[[u32; 256]; 3], src: &[u32], out: &mut [u32]) {
+        let [rlut, glut, blut] = luts;
+        for (dst, &px) in out.iter_mut().zip(src.iter()) {
+            *dst = rlut[((px >> 16) & 0xFF) as usize]
+                | glut[((px >> 8) & 0xFF) as usize]
+                | blut[(px & 0xFF) as usize];
+        }
+    }
+
+    #[inline]
+    fn active_flash_lut(&self, pal_idx: usize) -> Option<&[[u32; 256]; 3]> {
+        if pal_idx == 0 {
+            return None;
+        }
+        let tint = self.flash_tints.get(pal_idx)?;
+        if tint.is_identity() {
+            return None;
+        }
+        self.flash_luts.get(pal_idx)
+    }
+
     /// Apply the gamma-aware affine flash tint for `pal_idx` into `out`.
     /// Returns `false` (and leaves `out` untouched) for palette 0, out-of-range
     /// palettes, or identity/missing flash palettes.
     pub fn apply_flash(&self, pal_idx: usize, src: &[u32], out: &mut [u32]) -> bool {
-        if pal_idx == 0 {
-            return false;
-        }
-        let Some(tint) = self.flash_tints.get(pal_idx) else {
+        let Some(luts) = self.active_flash_lut(pal_idx) else {
             return false;
         };
-        if tint.is_identity() {
-            return false;
-        }
-        for (dst, &px) in out.iter_mut().zip(src.iter()) {
-            *dst = tint.apply(px);
-        }
+        Self::apply_flash_lut(luts, src, out);
         true
     }
 
@@ -762,36 +802,76 @@ impl ColorTables {
         out: &mut [u32],
         layout: FrameLayout,
     ) -> bool {
-        if !self.apply_flash(pal_idx, src, out) {
+        let Some(luts) = self.active_flash_lut(pal_idx) else {
             return false;
-        }
+        };
         let width = layout.target_width;
         let height = layout.target_height;
         let Some(total) = width.checked_mul(height) else {
+            Self::apply_flash_lut(luts, src, out);
             return true;
         };
-        if width == 0 || src.len() < total || out.len() < total {
+        if width == 0
+            || height == 0
+            || src.len() < total
+            || out.len() < total
+        {
+            // Preserve the original full-tint fallback for malformed/empty/
+            // short buffers (only valid layout-sized buffers use the
+            // bar-preserving content-only path below).
+            Self::apply_flash_lut(luts, src, out);
             return true;
         }
         let content = layout.content;
+        let x0 = content.x.min(width);
+        let x1 = content.right().min(width);
+        let y0 = content.y.min(height);
+        let y1 = content.bottom().min(height);
+        let [rlut, glut, blut] = luts;
         for y in 0..height {
             let row = y * width;
-            let inside_y = y >= content.y && y < content.bottom();
-            if !inside_y {
-                out[row..row + width].copy_from_slice(&src[row..row + width]);
+            let dst_row = &mut out[row..row + width];
+            let src_row = &src[row..row + width];
+            if y < y0 || y >= y1 || x0 >= x1 {
+                dst_row.copy_from_slice(src_row);
                 continue;
             }
-            let x0 = content.x.min(width);
-            let x1 = content.right().min(width);
             if x0 > 0 {
-                out[row..row + x0].copy_from_slice(&src[row..row + x0]);
+                dst_row[..x0].copy_from_slice(&src_row[..x0]);
             }
             if x1 < width {
-                out[row + x1..row + width].copy_from_slice(&src[row + x1..row + width]);
+                dst_row[x1..].copy_from_slice(&src_row[x1..]);
             }
+            for x in x0..x1 {
+                let px = src_row[x];
+                dst_row[x] = rlut[((px >> 16) & 0xFF) as usize]
+                    | glut[((px >> 8) & 0xFF) as usize]
+                    | blut[(px & 0xFF) as usize];
+            }
+        }
+        // Match the old full-frame tint pass for any trailing elements past a
+        // valid layout-sized pixel region.
+        let min_len = src.len().min(out.len());
+        if min_len > total {
+            Self::apply_flash_lut(luts, &src[total..min_len], &mut out[total..min_len]);
         }
         true
     }
+}
+
+/// Recolor a source pixel toward `target` while preserving the source's
+/// relative brightness (max RGB channel). Keeps STCFN glyph shading/outline
+/// intact when the FPS overlay is drawn in a HUD color instead of collapsing
+/// every opaque pixel to one solid color.
+#[inline]
+pub(crate) fn shade_recolor_pixel(target: u32, source: u32) -> u32 {
+    let intensity = ((source >> 16) & 0xFF)
+        .max((source >> 8) & 0xFF)
+        .max(source & 0xFF);
+    let scale = |channel: u32| ((channel * intensity + 127) / 255).min(255);
+    (scale((target >> 16) & 0xFF) << 16)
+        | (scale((target >> 8) & 0xFF) << 8)
+        | scale(target & 0xFF)
 }
 
 /// Interpolate two packed `0x00RRGGBB` colors component-wise with an 8-bit
@@ -849,6 +929,46 @@ pub(crate) fn virtual_to_native_boundary(
         .clamp(0, dst_len as i64) as usize
 }
 
+/// Profiling-only counters for 2D framebuffer operations in one frame.
+/// Incremented only while a profiling session enables them on the framebuffer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Framebuffer2dStats {
+    pub clears: u64,
+    pub patch_blits: u64,
+    pub flat_fills: u64,
+    pub rect_fills: u64,
+}
+
+/// Cached per-canvas virtual-to-native coordinate maps for patch blits.
+/// Keyed by canvas rectangle and virtual domain dimensions; contains no
+/// palette/color data, so gamma or palette changes never require invalidation.
+struct PatchCoordMap {
+    canvas: ContentRect,
+    virtual_width: usize,
+    virtual_height: usize,
+    /// Native x span (`0..canvas.width`, relative to `canvas.x`) for each
+    /// virtual source column; empty spans are `(a, a)`.
+    x_spans: Vec<(usize, usize)>,
+    /// Native y boundaries (`0..=virtual_height`, relative to `canvas.y`)
+    /// corresponding to each virtual row boundary.
+    y_bounds: Vec<usize>,
+    /// Sampled virtual row for each native canvas row (`0..canvas.height`).
+    y_samples: Vec<usize>,
+}
+
+/// Reusable coordinate maps for the 2D framebuffer blitters. Layout keys make
+/// invalidation explicit (resize/layout changes rebuild the affected maps).
+#[derive(Default)]
+struct FramebufferMaps {
+    flat_content_key: Option<(usize, usize, FrameLayout)>,
+    flat_content_x: Vec<u8>,
+    flat_content_y: Vec<u8>,
+    flat_grid_key: Option<(usize, usize, FrameLayout)>,
+    flat_grid_x: Vec<u8>,
+    flat_grid_y: Vec<u8>,
+    patch_maps: Vec<PatchCoordMap>,
+}
+
 /// 32-bit `0x00RRGGBB` software framebuffer at the full presentation-target
 /// resolution. Virtual `320x200` 2D drawing maps onto the centered 4:3
 /// `FrameLayout::content` rectangle, never across the full widescreen width.
@@ -856,6 +976,9 @@ pub struct Framebuffer {
     pub width: usize,
     pub height: usize,
     pub pixels: Vec<u32>,
+    profile_2d_enabled: bool,
+    profile_2d: Framebuffer2dStats,
+    maps: FramebufferMaps,
 }
 
 impl Framebuffer {
@@ -868,7 +991,122 @@ impl Framebuffer {
             width,
             height,
             pixels: vec![0u32; width * height],
+            profile_2d_enabled: false,
+            profile_2d: Framebuffer2dStats::default(),
+            maps: FramebufferMaps::default(),
         }
+    }
+
+    fn ensure_flat_content_maps(&mut self, layout: &FrameLayout) {
+        let key = (self.width, self.height, *layout);
+        if self.maps.flat_content_key == Some(key) {
+            return;
+        }
+        let content = layout.content;
+        let mut xs = vec![0u8; self.width];
+        for (dx, slot) in xs.iter_mut().enumerate() {
+            *slot = sample_virtual_i64(
+                dx as i64 - content.x as i64,
+                content.width,
+                VIRTUAL_WIDTH,
+            )
+            .rem_euclid(64) as u8;
+        }
+        let mut ys = vec![0u8; self.height];
+        for (dy, slot) in ys.iter_mut().enumerate() {
+            *slot = sample_virtual_i64(
+                dy as i64 - content.y as i64,
+                content.height,
+                VIRTUAL_HEIGHT,
+            )
+            .rem_euclid(64) as u8;
+        }
+        self.maps.flat_content_x = xs;
+        self.maps.flat_content_y = ys;
+        self.maps.flat_content_key = Some(key);
+    }
+
+    fn ensure_flat_grid_maps(&mut self, layout: &FrameLayout) {
+        let key = (self.width, self.height, *layout);
+        if self.maps.flat_grid_key == Some(key) {
+            return;
+        }
+        let content = layout.content;
+        let target_w = layout.target_width as i64;
+        let mut xs = vec![0u8; self.width];
+        for (dx, slot) in xs.iter_mut().enumerate() {
+            *slot = ((dx as i64 * VIRTUAL_WIDTH as i64).div_euclid(target_w))
+                .rem_euclid(64) as u8;
+        }
+        let mut ys = vec![0u8; self.height];
+        for (dy, slot) in ys.iter_mut().enumerate() {
+            *slot = ((dy as i64 - content.y as i64) * VIRTUAL_HEIGHT as i64)
+                .div_euclid(content.height as i64)
+                .rem_euclid(64) as u8;
+        }
+        self.maps.flat_grid_x = xs;
+        self.maps.flat_grid_y = ys;
+        self.maps.flat_grid_key = Some(key);
+    }
+
+    fn ensure_patch_map(
+        &mut self,
+        canvas: ContentRect,
+        virtual_width: usize,
+        virtual_height: usize,
+    ) -> usize {
+        if let Some(idx) = self.maps.patch_maps.iter().position(|m| {
+            m.canvas == canvas
+                && m.virtual_width == virtual_width
+                && m.virtual_height == virtual_height
+        }) {
+            return idx;
+        }
+        if self.maps.patch_maps.len() >= 16 {
+            self.maps.patch_maps.clear();
+        }
+        let mut x_spans = Vec::with_capacity(virtual_width);
+        for vx in 0..virtual_width as i64 {
+            let a = scaled_virtual_start(vx, canvas.width, virtual_width)
+                .clamp(0, canvas.width as i64) as usize;
+            let b = scaled_virtual_start(vx + 1, canvas.width, virtual_width)
+                .clamp(0, canvas.width as i64) as usize;
+            x_spans.push((a, b));
+        }
+        let mut y_bounds = Vec::with_capacity(virtual_height + 1);
+        for vy in 0..=virtual_height as i64 {
+            y_bounds.push(
+                scaled_virtual_start(vy, canvas.height, virtual_height)
+                    .clamp(0, canvas.height as i64) as usize,
+            );
+        }
+        let mut y_samples = Vec::with_capacity(canvas.height);
+        for rel in 0..canvas.height {
+            y_samples.push(sample_virtual(rel, canvas.height, virtual_height));
+        }
+        let idx = self.maps.patch_maps.len();
+        self.maps.patch_maps.push(PatchCoordMap {
+            canvas,
+            virtual_width,
+            virtual_height,
+            x_spans,
+            y_bounds,
+            y_samples,
+        });
+        idx
+    }
+
+    /// Enable/disable profiling-only 2D operation counters. Disabled by default.
+    pub fn set_2d_profiling(&mut self, enabled: bool) {
+        self.profile_2d_enabled = enabled;
+        if !enabled {
+            self.profile_2d = Framebuffer2dStats::default();
+        }
+    }
+
+    /// Read and reset the profiling-only 2D counters accumulated since the last call.
+    pub fn take_2d_profile(&mut self) -> Framebuffer2dStats {
+        std::mem::take(&mut self.profile_2d)
     }
 
     /// Layout derived from the target framebuffer dimensions.
@@ -880,6 +1118,9 @@ impl Framebuffer {
     /// Clear the whole target framebuffer to `pal_u32[color]` (2D colors use
     /// the base palette, never a lighting row).
     pub fn clear(&mut self, pal_u32: &[u32; 256], color: u8) {
+        if self.profile_2d_enabled {
+            self.profile_2d.clears += 1;
+        }
         self.pixels.fill(pal_u32[color as usize]);
     }
 
@@ -887,22 +1128,71 @@ impl Framebuffer {
     /// color.
     #[allow(dead_code)] // Used by wipe/fuzz tests; production clears use pal_u32.
     pub fn clear_u32(&mut self, color: u32) {
+        if self.profile_2d_enabled {
+            self.profile_2d.clears += 1;
+        }
         self.pixels.fill(color);
     }
 
     /// Fill a native rectangle with an already-resolved color, clipping to
     /// the framebuffer bounds.
     pub fn fill_rect_u32(&mut self, rect: ContentRect, color: u32) {
+        if self.profile_2d_enabled {
+            self.profile_2d.rect_fills += 1;
+        }
         let x0 = rect.x.min(self.width);
         let x1 = rect.right().min(self.width);
         let y0 = rect.y.min(self.height);
         let y1 = rect.bottom().min(self.height);
-        if x0 >= x1 {
+        if x0 >= x1 || y0 >= y1 {
             return;
         }
         for y in y0..y1 {
             let row = y * self.width;
             self.pixels[row + x0..row + x1].fill(color);
+        }
+    }
+
+    /// Fill `rect` with a resolved color while leaving `skip` untouched.
+    /// Used by the gameplay border to avoid filling the viewport that the 3D
+    /// renderer clears and draws immediately afterward.
+    pub fn fill_rect_u32_skip(&mut self, rect: ContentRect, skip: ContentRect, color: u32) {
+        if self.profile_2d_enabled {
+            self.profile_2d.rect_fills += 1;
+        }
+        let x0 = rect.x.min(self.width);
+        let x1 = rect.right().min(self.width);
+        let y0 = rect.y.min(self.height);
+        let y1 = rect.bottom().min(self.height);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let skip_x0 = skip.x.clamp(x0, x1);
+        let skip_x1 = skip.right().clamp(x0, x1);
+        let skip_y0 = skip.y.clamp(y0, y1);
+        let skip_y1 = skip.bottom().clamp(y0, y1);
+        if skip_x0 >= skip_x1 || skip_y0 >= skip_y1 {
+            for y in y0..y1 {
+                let row = y * self.width;
+                self.pixels[row + x0..row + x1].fill(color);
+            }
+            return;
+        }
+        if skip_x0 == x0 && skip_x1 == x1 && skip_y0 == y0 && skip_y1 == y1 {
+            return;
+        }
+        for y in y0..y1 {
+            let row = y * self.width;
+            if y < skip_y0 || y >= skip_y1 {
+                self.pixels[row + x0..row + x1].fill(color);
+            } else {
+                if x0 < skip_x0 {
+                    self.pixels[row + x0..row + skip_x0].fill(color);
+                }
+                if skip_x1 < x1 {
+                    self.pixels[row + skip_x1..row + x1].fill(color);
+                }
+            }
         }
     }
 
@@ -931,6 +1221,9 @@ impl Framebuffer {
         layout: &FrameLayout,
         rect: ContentRect,
     ) {
+        if self.profile_2d_enabled {
+            self.profile_2d.flat_fills += 1;
+        }
         let x0 = rect.x.min(self.width);
         let x1 = rect.right().min(self.width);
         let y0 = rect.y.min(self.height);
@@ -938,24 +1231,22 @@ impl Framebuffer {
         if x0 >= x1 || y0 >= y1 || layout.content.width == 0 || layout.content.height == 0 {
             return;
         }
+        self.ensure_flat_content_maps(layout);
+        let mut resolved = [0u32; 4096];
+        for (dst, &src) in resolved.iter_mut().zip(flat.iter()) {
+            *dst = pal_u32[src as usize];
+        }
         let fb_w = self.width;
+        let xs = &self.maps.flat_content_x;
+        let ys = &self.maps.flat_content_y;
+        let pixels = &mut self.pixels;
         for dy in y0..y1 {
-            let vy = sample_virtual_i64(
-                dy as i64 - layout.content.y as i64,
-                layout.content.height,
-                VIRTUAL_HEIGHT,
-            )
-            .rem_euclid(64) as usize;
-            let src_row = &flat[(vy << 6)..(vy << 6) + 64];
+            let vy = ys[dy] as usize;
+            let src_row = &resolved[(vy << 6)..(vy << 6) + 64];
             let row = dy * fb_w;
-            for dx in x0..x1 {
-                let vx = sample_virtual_i64(
-                    dx as i64 - layout.content.x as i64,
-                    layout.content.width,
-                    VIRTUAL_WIDTH,
-                )
-                .rem_euclid(64) as usize;
-                self.pixels[row + dx] = pal_u32[src_row[vx] as usize];
+            let dst = &mut pixels[row + x0..row + x1];
+            for (dst_px, &vx) in dst.iter_mut().zip(&xs[x0..x1]) {
+                *dst_px = src_row[vx as usize];
             }
         }
     }
@@ -975,6 +1266,9 @@ impl Framebuffer {
         layout: &FrameLayout,
         rect: ContentRect,
     ) {
+        if self.profile_2d_enabled {
+            self.profile_2d.flat_fills += 1;
+        }
         let x0 = rect.x.min(self.width);
         let x1 = rect.right().min(self.width);
         let y0 = rect.y.min(self.height);
@@ -988,23 +1282,97 @@ impl Framebuffer {
         {
             return;
         }
+        self.ensure_flat_grid_maps(layout);
+        let mut resolved = [0u32; 4096];
+        for (dst, &src) in resolved.iter_mut().zip(flat.iter()) {
+            *dst = pal_u32[src as usize];
+        }
         let fb_w = self.width;
-        let target_w = layout.target_width as i64;
+        let xs = &self.maps.flat_grid_x;
+        let ys = &self.maps.flat_grid_y;
+        let pixels = &mut self.pixels;
         for dy in y0..y1 {
-            let vy = ((dy as i64 - content.y as i64) * VIRTUAL_HEIGHT as i64)
-                .div_euclid(content.height as i64)
-                .rem_euclid(64) as usize;
-            let src_row = &flat[(vy << 6)..(vy << 6) + 64];
+            let vy = ys[dy] as usize;
+            let src_row = &resolved[(vy << 6)..(vy << 6) + 64];
             let row = dy * fb_w;
-            for dx in x0..x1 {
-                let vx = ((dx as i64 * VIRTUAL_WIDTH as i64).div_euclid(target_w))
-                    .rem_euclid(64) as usize;
-                self.pixels[row + dx] = pal_u32[src_row[vx] as usize];
+            let dst = &mut pixels[row + x0..row + x1];
+            for (dst_px, &vx) in dst.iter_mut().zip(&xs[x0..x1]) {
+                *dst_px = src_row[vx as usize];
+            }
+        }
+    }
+
+    /// Fill `rect` on the gameplay virtual grid while leaving `skip` untouched
+    /// (same pixels as `fill_flat_64_virtual_grid` everywhere outside `skip`).
+    pub(crate) fn fill_flat_64_virtual_grid_skip(
+        &mut self,
+        pal_u32: &[u32; 256],
+        flat: &[u8; 4096],
+        layout: &FrameLayout,
+        rect: ContentRect,
+        skip: ContentRect,
+    ) {
+        if self.profile_2d_enabled {
+            self.profile_2d.flat_fills += 1;
+        }
+        let x0 = rect.x.min(self.width);
+        let x1 = rect.right().min(self.width);
+        let y0 = rect.y.min(self.height);
+        let y1 = rect.bottom().min(self.height);
+        let content = layout.content;
+        if x0 >= x1
+            || y0 >= y1
+            || content.width == 0
+            || content.height == 0
+            || layout.target_width == 0
+        {
+            return;
+        }
+        let skip_x0 = skip.x.clamp(x0, x1);
+        let skip_x1 = skip.right().clamp(x0, x1);
+        let skip_y0 = skip.y.clamp(y0, y1);
+        let skip_y1 = skip.bottom().clamp(y0, y1);
+        let has_skip = skip_x0 < skip_x1 && skip_y0 < skip_y1;
+        if has_skip && skip_x0 == x0 && skip_x1 == x1 && skip_y0 == y0 && skip_y1 == y1 {
+            return;
+        }
+        self.ensure_flat_grid_maps(layout);
+        let mut resolved = [0u32; 4096];
+        for (dst, &src) in resolved.iter_mut().zip(flat.iter()) {
+            *dst = pal_u32[src as usize];
+        }
+        let fb_w = self.width;
+        let xs = &self.maps.flat_grid_x;
+        let ys = &self.maps.flat_grid_y;
+        let pixels = &mut self.pixels;
+        for dy in y0..y1 {
+            let vy = ys[dy] as usize;
+            let src_row = &resolved[(vy << 6)..(vy << 6) + 64];
+            let row = dy * fb_w;
+            if !has_skip || dy < skip_y0 || dy >= skip_y1 {
+                let dst = &mut pixels[row + x0..row + x1];
+                for (dst_px, &vx) in dst.iter_mut().zip(&xs[x0..x1]) {
+                    *dst_px = src_row[vx as usize];
+                }
+            } else {
+                if x0 < skip_x0 {
+                    let dst = &mut pixels[row + x0..row + skip_x0];
+                    for (dst_px, &vx) in dst.iter_mut().zip(&xs[x0..skip_x0]) {
+                        *dst_px = src_row[vx as usize];
+                    }
+                }
+                if skip_x1 < x1 {
+                    let dst = &mut pixels[row + skip_x1..row + x1];
+                    for (dst_px, &vx) in dst.iter_mut().zip(&xs[skip_x1..x1]) {
+                        *dst_px = src_row[vx as usize];
+                    }
+                }
             }
         }
     }
 
     #[inline]
+    #[allow(dead_code)] // Kept as the direct reference formula for coordinate maps/tests.
     fn canvas_x_span(
         &self,
         canvas: ContentRect,
@@ -1030,6 +1398,7 @@ impl Framebuffer {
     }
 
     #[inline]
+    #[allow(dead_code)] // Kept as the direct reference formula for coordinate maps/tests.
     fn canvas_y_span(
         &self,
         canvas: ContentRect,
@@ -1071,6 +1440,7 @@ impl Framebuffer {
         virtual_width: usize,
         virtual_height: usize,
         clip: Option<ContentRect>,
+        recolor_target: Option<u32>,
     ) {
         if patch.len() < 8 || virtual_width == 0 || virtual_height == 0 {
             return;
@@ -1095,10 +1465,18 @@ impl Framebuffer {
         if clip_x0 >= clip_x1 || clip_y0 >= clip_y1 {
             return;
         }
+        if self.profile_2d_enabled {
+            self.profile_2d.patch_blits += 1;
+        }
 
         let origin_x = x - left_offset;
         let origin_y = y - top_offset;
         let fb_w = self.width;
+        let map_idx = self.ensure_patch_map(canvas, virtual_width, virtual_height);
+        let map = &self.maps.patch_maps[map_idx];
+        let pixels = &mut self.pixels;
+        let vw_limit = virtual_width as i64;
+        let vh_limit = virtual_height as i64;
 
         for col in 0..width {
             let src_col = if flipped {
@@ -1118,11 +1496,12 @@ impl Framebuffer {
             ]) as usize;
 
             let sx_v = (origin_x + col) as i64;
-            let Some((dst_x0, dst_x1)) = self.canvas_x_span(canvas, sx_v, virtual_width) else {
+            if sx_v < 0 || sx_v >= vw_limit {
                 continue;
-            };
-            let dst_x0 = dst_x0.max(clip_x0);
-            let dst_x1 = dst_x1.min(clip_x1);
+            }
+            let (span_a, span_b) = map.x_spans[sx_v as usize];
+            let dst_x0 = (canvas.x + span_a).max(clip_x0);
+            let dst_x1 = (canvas.x + span_b).min(clip_x1);
             if dst_x0 >= dst_x1 {
                 continue;
             }
@@ -1147,27 +1526,40 @@ impl Framebuffer {
 
                 if length > 0 {
                     let top_v = (origin_y + abs_top) as i64;
-                    if let Some((dst_y0, dst_y1)) =
-                        self.canvas_y_span(canvas, top_v, length, virtual_height)
-                    {
-                        let dst_y0 = dst_y0.max(clip_y0);
-                        let dst_y1 = dst_y1.min(clip_y1);
-                        if dst_y0 >= dst_y1 {
-                            continue;
-                        }
-                        for dy in dst_y0..dst_y1 {
-                            let src_row = sample_virtual(
-                                dy - canvas.y,
-                                canvas.height,
-                                virtual_height,
-                            ) as i64
-                                - top_v;
-                            if src_row < 0 || src_row >= length as i64 {
-                                continue;
+                    let lo = top_v.max(0);
+                    let hi = (top_v + length as i64).min(vh_limit);
+                    if lo >= hi {
+                        continue;
+                    }
+                    let dst_y0 = (canvas.y + map.y_bounds[lo as usize]).max(clip_y0);
+                    let dst_y1 = (canvas.y + map.y_bounds[hi as usize]).min(clip_y1);
+                    if dst_y0 >= dst_y1 {
+                        continue;
+                    }
+                    let span_len = dst_x1 - dst_x0;
+                    let mut row_start = dst_y0 * fb_w + dst_x0;
+                    let y_sample_start = dst_y0 - canvas.y;
+                    let y_sample_end = dst_y1 - canvas.y;
+                    if let Some(target) = recolor_target {
+                        for sample_idx in y_sample_start..y_sample_end {
+                            let src_row = map.y_samples[sample_idx] as i64 - top_v;
+                            if (src_row as u64) < length as u64 {
+                                let source =
+                                    pal_u32[patch[data_start + src_row as usize] as usize];
+                                let color = shade_recolor_pixel(target, source);
+                                pixels[row_start..row_start + span_len].fill(color);
                             }
-                            let color = pal_u32[patch[data_start + src_row as usize] as usize];
-                            let row_start = dy * fb_w;
-                            self.pixels[row_start + dst_x0..row_start + dst_x1].fill(color);
+                            row_start += fb_w;
+                        }
+                    } else {
+                        for sample_idx in y_sample_start..y_sample_end {
+                            let src_row = map.y_samples[sample_idx] as i64 - top_v;
+                            if (src_row as u64) < length as u64 {
+                                let color =
+                                    pal_u32[patch[data_start + src_row as usize] as usize];
+                                pixels[row_start..row_start + span_len].fill(color);
+                            }
+                            row_start += fb_w;
                         }
                     }
                 }
@@ -1197,6 +1589,35 @@ impl Framebuffer {
             VIRTUAL_WIDTH,
             VIRTUAL_HEIGHT,
             None,
+            None,
+        );
+    }
+
+    /// Draw a virtual `320x200` patch onto an explicit native canvas, recoloring
+    /// every opaque pixel toward `pal_u32[color_index]` scaled by the source
+    /// pixel brightness (preserving glyph shading/outline) while leaving
+    /// transparent pixels untouched. Used for the HUD FPS overlay.
+    pub fn draw_patch_in_canvas_colorized(
+        &mut self,
+        pal_u32: &[u32; 256],
+        color_index: u8,
+        x: i32,
+        y: i32,
+        patch: &[u8],
+        canvas: ContentRect,
+    ) {
+        let target = pal_u32[color_index as usize];
+        self.blit_patch_in_canvas(
+            pal_u32,
+            x,
+            y,
+            patch,
+            false,
+            canvas,
+            VIRTUAL_WIDTH,
+            VIRTUAL_HEIGHT,
+            None,
+            Some(target),
         );
     }
 
@@ -1228,6 +1649,7 @@ impl Framebuffer {
             virtual_width,
             virtual_height,
             clip,
+            None,
         );
     }
 
@@ -1244,6 +1666,7 @@ impl Framebuffer {
             canvas,
             VIRTUAL_WIDTH,
             VIRTUAL_HEIGHT,
+            None,
             None,
         );
     }
@@ -1262,8 +1685,56 @@ impl Framebuffer {
             VIRTUAL_WIDTH,
             VIRTUAL_HEIGHT,
             None,
+            None,
         );
     }
+}
+
+/// Deterministic FNV-1a checksum over a packed framebuffer, used by render
+/// equivalence tests and frame-diff harnesses.
+#[cfg(test)]
+pub(crate) fn framebuffer_checksum(pixels: &[u32]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &px in pixels {
+        hash ^= px as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+#[cfg(test)]
+pub(crate) fn test_two_post_patch(
+    width: i32,
+    height: i32,
+    left_offset: i32,
+    top_offset: i32,
+    color_a: u8,
+    color_b: u8,
+) -> Vec<u8> {
+    assert!(width > 0 && height >= 2);
+    let half = height / 2;
+    let rest = height - half;
+    let mut patch = vec![0u8; 8 + width as usize * 4];
+    patch[0..2].copy_from_slice(&(width as i16).to_le_bytes());
+    patch[2..4].copy_from_slice(&(height as i16).to_le_bytes());
+    patch[4..6].copy_from_slice(&(left_offset as i16).to_le_bytes());
+    patch[6..8].copy_from_slice(&(top_offset as i16).to_le_bytes());
+    for col in 0..width as usize {
+        let ofs = patch.len() as u32;
+        patch[8 + col * 4..8 + col * 4 + 4].copy_from_slice(&ofs.to_le_bytes());
+        patch.push(0);
+        patch.push(half as u8);
+        patch.push(0);
+        patch.extend(std::iter::repeat(color_a).take(half as usize));
+        patch.push(0);
+        patch.push(half as u8);
+        patch.push(rest as u8);
+        patch.push(0);
+        patch.extend(std::iter::repeat(color_b).take(rest as usize));
+        patch.push(0);
+        patch.push(0xff);
+    }
+    patch
 }
 
 #[cfg(test)]
@@ -2339,5 +2810,443 @@ mod tests {
             assert!(!tables.apply_flash_content_only(0, &src, &mut untouched, layout));
             assert!(untouched.iter().all(|&p| p == 0x0012_3456));
         }
+    }
+
+    #[test]
+    fn flash_luts_match_affine_tint_for_every_channel_and_gamma() {
+        let mut playpal = vec![0u8; NUM_PALETTES * 768];
+        for p in 0..NUM_PALETTES {
+            for i in 0..256usize {
+                let ofs = p * 768 + i * 3;
+                // Distinct palette entries per flash palette so several tints
+                // are non-identity and all channels exercise clamping/wrap.
+                playpal[ofs] = ((i * 37 + p * 23 + p * p * 7) % 256) as u8;
+                playpal[ofs + 1] = ((i * 13 + 255 - p * 31) % 256) as u8;
+                playpal[ofs + 2] = ((i * 91 + p * 53 + 17) % 256) as u8;
+            }
+        }
+        let pal = Palette::from_playpal(&playpal);
+        let mut samples = Vec::with_capacity(256 * 4);
+        for v in 0..256u32 {
+            samples.push(v << 16);
+            samples.push(v << 8);
+            samples.push(v);
+        }
+        for i in 0..256u32 {
+            samples.push(
+                (i << 16)
+                    | (((i * 37 + 11) % 256) << 8)
+                    | ((i * 91 + 7) % 256),
+            );
+        }
+        for gamma in 0..NUM_GAMMA_LEVELS {
+            let tables = ColorTables::build(&pal, &[], gamma);
+            for pal_idx in 1..NUM_PALETTES {
+                let tint = tables.flash_tints[pal_idx];
+                let mut out = vec![0xA5A5_A5A5u32; samples.len()];
+                let applied = tables.apply_flash(pal_idx, &samples, &mut out);
+                assert_eq!(applied, !tint.is_identity(), "palette {pal_idx} gamma {gamma}");
+                if applied {
+                    for (i, &src_px) in samples.iter().enumerate() {
+                        assert_eq!(
+                            out[i],
+                            tint.apply(src_px),
+                            "palette {pal_idx} gamma {gamma} sample {i} px {src_px:#08x}"
+                        );
+                    }
+                } else {
+                    assert!(out.iter().all(|&p| p == 0xA5A5_A5A5));
+                }
+            }
+        }
+        // Gamma rebuild must replace the cached flash LUTs as well as tints.
+        let mut tables = ColorTables::build(&pal, &[], 0);
+        assert!(tables.sync_gamma(&pal, &[], 2));
+        for pal_idx in 1..NUM_PALETTES {
+            let tint = tables.flash_tints[pal_idx];
+            let mut out = vec![0u32; samples.len()];
+            let applied = tables.apply_flash(pal_idx, &samples, &mut out);
+            assert_eq!(applied, !tint.is_identity());
+            if applied {
+                for (i, &src_px) in samples.iter().enumerate() {
+                    assert_eq!(out[i], tint.apply(src_px));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flat_coordinate_maps_match_reference_across_layouts_and_invalidation() {
+        let mut flat = [0u8; 4096];
+        for (i, slot) in flat.iter_mut().enumerate() {
+            *slot = ((i * 73 + (i / 64) * 19) % 251) as u8;
+        }
+        let mut pal = [0u32; 256];
+        for (i, slot) in pal.iter_mut().enumerate() {
+            *slot = ((i as u32) << 16) | (((i * 5) as u32 & 0xFF) << 8) | (i as u32 * 11 & 0xFF);
+        }
+        let sentinel = 0x00DE_ADBEu32;
+        let layouts = [
+            FrameLayout::new(640, 480),
+            FrameLayout::new(640, 360),
+            FrameLayout::new(640, 700),
+            FrameLayout::new(600, 520),
+        ];
+        for layout in layouts {
+            let w = layout.target_width;
+            let h = layout.target_height;
+            let content = layout.content;
+            // Content-anchored fill, including destination pixels outside the
+            // content rectangle (negative virtual offsets entering rem_euclid).
+            let mut fb = Framebuffer::new(w, h);
+            fb.pixels.fill(sentinel);
+            fb.fill_flat_64_in_rect(&pal, &flat, &layout, ContentRect {
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+            });
+            let mut expected = vec![sentinel; w * h];
+            for y in 0..h {
+                let vy = sample_virtual_i64(
+                    y as i64 - content.y as i64,
+                    content.height,
+                    VIRTUAL_HEIGHT,
+                )
+                .rem_euclid(64) as usize;
+                for x in 0..w {
+                    let vx = sample_virtual_i64(
+                        x as i64 - content.x as i64,
+                        content.width,
+                        VIRTUAL_WIDTH,
+                    )
+                    .rem_euclid(64) as usize;
+                    expected[y * w + x] = pal[flat[(vy << 6) + vx] as usize];
+                }
+            }
+            assert_eq!(framebuffer_checksum(&fb.pixels), framebuffer_checksum(&expected));
+
+            // Grid fill + skip: stage minus a viewport rectangle.
+            let stage = layout.gameplay_stage(8);
+            let skip = ContentRect {
+                x: content.x + content.width / 8,
+                y: (content.y + content.height / 8).min(stage.bottom()),
+                width: (content.width / 2).min(w),
+                height: (content.height / 3).min(h),
+            };
+            let mut grid_fb = Framebuffer::new(w, h);
+            grid_fb.pixels.fill(sentinel);
+            grid_fb.fill_flat_64_virtual_grid(&pal, &flat, &layout, stage);
+            let mut grid_expected = vec![sentinel; w * h];
+            for y in stage.y..stage.bottom().min(h) {
+                let vy = (((y as i64 - content.y as i64) * VIRTUAL_HEIGHT as i64)
+                    .div_euclid(content.height as i64))
+                .rem_euclid(64) as usize;
+                for x in 0..w {
+                    let vx = ((x as i64 * VIRTUAL_WIDTH as i64)
+                        .div_euclid(layout.target_width as i64))
+                    .rem_euclid(64) as usize;
+                    grid_expected[y * w + x] = pal[flat[(vy << 6) + vx] as usize];
+                }
+            }
+            assert_eq!(framebuffer_checksum(&grid_fb.pixels), framebuffer_checksum(&grid_expected));
+
+            let mut skip_fb = Framebuffer::new(w, h);
+            skip_fb.pixels.fill(sentinel);
+            skip_fb.fill_flat_64_virtual_grid_skip(&pal, &flat, &layout, stage, skip);
+            let mut skip_expected = grid_expected.clone();
+            let sx0 = skip.x.clamp(0, w);
+            let sx1 = skip.right().clamp(0, w);
+            let sy0 = skip.y.clamp(0, h);
+            let sy1 = skip.bottom().clamp(0, h);
+            for y in sy0..sy1 {
+                for x in sx0..sx1 {
+                    skip_expected[y * w + x] = sentinel;
+                }
+            }
+            assert_eq!(framebuffer_checksum(&skip_fb.pixels), framebuffer_checksum(&skip_expected));
+        }
+
+        // Cache invalidation: same framebuffer/target size, two custom layouts
+        // with different content rectangles and virtual grids.
+        let w = 320usize;
+        let h = 240usize;
+        let layout_a = FrameLayout {
+            target_width: w,
+            target_height: h,
+            content: ContentRect { x: 0, y: 0, width: 300, height: 225 },
+        };
+        let layout_b = FrameLayout {
+            target_width: w,
+            target_height: h,
+            content: ContentRect { x: 21, y: 13, width: 280, height: 210 },
+        };
+        let mut fb = Framebuffer::new(w, h);
+        for (layout, tag) in [(layout_a, 1u32), (layout_b, 2u32), (layout_a, 3u32)] {
+            fb.clear_u32(sentinel);
+            let rect = layout.gameplay_stage(8);
+            fb.fill_flat_64_virtual_grid(&pal, &flat, &layout, rect);
+            let mut check = fb.pixels.clone();
+            for y in rect.y..rect.bottom().min(h) {
+                for x in 0..w {
+                    let vy = (((y as i64 - layout.content.y as i64) * VIRTUAL_HEIGHT as i64)
+                        .div_euclid(layout.content.height as i64))
+                    .rem_euclid(64) as usize;
+                    let vx = ((x as i64 * VIRTUAL_WIDTH as i64)
+                        .div_euclid(layout.target_width as i64))
+                    .rem_euclid(64) as usize;
+                    assert_eq!(
+                        check[y * w + x],
+                        pal[flat[(vy << 6) + vx] as usize],
+                        "cache invalidation tag {tag} at ({x},{y})"
+                    );
+                    check[y * w + x] = sentinel;
+                }
+            }
+            assert!(check.iter().all(|&p| p == sentinel), "untouched pixels tag {tag}");
+        }
+    }
+
+    fn reference_blit_patch(
+        fb_w: usize,
+        fb_h: usize,
+        pixels: &mut [u32],
+        pal_u32: &[u32; 256],
+        x: i32,
+        y: i32,
+        patch: &[u8],
+        flipped: bool,
+        canvas: ContentRect,
+        virtual_width: usize,
+        virtual_height: usize,
+        clip: Option<ContentRect>,
+        recolor_target: Option<u32>,
+    ) {
+        if patch.len() < 8 || virtual_width == 0 || virtual_height == 0 {
+            return;
+        }
+        let width = i16::from_le_bytes([patch[0], patch[1]]) as i32;
+        let patch_height = i16::from_le_bytes([patch[2], patch[3]]) as i32;
+        let left_offset = i16::from_le_bytes([patch[4], patch[5]]) as i32;
+        let top_offset = i16::from_le_bytes([patch[6], patch[7]]) as i32;
+        if width <= 0 || patch_height <= 0 || canvas.width == 0 || canvas.height == 0 {
+            return;
+        }
+        let (clip_x0, clip_x1, clip_y0, clip_y1) = match clip {
+            Some(c) => (
+                c.x.min(fb_w),
+                c.right().min(fb_w),
+                c.y.min(fb_h),
+                c.bottom().min(fb_h),
+            ),
+            None => (0, fb_w, 0, fb_h),
+        };
+        if clip_x0 >= clip_x1 || clip_y0 >= clip_y1 {
+            return;
+        }
+        let origin_x = x - left_offset;
+        let origin_y = y - top_offset;
+        for col in 0..width {
+            let src_col = if flipped {
+                (width - 1 - col) as usize
+            } else {
+                col as usize
+            };
+            let ofs_pos = 8 + src_col * 4;
+            if ofs_pos + 4 > patch.len() {
+                break;
+            }
+            let mut pos = u32::from_le_bytes([
+                patch[ofs_pos],
+                patch[ofs_pos + 1],
+                patch[ofs_pos + 2],
+                patch[ofs_pos + 3],
+            ]) as usize;
+            let sx_v = (origin_x + col) as i64;
+            let start_rel = scaled_virtual_start(sx_v, canvas.width, virtual_width);
+            let end_rel = scaled_virtual_start(sx_v + 1, canvas.width, virtual_width);
+            let x0 = (canvas.x as i64 + start_rel).max(canvas.x as i64).max(0);
+            let x1 = (canvas.x as i64 + end_rel)
+                .min(canvas.right() as i64)
+                .min(fb_w as i64);
+            if x1 <= x0 {
+                continue;
+            }
+            let dst_x0 = (x0 as usize).max(clip_x0);
+            let dst_x1 = (x1 as usize).min(clip_x1);
+            if dst_x0 >= dst_x1 {
+                continue;
+            }
+            let mut prev_top = -1i32;
+            while pos < patch.len() {
+                let topdelta = patch[pos];
+                if topdelta == 0xff {
+                    break;
+                }
+                if pos + 3 >= patch.len() {
+                    break;
+                }
+                let raw_length = patch[pos + 1] as usize;
+                let data_start = pos + 3;
+                if data_start + raw_length + 1 > patch.len() {
+                    break;
+                }
+                let abs_top = next_patch_post_top(&mut prev_top, topdelta);
+                let length = clip_patch_post_length(patch_height, abs_top, raw_length);
+                if length > 0 {
+                    let top_v = (origin_y + abs_top) as i64;
+                    let start_rel = scaled_virtual_start(top_v, canvas.height, virtual_height);
+                    let end_rel = scaled_virtual_start(
+                        top_v + length as i64,
+                        canvas.height,
+                        virtual_height,
+                    );
+                    let y0 = (canvas.y as i64 + start_rel)
+                        .max(canvas.y as i64)
+                        .max(0);
+                    let y1 = (canvas.y as i64 + end_rel)
+                        .min(canvas.bottom() as i64)
+                        .min(fb_h as i64);
+                    if y1 > y0 {
+                        let dst_y0 = (y0 as usize).max(clip_y0);
+                        let dst_y1 = (y1 as usize).min(clip_y1);
+                        for dy in dst_y0..dst_y1 {
+                            let src_row =
+                                sample_virtual(dy - canvas.y, canvas.height, virtual_height)
+                                    as i64
+                                    - top_v;
+                            if src_row < 0 || src_row >= length as i64 {
+                                continue;
+                            }
+                            let source =
+                                pal_u32[patch[data_start + src_row as usize] as usize];
+                            let color = match recolor_target {
+                                Some(target) => shade_recolor_pixel(target, source),
+                                None => source,
+                            };
+                            let row_start = dy * fb_w;
+                            pixels[row_start + dst_x0..row_start + dst_x1].fill(color);
+                        }
+                    }
+                }
+                pos = data_start + raw_length + 1;
+            }
+        }
+    }
+
+    #[test]
+    fn patch_coordinate_maps_match_reference_and_invalidate() {
+        let mut flat = [0u8; 4096];
+        for (i, slot) in flat.iter_mut().enumerate() {
+            *slot = ((i * 29 + 3) % 253) as u8;
+        }
+        let mut pal = [0u32; 256];
+        for (i, slot) in pal.iter_mut().enumerate() {
+            *slot = ((i as u32) << 16)
+                | (((i * 7) as u32 & 0xFF) << 8)
+                | (i as u32 * 17 & 0xFF);
+        }
+        let solid = test_solid_patch(5, 4, 2, 1, 7);
+        let two_post = test_two_post_patch(4, 6, 1, 2, 9, 11);
+        let fb_w = 640usize;
+        let fb_h = 480usize;
+        let full = FrameLayout::new(fb_w, fb_h);
+        let wide = FrameLayout::new(640, 360);
+        let tall = FrameLayout::new(640, 700);
+        let canvases = [
+            (full.content, VIRTUAL_WIDTH, VIRTUAL_HEIGHT),
+            (wide.content, VIRTUAL_WIDTH, VIRTUAL_HEIGHT),
+            (tall.content, VIRTUAL_WIDTH, VIRTUAL_HEIGHT),
+            (
+                ContentRect { x: 17, y: 9, width: 301, height: 211 },
+                VIRTUAL_WIDTH,
+                168,
+            ),
+        ];
+        let mut fb = Framebuffer::new(fb_w, fb_h);
+        let mut ref_pixels = vec![0x00AB_CDEFu32; fb_w * fb_h];
+        fb.pixels.fill(0x00AB_CDEFu32);
+        let sentinel = 0x00AB_CDEFu32;
+        for (canvas, vw, vh) in canvases {
+            for (patch, x, y, flipped, clip, recolor) in [
+                (&solid, 0i32, 200i32, false, None, None),
+                (&two_post, -3, -4, false, Some(ContentRect {
+                    x: 11,
+                    y: 7,
+                    width: 400,
+                    height: 300,
+                }), None),
+                (&solid, 100, 50, true, None, None),
+                (&two_post, 200, 120, false, None, Some(pal[5])),
+                (&solid, -50, 80, false, Some(ContentRect {
+                    x: 40,
+                    y: 30,
+                    width: 500,
+                    height: 400,
+                }), Some(pal[3])),
+                (&two_post, 25, 25, true, None, None),
+            ] {
+                fb.pixels.fill(sentinel);
+                ref_pixels.fill(sentinel);
+                fb.blit_patch_in_canvas(
+                    &pal,
+                    x,
+                    y,
+                    patch,
+                    flipped,
+                    canvas,
+                    vw,
+                    vh,
+                    clip,
+                    recolor,
+                );
+                reference_blit_patch(
+                    fb_w,
+                    fb_h,
+                    &mut ref_pixels,
+                    &pal,
+                    x,
+                    y,
+                    patch,
+                    flipped,
+                    canvas,
+                    vw,
+                    vh,
+                    clip,
+                    recolor,
+                );
+                assert_eq!(
+                    framebuffer_checksum(&fb.pixels),
+                    framebuffer_checksum(&ref_pixels),
+                    "canvas {:?} vw={vw} vh={vh} pos=({x},{y}) flip={flipped}",
+                    canvas
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn skip_rect_fills_leave_skipped_pixels_untouched() {
+        let rect = ContentRect { x: 4, y: 3, width: 20, height: 10 };
+        let skip = ContentRect { x: 8, y: 5, width: 6, height: 4 };
+        let mut fb = Framebuffer::new(32, 20);
+        fb.pixels.fill(0x0011_2233);
+        fb.fill_rect_u32_skip(rect, skip, 0x0044_5566);
+        for y in 0..fb.height {
+            for x in 0..fb.width {
+                let in_rect = x >= 4 && x < 24 && y >= 3 && y < 13;
+                let in_skip = x >= 8 && x < 14 && y >= 5 && y < 9;
+                let expected = if in_rect && !in_skip {
+                    0x0044_5566
+                } else {
+                    0x0011_2233
+                };
+                assert_eq!(fb.pixels[y * fb.width + x], expected, "({x},{y})");
+            }
+        }
+        // A fully skipped fill must be a no-op.
+        let before = fb.pixels.clone();
+        fb.fill_rect_u32_skip(rect, rect, 0x0077_8899);
+        assert_eq!(fb.pixels, before);
     }
 }

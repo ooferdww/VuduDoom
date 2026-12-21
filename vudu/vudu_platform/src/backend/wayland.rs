@@ -1,8 +1,8 @@
 //! Native Linux Wayland backend (stub — ready for future native `wl_shm` / `xdg_shell` implementation).
 
 use crate::{
-    Key, KeyState, MonitorBounds, MouseButton, PlatformError, PresentFit, WindowConfig,
-    WindowMode,
+    Key, KeyState, MonitorBounds, MouseButton, PlatformError, PresentFit, PresentProfile,
+    WindowConfig, WindowMode,
 };
 
 pub struct WaylandWindow;
@@ -82,4 +82,8 @@ impl WaylandWindow {
         Err(PlatformError::UnsupportedBackend("wayland"))
     }
     pub fn present_argb(&mut self, _pixels: &[u32], _width: usize, _height: usize) {}
+    pub fn set_present_profiling(&mut self, _enabled: bool) {}
+    pub fn take_present_profile(&mut self) -> PresentProfile {
+        PresentProfile::default()
+    }
 }

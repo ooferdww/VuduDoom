@@ -10,14 +10,22 @@ use std::ffi::{
 };
 use std::mem::zeroed;
 use std::ptr;
+use std::time::Instant;
 
+use super::vulkan::VulkanPresenter;
+use super::{gpu_present_preference, GpuPresentPreference, GpuPresentResult};
 use crate::audio::dl::DynLib;
 use crate::present::{compose_present_argb, BLACK_PIXEL};
 use crate::scaler::Scaler;
 use crate::{
     DisplayRect, Key, KeyState, MonitorBounds, MouseButton, PlatformError, PresentFit,
-    WindowConfig, WindowMode,
+    PresentPath, PresentProfile, WindowConfig, WindowMode,
 };
+
+#[inline]
+fn profile_elapsed_ns(start: Instant) -> u64 {
+    start.elapsed().as_nanos().min(u64::MAX as u128) as u64
+}
 
 type Display = c_void;
 type Visual = c_void;
@@ -859,6 +867,8 @@ pub struct X11Window {
     root: Window,
     screen: c_int,
     black: c_ulong,
+    visual: *mut Visual,
+    depth: c_uint,
     gc: *mut GC,
     wm_delete: Atom,
     wm_take_focus: Atom,
@@ -878,6 +888,9 @@ pub struct X11Window {
     last_present_layout: Option<(usize, usize, usize, usize, PresentFit)>,
     window_mode: WindowMode,
     present_fit: PresentFit,
+    present_profiling: bool,
+    present_profile: PresentProfile,
+    gpu: Option<VulkanPresenter>,
     windowed_geometry: Option<WindowGeometry>,
     last_windowed_geometry: Option<WindowGeometry>,
     fullscreen_monitor: Option<XMonitor>,
@@ -1101,6 +1114,8 @@ impl X11Window {
                 root,
                 screen,
                 black,
+                visual,
+                depth,
                 gc,
                 wm_delete,
                 wm_take_focus,
@@ -1119,6 +1134,9 @@ impl X11Window {
                 last_present_layout: None,
                 window_mode: WindowMode::Windowed,
                 present_fit,
+                present_profiling: false,
+                present_profile: PresentProfile::default(),
+                gpu: None,
                 windowed_geometry: None,
                 last_windowed_geometry: None,
                 fullscreen_monitor: None,
@@ -1149,7 +1167,34 @@ impl X11Window {
                 // live client size on each frame.
                 win.set_window_mode(requested_mode)?;
             }
+            win.init_gpu_present();
             Ok(win)
+        }
+    }
+
+    /// Select hardware present once at window creation. A missing loader,
+    /// driver, or compatible device leaves `gpu = None` and the existing X11
+    /// `XPutImage` path handles every frame. `VUDU_PRESENT_BACKEND=software`
+    /// disables GPU present.
+    fn init_gpu_present(&mut self) {
+        self.gpu = None;
+        let width = self.out_width;
+        let height = self.out_height;
+        match gpu_present_preference() {
+            GpuPresentPreference::Software => {}
+            GpuPresentPreference::D3d11 => {
+                eprintln!(
+                    "vudu_platform: D3D11 present is Windows-only; using software present"
+                );
+            }
+            GpuPresentPreference::Vulkan | GpuPresentPreference::Auto => {
+                match VulkanPresenter::new_xlib(self.display, self.window, width, height) {
+                    Some(presenter) => self.gpu = Some(presenter),
+                    None => eprintln!(
+                        "vudu_platform: Vulkan present unavailable; using software present"
+                    ),
+                }
+            }
         }
     }
 
@@ -2215,7 +2260,19 @@ impl X11Window {
         }
     }
 
+    pub fn set_present_profiling(&mut self, enabled: bool) {
+        self.present_profiling = enabled;
+        if !enabled {
+            self.present_profile = PresentProfile::default();
+        }
+    }
+
+    pub fn take_present_profile(&mut self) -> PresentProfile {
+        std::mem::take(&mut self.present_profile)
+    }
+
     pub fn present_argb(&mut self, pixels: &[u32], width: usize, height: usize) {
+        let profile_start = self.present_profiling.then(Instant::now);
         if !self.open || self.ximage.is_null() || width == 0 || height == 0 {
             return;
         }
@@ -2225,6 +2282,109 @@ impl X11Window {
         if pixels.len() < src_len {
             return;
         }
+        let out_width = self.out_width;
+        let out_height = self.out_height;
+        // Full-target identity presentation: try the Vulkan presenter directly
+        // on the caller's buffer (no scaled copy), then fall back to the X11
+        // XImage/XPutImage path if no GPU backend is active or it needs a
+        // transient fallback.
+        if width == out_width && height == out_height {
+            let mut gpu_result = None;
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu_result = Some(gpu.present(pixels, out_width, out_height));
+            }
+            match gpu_result {
+                Some(GpuPresentResult::Presented) => {
+                    if let Some(start) = profile_start {
+                        let elapsed = profile_elapsed_ns(start);
+                        self.present_profile = PresentProfile {
+                            total_ns: elapsed,
+                            compose_ns: 0,
+                            blit_ns: elapsed,
+                            path: PresentPath::Identity,
+                        };
+                    }
+                    return;
+                }
+                Some(GpuPresentResult::Failed) => {
+                    self.gpu = None;
+                    eprintln!(
+                        "vudu_platform: GPU present failed; falling back to software present"
+                    );
+                }
+                Some(GpuPresentResult::Fallback) | None => {}
+            }
+        }
+        // Full-target identity presentation: wrap the caller's source buffer
+        // in a temporary XImage header and hand it straight to XPutImage,
+        // skipping the full-frame copy into `scaled_buf`. XCreateImage only
+        // stores the data pointer; we free just the header with XFree (never
+        // XDestroyImage) so the caller's buffer remains owned by Rust. If the
+        // temporary header cannot be allocated, fall through to the compose
+        // path so presentation still succeeds.
+        if width == out_width && height == out_height {
+            let bytes_per_line = match width.checked_mul(4).and_then(|v| c_int::try_from(v).ok()) {
+                Some(v) => v,
+                None => return,
+            };
+            let blit_start = self.present_profiling.then(Instant::now);
+            let mut presented = false;
+            // SAFETY: `self.display`/`self.visual`/`self.gc` stay valid for the
+            // lifetime of the window; `pixels` outlives this call and is only
+            // read during XPutImage. The temporary XImage owns no data and is
+            // freed with XFree (header only).
+            unsafe {
+                let direct = XCreateImage(
+                    self.display,
+                    self.visual,
+                    self.depth,
+                    Z_PIXMAP,
+                    0,
+                    pixels.as_ptr() as *mut c_char,
+                    width as c_uint,
+                    height as c_uint,
+                    32,
+                    bytes_per_line,
+                );
+                if !direct.is_null() {
+                    XPutImage(
+                        self.display,
+                        self.window,
+                        self.gc,
+                        direct,
+                        0,
+                        0,
+                        0,
+                        0,
+                        self.out_width as c_uint,
+                        self.out_height as c_uint,
+                    );
+                    XFlush(self.display);
+                    XFree(direct);
+                    presented = true;
+                }
+            }
+            if presented {
+                if let Some(start) = profile_start {
+                    let now = Instant::now();
+                    self.present_profile = PresentProfile {
+                        total_ns: profile_elapsed_ns(start),
+                        compose_ns: 0,
+                        blit_ns: blit_start
+                            .map(|b| {
+                                now.saturating_duration_since(b)
+                                    .as_nanos()
+                                    .min(u64::MAX as u128)
+                                    as u64
+                            })
+                            .unwrap_or(0),
+                        path: PresentPath::Identity,
+                    };
+                }
+                return;
+            }
+        }
+        let compose_start = self.present_profiling.then(Instant::now);
         let layout = (
             width,
             height,
@@ -2256,6 +2416,37 @@ impl X11Window {
         ) {
             return;
         }
+        let compose_ns = compose_start.map(profile_elapsed_ns).unwrap_or(0);
+        let mut gpu_result = None;
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu_result = Some(gpu.present(&self.scaled_buf, out_width, out_height));
+        }
+        match gpu_result {
+            Some(GpuPresentResult::Presented) => {
+                if let Some(start) = profile_start {
+                    let now = Instant::now();
+                    let elapsed = now
+                        .saturating_duration_since(compose_start.unwrap_or(start))
+                        .as_nanos()
+                        .min(u64::MAX as u128) as u64;
+                    self.present_profile = PresentProfile {
+                        total_ns: profile_elapsed_ns(start),
+                        compose_ns,
+                        blit_ns: elapsed.saturating_sub(compose_ns),
+                        path: PresentPath::Compose,
+                    };
+                }
+                return;
+            }
+            Some(GpuPresentResult::Failed) => {
+                self.gpu = None;
+                eprintln!(
+                    "vudu_platform: GPU present failed; falling back to software present"
+                );
+            }
+            Some(GpuPresentResult::Fallback) | None => {}
+        }
+        let blit_start = self.present_profiling.then(Instant::now);
 
         // SAFETY: `self.ximage` points to `self.scaled_buf`; resize paths free
         // the old XImage before replacing `scaled_buf` and recreate the image.
@@ -2269,16 +2460,30 @@ impl X11Window {
                 0,
                 0,
                 0,
-                self.out_width as c_uint,
-                self.out_height as c_uint,
+                out_width as c_uint,
+                out_height as c_uint,
             );
             XFlush(self.display);
+        }
+        if let Some(start) = profile_start {
+            let now = Instant::now();
+            self.present_profile = PresentProfile {
+                total_ns: profile_elapsed_ns(start),
+                compose_ns,
+                blit_ns: blit_start
+                    .map(|b| now.saturating_duration_since(b).as_nanos().min(u64::MAX as u128) as u64)
+                    .unwrap_or(0),
+                path: PresentPath::Compose,
+            };
         }
     }
 }
 
 impl Drop for X11Window {
     fn drop(&mut self) {
+        // Destroy the Vulkan surface while the X11 display/window are still
+        // valid; `VulkanPresenter::drop` calls vkDestroySurfaceKHR.
+        self.gpu = None;
         // SAFETY: `XFree` frees only the `XImage` header struct, leaving Rust to drop `scaled_buf`.
         unsafe {
             if !self.display.is_null() {

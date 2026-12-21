@@ -15,18 +15,20 @@ pub struct WallTexture {
 
 impl WallTexture {
     #[inline]
+    #[allow(dead_code)] // Reference sampler retained for texture tests.
     pub fn sample(&self, u: i32, v: i32) -> u8 {
         if self.width == 0 || self.height == 0 {
             return 0;
         }
         let x = u.rem_euclid(self.width as i32) as usize;
-        let y = v.rem_euclid(self.height as i32) as usize;
+        let y = wrap_texture_v(v, self.height);
         self.columns[x * self.height + y]
     }
 
     /// Vanilla masked mid-texture sample (`R_DrawMaskedColumn`): wraps horizontally,
     /// does NOT tile vertically, and returns `None` for transparent pixels.
     #[inline]
+    #[allow(dead_code)] // Reference sampler retained for texture tests.
     pub fn sample_masked(&self, u: i32, v: i32) -> Option<u8> {
         if self.width == 0 || self.height == 0 || v < 0 || v >= self.height as i32 {
             return None;
@@ -38,6 +40,35 @@ impl WallTexture {
         } else {
             None
         }
+    }
+
+    /// Wrap a signed column coordinate horizontally into `0..width`.
+    /// Power-of-two widths use the same exact two's-complement mask as
+    /// `wrap_texture_v`; other widths keep `rem_euclid`.
+    #[inline]
+    pub(crate) fn wrap_u(&self, u: i32) -> usize {
+        let width = self.width;
+        if width.is_power_of_two() {
+            ((u as u32) as usize) & (width - 1)
+        } else {
+            u.rem_euclid(width as i32) as usize
+        }
+    }
+}
+
+/// Euclidean vertical wrap into `0..height`. Power-of-two heights use a
+/// two's-complement bit mask, which is exact for all `v`; other heights retain
+/// `rem_euclid` so non-power-of-two and tall patches stay bit-identical.
+#[inline]
+pub(crate) fn wrap_texture_v(v: i32, height: usize) -> usize {
+    if height.is_power_of_two() {
+        ((v as u32) as usize) & (height - 1)
+    } else if (v as u32) < height as u32 {
+        // Fast path for non-negative in-range rows avoids the integer
+        // division in `rem_euclid` on the common unwrapped span.
+        v as usize
+    } else {
+        v.rem_euclid(height as i32) as usize
     }
 }
 
@@ -95,9 +126,9 @@ pub struct TextureAtlas {
     flat_anim: Vec<Option<usize>>,
     anims: Vec<PicAnim>,
     colormap: Vec<u8>,
-    psprite_patches: HashMap<([u8; 4], u8), Vec<u8>>,
-    fx_sprites: HashMap<([u8; 4], u8), Vec<u8>>,
-    sprite_lumps: Vec<Vec<u8>>,
+    psprite_patches: HashMap<([u8; 4], u8), StoredPatch>,
+    fx_sprites: HashMap<([u8; 4], u8), StoredPatch>,
+    sprite_lumps: Vec<StoredPatch>,
     sprites: HashMap<(usize, u8), SpriteFrame>,
 }
 
@@ -147,6 +178,136 @@ pub(crate) fn clip_patch_post_length(patch_height: i32, top: i32, length: usize)
         return 0;
     }
     length.min((patch_height - top) as usize)
+}
+
+/// One validated, height-clipped patch post. `data_start` is an offset into
+/// the original patch lump and `len` bytes are drawn from there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PatchPost {
+    pub top: i32,
+    pub len: usize,
+    pub data_start: usize,
+}
+
+/// Column span into `DecodedPatch::posts`. `valid` mirrors the raw patch's
+/// column-offset check so callers can keep the original `break`/`continue`
+/// behavior on malformed columns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecodedPatchColumn {
+    pub start: u32,
+    pub len: u32,
+    pub valid: bool,
+}
+
+/// Pre-parsed Doom patch headers (posts, DeePsea cumulative topdeltas, and
+/// declared-height clipping). Pixel bytes remain in the raw patch lump.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DecodedPatch {
+    pub width: i32,
+    pub height: i32,
+    pub left_offset: i32,
+    pub top_offset: i32,
+    pub columns: Vec<DecodedPatchColumn>,
+    pub posts: Vec<PatchPost>,
+}
+
+impl DecodedPatch {
+    /// Parse the raw patch exactly like the renderer's old hot loop did once
+    /// per column per frame. Malformed reads stop at the same boundaries.
+    pub(crate) fn decode(raw: &[u8]) -> Self {
+        if raw.len() < 8 {
+            return Self::default();
+        }
+        let width = i16::from_le_bytes([raw[0], raw[1]]) as i32;
+        let patch_height = i16::from_le_bytes([raw[2], raw[3]]) as i32;
+        let left_offset = i16::from_le_bytes([raw[4], raw[5]]) as i32;
+        let top_offset = i16::from_le_bytes([raw[6], raw[7]]) as i32;
+        let mut columns = Vec::new();
+        let mut posts = Vec::new();
+        if width > 0 {
+            columns.reserve(width as usize);
+        }
+        for col in 0..width.max(0) {
+            let ofs_pos = 8 + (col as usize) * 4;
+            if ofs_pos + 4 > raw.len() {
+                columns.push(DecodedPatchColumn::default());
+                continue;
+            }
+            let start = posts.len() as u32;
+            let mut pos = u32::from_le_bytes([
+                raw[ofs_pos],
+                raw[ofs_pos + 1],
+                raw[ofs_pos + 2],
+                raw[ofs_pos + 3],
+            ]) as usize;
+            let mut prev_top = -1i32;
+            while pos < raw.len() {
+                let topdelta = raw[pos];
+                if topdelta == 0xff {
+                    break;
+                }
+                if pos + 3 >= raw.len() {
+                    break;
+                }
+                let raw_length = raw[pos + 1] as usize;
+                let data_start = pos + 3;
+                let data_end = data_start + raw_length;
+                if data_end > raw.len() {
+                    break;
+                }
+                let abs_top = next_patch_post_top(&mut prev_top, topdelta);
+                let length = clip_patch_post_length(patch_height, abs_top, raw_length);
+                if length > 0 {
+                    posts.push(PatchPost {
+                        top: abs_top,
+                        len: length,
+                        data_start,
+                    });
+                }
+                pos = data_end + 1;
+            }
+            let len = (posts.len() as u32).saturating_sub(start);
+            columns.push(DecodedPatchColumn {
+                start,
+                len,
+                valid: true,
+            });
+        }
+        Self {
+            width,
+            height: patch_height,
+            left_offset,
+            top_offset,
+            columns,
+            posts,
+        }
+    }
+
+    #[inline]
+    pub fn column_posts(&self, col: usize) -> Option<&[PatchPost]> {
+        let col = self.columns.get(col)?;
+        if !col.valid {
+            return None;
+        }
+        let start = col.start as usize;
+        let end = start.checked_add(col.len as usize)?;
+        self.posts.get(start..end)
+    }
+}
+
+/// Raw patch lump plus its decoded post/column metadata. Keeping the raw bytes
+/// preserves public patch consumers (`get_sprite`/`get_psprite`) while hot
+/// sprite/masked loops avoid re-parsing headers every frame.
+struct StoredPatch {
+    raw: Vec<u8>,
+    decoded: DecodedPatch,
+}
+
+impl StoredPatch {
+    fn new(raw: Vec<u8>) -> Self {
+        let decoded = DecodedPatch::decode(&raw);
+        Self { raw, decoded }
+    }
 }
 
 /// Blit a Doom patch column-by-column into a column-major `WallTexture`.
@@ -426,7 +587,7 @@ impl TextureAtlas {
                 let letter = (b'A' + frame) as char;
                 let lump_name = format!("{}{}0", pstr, letter);
                 if let Some(bytes) = stack.lump_data_by_name(&lump_name) {
-                    psprite_patches.insert((prefix, frame), bytes.to_vec());
+                    psprite_patches.insert((prefix, frame), StoredPatch::new(bytes.to_vec()));
                 }
             }
         }
@@ -453,7 +614,7 @@ impl TextureAtlas {
                     .or_else(|| stack.lump_data_by_name(&format!("{}{}5", pstr, letter)))
                     .or_else(|| stack.lump_data_by_name(&format!("{}{}1", pstr, letter)));
                 if let Some(b) = bytes {
-                    fx_sprites.insert((prefix, f), b.to_vec());
+                    fx_sprites.insert((prefix, f), StoredPatch::new(b.to_vec()));
                 }
             }
         }
@@ -465,7 +626,7 @@ impl TextureAtlas {
         for (idx, &prefix) in doom_sim::info::SPRNAMES.iter().enumerate() {
             spr_prefix_map.insert(prefix, idx);
         }
-        let mut sprite_lumps: Vec<Vec<u8>> = Vec::new();
+        let mut sprite_lumps: Vec<StoredPatch> = Vec::new();
         let mut sprites: HashMap<(usize, u8), SpriteFrame> = HashMap::new();
         let mut in_sprites = false;
         for lump_idx in 0..stack.num_lumps() {
@@ -503,7 +664,7 @@ impl TextureAtlas {
                 continue;
             }
             let data_id = sprite_lumps.len();
-            sprite_lumps.push(raw.to_vec());
+            sprite_lumps.push(StoredPatch::new(raw.to_vec()));
 
             let install = |sprites: &mut HashMap<(usize, u8), SpriteFrame>,
                            frame_ch: u8,
@@ -563,15 +724,56 @@ impl TextureAtlas {
         let sf = self.sprites.get(&(sprite as usize, frame))?;
         let rot = if sf.rotate { rotation & 7 } else { 0 };
         let id = sf.lump[rot]?;
-        Some((self.sprite_lumps[id].as_slice(), sf.flip[rot]))
+        Some((self.sprite_lumps[id].raw.as_slice(), sf.flip[rot]))
     }
 
+    /// Decoded sprite patch for the renderer hot path, alongside the raw lump
+    /// bytes (pixel data) and horizontal flip flag.
+    pub fn get_sprite_decoded(
+        &self,
+        sprite: doom_sim::info::SpriteNum,
+        frame: u8,
+        rotation: usize,
+    ) -> Option<(&[u8], &DecodedPatch, bool)> {
+        let sf = self.sprites.get(&(sprite as usize, frame))?;
+        let rot = if sf.rotate { rotation & 7 } else { 0 };
+        let id = sf.lump[rot]?;
+        let stored = &self.sprite_lumps[id];
+        Some((stored.raw.as_slice(), &stored.decoded, sf.flip[rot]))
+    }
+
+    #[allow(dead_code)] // Raw patch accessor retained for callers/tests.
     pub fn get_psprite(&self, sprite: [u8; 4], frame: u8) -> Option<&[u8]> {
-        self.psprite_patches.get(&(sprite, frame)).map(|v| v.as_slice())
+        self.psprite_patches
+            .get(&(sprite, frame))
+            .map(|v| v.raw.as_slice())
     }
 
+    pub fn get_psprite_decoded(
+        &self,
+        sprite: [u8; 4],
+        frame: u8,
+    ) -> Option<(&[u8], &DecodedPatch)> {
+        self.psprite_patches
+            .get(&(sprite, frame))
+            .map(|v| (v.raw.as_slice(), &v.decoded))
+    }
+
+    #[allow(dead_code)] // Raw patch accessor retained for callers/tests.
     pub fn get_fx_sprite(&self, sprite: [u8; 4], frame: u8) -> Option<&[u8]> {
-        self.fx_sprites.get(&(sprite, frame)).map(|v| v.as_slice())
+        self.fx_sprites
+            .get(&(sprite, frame))
+            .map(|v| v.raw.as_slice())
+    }
+
+    pub fn get_fx_sprite_decoded(
+        &self,
+        sprite: [u8; 4],
+        frame: u8,
+    ) -> Option<(&[u8], &DecodedPatch)> {
+        self.fx_sprites
+            .get(&(sprite, frame))
+            .map(|v| (v.raw.as_slice(), &v.decoded))
     }
 
     /// Raw `COLORMAP` lump loaded from the WAD stack (authoritative source for
@@ -677,7 +879,8 @@ impl TextureAtlas {
         frame: u8,
         patch: Vec<u8>,
     ) {
-        self.psprite_patches.insert((sprite, frame), patch);
+        self.psprite_patches
+            .insert((sprite, frame), StoredPatch::new(patch));
     }
 }
 
@@ -823,5 +1026,165 @@ mod tests {
         assert_eq!(tex.sample_masked(0, 5), None);
         assert_eq!(tex.sample_masked(-1, 4), Some(14));
         assert!(tex.sample_masked(3, 1).is_some());
+    }
+
+    #[test]
+    fn texture_v_wrap_matches_euclidean_modulo_for_all_heights() {
+        for height in [1usize, 2, 3, 4, 5, 16, 31, 64, 127, 128, 300, 1024] {
+            for v in [
+                i32::MIN,
+                -4097,
+                -1025,
+                -300,
+                -129,
+                -128,
+                -65,
+                -64,
+                -1,
+                0,
+                1,
+                63,
+                64,
+                65,
+                127,
+                128,
+                129,
+                300,
+                4097,
+                i32::MAX,
+            ] {
+                let expected = v.rem_euclid(height as i32) as usize;
+                assert_eq!(
+                    wrap_texture_v(v, height),
+                    expected,
+                    "height={height} v={v}"
+                );
+            }
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct RefDecoded {
+        width: i32,
+        height: i32,
+        left: i32,
+        top: i32,
+        columns: Vec<(bool, Vec<(i32, usize, usize)>)>,
+    }
+
+    /// Old renderer-style raw patch parser used as the parity oracle.
+    fn reference_decode(raw: &[u8]) -> RefDecoded {
+        if raw.len() < 8 {
+            return RefDecoded {
+                width: 0,
+                height: 0,
+                left: 0,
+                top: 0,
+                columns: Vec::new(),
+            };
+        }
+        let width = i16::from_le_bytes([raw[0], raw[1]]) as i32;
+        let patch_height = i16::from_le_bytes([raw[2], raw[3]]) as i32;
+        let left = i16::from_le_bytes([raw[4], raw[5]]) as i32;
+        let top = i16::from_le_bytes([raw[6], raw[7]]) as i32;
+        let mut columns = Vec::new();
+        for col in 0..width.max(0) {
+            let ofs_pos = 8 + (col as usize) * 4;
+            if ofs_pos + 4 > raw.len() {
+                columns.push((false, Vec::new()));
+                continue;
+            }
+            let mut pos = u32::from_le_bytes([
+                raw[ofs_pos],
+                raw[ofs_pos + 1],
+                raw[ofs_pos + 2],
+                raw[ofs_pos + 3],
+            ]) as usize;
+            let mut prev_top = -1i32;
+            let mut posts = Vec::new();
+            while pos < raw.len() {
+                let topdelta = raw[pos];
+                if topdelta == 0xff {
+                    break;
+                }
+                if pos + 3 >= raw.len() {
+                    break;
+                }
+                let raw_length = raw[pos + 1] as usize;
+                let data_start = pos + 3;
+                let data_end = data_start + raw_length;
+                if data_end > raw.len() {
+                    break;
+                }
+                let abs_top = next_patch_post_top(&mut prev_top, topdelta);
+                let length = clip_patch_post_length(patch_height, abs_top, raw_length);
+                if length > 0 {
+                    posts.push((abs_top, length, data_start));
+                }
+                pos = data_end + 1;
+            }
+            columns.push((true, posts));
+        }
+        RefDecoded {
+            width,
+            height: patch_height,
+            left,
+            top,
+            columns,
+        }
+    }
+
+    #[test]
+    fn decoded_patch_matches_reference_parser_exactly() {
+        let normal = make_patch(
+            4,
+            32,
+            &[
+                &[(4, 3, 10), (10, 5, 20)],
+                &[],
+                &[(0, 8, 30)],
+                &[(20, 8, 40), (31, 12, 50)],
+            ],
+        );
+        // DeePsea tall patch: cumulative topdeltas after a > 254px top.
+        let mut tall = vec![0u8; 12];
+        tall[0..2].copy_from_slice(&1i16.to_le_bytes());
+        tall[2..4].copy_from_slice(&300i16.to_le_bytes());
+        tall[8..12].copy_from_slice(&12u32.to_le_bytes());
+        tall.extend([200, 4, 0]);
+        tall.extend([3u8; 4]);
+        tall.push(0);
+        tall.extend([50, 50, 0]);
+        tall.extend([5u8; 50]);
+        tall.push(0);
+        tall.push(0xff);
+        // Truncated offset table: later columns are invalid, first remains valid.
+        let malformed = vec![3, 0, 40, 0, 0, 0, 0, 0, 8, 0, 0, 0];
+
+        for raw in [normal.as_slice(), tall.as_slice(), malformed.as_slice()] {
+            let got = DecodedPatch::decode(raw);
+            let expected = reference_decode(raw);
+            assert_eq!(got.width, expected.width);
+            assert_eq!(got.height, expected.height);
+            assert_eq!(got.left_offset, expected.left);
+            assert_eq!(got.top_offset, expected.top);
+            assert_eq!(got.columns.len(), expected.columns.len());
+            for (ci, (exp_valid, exp_posts)) in expected.columns.iter().enumerate() {
+                let col = got.columns[ci];
+                assert_eq!(col.valid, *exp_valid, "column {ci} validity");
+                let start = col.start as usize;
+                let end = start + col.len as usize;
+                let got_posts: Vec<(i32, usize, usize)> = got.posts[start..end]
+                    .iter()
+                    .map(|p| (p.top, p.len, p.data_start))
+                    .collect();
+                assert_eq!(&got_posts, exp_posts, "column {ci} posts");
+            }
+            assert_eq!(got.column_posts(0).is_some(), expected.columns.first().map(|c| c.0).unwrap_or(false));
+        }
+        // Short lump: both decoders yield zero width and no drawable posts.
+        let short = DecodedPatch::decode(&[1, 0, 2, 0]);
+        assert_eq!(short.width, 0);
+        assert!(short.columns.is_empty());
     }
 }

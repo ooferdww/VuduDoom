@@ -4,7 +4,8 @@
 
 #[cfg(not(target_os = "windows"))]
 use crate::{
-    Key, KeyState, MonitorBounds, MouseButton, PlatformError, PresentFit, WindowConfig, WindowMode,
+    Key, KeyState, MonitorBounds, MouseButton, PlatformError, PresentFit, PresentProfile,
+    WindowConfig, WindowMode,
 };
 
 #[cfg(not(target_os = "windows"))]
@@ -83,6 +84,10 @@ impl Win32Window {
         Ok(())
     }
     pub fn present_argb(&mut self, _pixels: &[u32], _width: usize, _height: usize) {}
+    pub fn set_present_profiling(&mut self, _enabled: bool) {}
+    pub fn take_present_profile(&mut self) -> PresentProfile {
+        PresentProfile::default()
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -92,13 +97,24 @@ mod imp {
     use std::mem::{size_of, zeroed};
     use std::ptr;
     use std::sync::Once;
+    use std::time::Instant;
 
+    use crate::backend::d3d11::D3d11Presenter;
+    use crate::backend::vulkan::VulkanPresenter;
+    use crate::backend::{
+        gpu_present_preference, GpuPresentPreference, GpuPresentResult,
+    };
     use crate::present::{compose_present_argb, BLACK_PIXEL};
     use crate::scaler::Scaler;
     use crate::{
         DisplayRect, Key, KeyState, MonitorBounds, MouseButton, PlatformError, PresentFit,
-        WindowConfig, WindowMode,
+        PresentPath, PresentProfile, WindowConfig, WindowMode,
     };
+
+    #[inline]
+    fn profile_elapsed_ns(start: Instant) -> u64 {
+        start.elapsed().as_nanos().min(u64::MAX as u128) as u64
+    }
 
     type Hwnd = *mut c_void;
     type Hdc = *mut c_void;
@@ -712,6 +728,20 @@ mod imp {
         }
     }
 
+    enum Win32GpuPresenter {
+        D3d11(D3d11Presenter),
+        Vulkan(VulkanPresenter),
+    }
+
+    impl Win32GpuPresenter {
+        fn present(&mut self, pixels: &[u32], width: usize, height: usize) -> GpuPresentResult {
+            match self {
+                Self::D3d11(presenter) => presenter.present(pixels, width, height),
+                Self::Vulkan(presenter) => presenter.present(pixels, width, height),
+            }
+        }
+    }
+
     pub struct Win32Window {
         hwnd: Hwnd,
         hdc: Hdc,
@@ -723,6 +753,9 @@ mod imp {
         bmi: BitmapInfo,
         last_present_layout: Option<(usize, usize, usize, usize, PresentFit)>,
         present_fit: PresentFit,
+        present_profiling: bool,
+        present_profile: PresentProfile,
+        gpu: Option<Win32GpuPresenter>,
     }
 
     /// Largest client area `(width, height)` fitting the primary work area
@@ -997,11 +1030,63 @@ mod imp {
                     bmi,
                     last_present_layout: None,
                     present_fit,
+                    present_profiling: false,
+                    present_profile: PresentProfile::default(),
+                    gpu: None,
                 };
                 if requested_mode != WindowMode::Windowed {
                     win.set_window_mode(requested_mode)?;
                 }
+                win.init_gpu_present();
                 Ok(win)
+            }
+        }
+
+        /// Select hardware present once at window creation. A missing/incompatible
+        /// device or loader leaves `gpu = None` and the existing GDI path handles
+        /// every frame. `VUDU_PRESENT_BACKEND=software` disables GPU present.
+        fn init_gpu_present(&mut self) {
+            self.gpu = None;
+            // Sync to the real client size first: the window manager may have
+            // clamped the initial window (for example to the work area).
+            self.sync_target_size();
+            let width = self.out_width;
+            let height = self.out_height;
+            match gpu_present_preference() {
+                GpuPresentPreference::Software => {}
+                GpuPresentPreference::D3d11 => {
+                    match D3d11Presenter::new(self.hwnd, width, height) {
+                        Some(presenter) => {
+                            self.gpu = Some(Win32GpuPresenter::D3d11(presenter))
+                        }
+                        None => eprintln!(
+                            "vudu_platform: D3D11 present unavailable; using software present"
+                        ),
+                    }
+                }
+                GpuPresentPreference::Vulkan => {
+                    match VulkanPresenter::new_win32(self.hwnd, width, height) {
+                        Some(presenter) => {
+                            self.gpu = Some(Win32GpuPresenter::Vulkan(presenter))
+                        }
+                        None => eprintln!(
+                            "vudu_platform: Vulkan present unavailable; using software present"
+                        ),
+                    }
+                }
+                GpuPresentPreference::Auto => {
+                    if let Some(presenter) = D3d11Presenter::new(self.hwnd, width, height) {
+                        self.gpu = Some(Win32GpuPresenter::D3d11(presenter));
+                        return;
+                    }
+                    if let Some(presenter) = VulkanPresenter::new_win32(self.hwnd, width, height) {
+                        self.gpu = Some(Win32GpuPresenter::Vulkan(presenter));
+                        return;
+                    }
+                    eprintln!(
+                        "vudu_platform: hardware present unavailable (D3D11/Vulkan); using software present"
+                    );
+                }
             }
         }
 
@@ -1417,7 +1502,19 @@ mod imp {
             self.last_present_layout = None;
         }
 
+        pub fn set_present_profiling(&mut self, enabled: bool) {
+            self.present_profiling = enabled;
+            if !enabled {
+                self.present_profile = PresentProfile::default();
+            }
+        }
+
+        pub fn take_present_profile(&mut self) -> PresentProfile {
+            std::mem::take(&mut self.present_profile)
+        }
+
         pub fn present_argb(&mut self, pixels: &[u32], width: usize, height: usize) {
+            let profile_start = self.present_profiling.then(Instant::now);
             if !self.state.open {
                 return;
             }
@@ -1431,36 +1528,75 @@ mod imp {
             if pixels.len() < src_len {
                 return;
             }
+            let out_width = self.out_width;
+            let out_height = self.out_height;
             // Full-target identity presentation (the common uncapped path: the
             // renderer framebuffer is 1:1 with the client target): hand the
-            // source pixels straight to GDI and skip the scaled_buf copy. At
-            // 120/240 FPS a full-frame copy is a significant part of the frame
-            // budget on software presentation.
-            if width == self.out_width && height == self.out_height {
+            // source pixels straight to the GPU presenter (or GDI fallback) and
+            // skip the scaled_buf copy.
+            if width == out_width && height == out_height {
+                let mut gpu_result = None;
+                if let Some(gpu) = self.gpu.as_mut() {
+                    gpu_result = Some(gpu.present(pixels, out_width, out_height));
+                }
+                match gpu_result {
+                    Some(GpuPresentResult::Presented) => {
+                        if let Some(start) = profile_start {
+                            let elapsed = profile_elapsed_ns(start);
+                            self.present_profile = PresentProfile {
+                                total_ns: elapsed,
+                                compose_ns: 0,
+                                blit_ns: elapsed,
+                                path: PresentPath::Identity,
+                            };
+                        }
+                        return;
+                    }
+                    Some(GpuPresentResult::Failed) => {
+                        self.gpu = None;
+                        eprintln!(
+                            "vudu_platform: GPU present failed; falling back to software present"
+                        );
+                    }
+                    Some(GpuPresentResult::Fallback) | None => {}
+                }
+                let blit_start = self.present_profiling.then(Instant::now);
                 unsafe {
                     StretchDIBits(
                         self.hdc,
                         0,
                         0,
-                        self.out_width as i32,
-                        self.out_height as i32,
+                        out_width as i32,
+                        out_height as i32,
                         0,
                         0,
-                        self.out_width as i32,
-                        self.out_height as i32,
+                        out_width as i32,
+                        out_height as i32,
                         pixels.as_ptr() as *const c_void,
                         &self.bmi,
                         DIB_RGB_COLORS,
                         SRCCOPY,
                     );
                 }
+                if let Some(start) = profile_start {
+                    let now = Instant::now();
+                    self.present_profile = PresentProfile {
+                        total_ns: profile_elapsed_ns(start),
+                        compose_ns: 0,
+                        blit_ns: blit_start
+                            .map(|b| now.saturating_duration_since(b).as_nanos().min(u64::MAX as u128) as u64)
+                            .unwrap_or(0),
+                        path: PresentPath::Identity,
+                    };
+                }
                 return;
             }
+            let compose_start = self.present_profiling.then(Instant::now);
             let layout = (
                 width,
                 height,
-                self.out_width,
-                self.out_height,
+                out_width,
+                out_height,
                 self.present_fit,
             );
             if self.last_present_layout != Some(layout) {
@@ -1470,8 +1606,8 @@ mod imp {
             let legacy_fast_path = self.present_fit == PresentFit::Fill
                 && width == self.scaler.src_width()
                 && height == self.scaler.src_height()
-                && self.out_width == self.scaler.out_width()
-                && self.out_height == self.scaler.out_height();
+                && out_width == self.scaler.out_width()
+                && out_height == self.scaler.out_height();
             if legacy_fast_path {
                 if !self.scaler.scale_argb(pixels, &mut self.scaled_buf) {
                     return;
@@ -1481,34 +1617,78 @@ mod imp {
                 width,
                 height,
                 &mut self.scaled_buf,
-                self.out_width,
-                self.out_height,
+                out_width,
+                out_height,
                 self.present_fit,
             ) {
                 return;
             }
+            let compose_ns = compose_start.map(profile_elapsed_ns).unwrap_or(0);
+            let mut gpu_result = None;
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu_result = Some(gpu.present(&self.scaled_buf, out_width, out_height));
+            }
+            match gpu_result {
+                Some(GpuPresentResult::Presented) => {
+                    if let Some(start) = profile_start {
+                        let now = Instant::now();
+                        let elapsed = now
+                            .saturating_duration_since(compose_start.unwrap_or(start))
+                            .as_nanos()
+                            .min(u64::MAX as u128) as u64;
+                        self.present_profile = PresentProfile {
+                            total_ns: profile_elapsed_ns(start),
+                            compose_ns,
+                            blit_ns: elapsed.saturating_sub(compose_ns),
+                            path: PresentPath::Compose,
+                        };
+                    }
+                    return;
+                }
+                Some(GpuPresentResult::Failed) => {
+                    self.gpu = None;
+                    eprintln!(
+                        "vudu_platform: GPU present failed; falling back to software present"
+                    );
+                }
+                Some(GpuPresentResult::Fallback) | None => {}
+            }
+            let blit_start = self.present_profiling.then(Instant::now);
             unsafe {
                 StretchDIBits(
                     self.hdc,
                     0,
                     0,
-                    self.out_width as i32,
-                    self.out_height as i32,
+                    out_width as i32,
+                    out_height as i32,
                     0,
                     0,
-                    self.out_width as i32,
-                    self.out_height as i32,
+                    out_width as i32,
+                    out_height as i32,
                     self.scaled_buf.as_ptr() as *const c_void,
                     &self.bmi,
                     DIB_RGB_COLORS,
                     SRCCOPY,
                 );
             }
+            if let Some(start) = profile_start {
+                let now = Instant::now();
+                self.present_profile = PresentProfile {
+                    total_ns: profile_elapsed_ns(start),
+                    compose_ns,
+                    blit_ns: blit_start
+                        .map(|b| now.saturating_duration_since(b).as_nanos().min(u64::MAX as u128) as u64)
+                        .unwrap_or(0),
+                    path: PresentPath::Compose,
+                };
+            }
         }
     }
 
     impl Drop for Win32Window {
         fn drop(&mut self) {
+            // Release the swap chain while the HWND/HDC are still alive.
+            self.gpu = None;
             unsafe {
                 if self.state.mouse_captured {
                     self.state.apply_capture(false);

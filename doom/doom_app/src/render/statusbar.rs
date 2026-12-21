@@ -1,5 +1,8 @@
+use std::cell::RefCell;
+
+use crate::render::textures::{clip_patch_post_length, next_patch_post_top};
 use crate::render::{
-    ContentRect, Framebuffer, BLACK_PIXEL, VIRTUAL_VIEW_HEIGHT,
+    ContentRect, Framebuffer, BLACK_PIXEL, VIRTUAL_VIEW_HEIGHT, VIRTUAL_WIDTH,
 };
 use doom_sim::player::PlayerBody;
 use doom_sim::rng::RNDTABLE;
@@ -35,6 +38,10 @@ pub struct StatusBar {
     /// Doom 1). `None` falls back to opaque black in the wings.
     backdrop: Option<[u8; 4096]>,
     sbar: Vec<u8>,
+    /// True when `sbar` is a standard opaque `320x32` patch covering every
+    /// pixel of the centered statusbar band, allowing the backdrop fill under
+    /// it to be skipped without changing output pixels.
+    sbar_opaque_full: bool,
     armsbg: Vec<u8>,
     tallnum: [Vec<u8>; 10],
     shortnum: [Vec<u8>; 10],
@@ -52,6 +59,47 @@ pub struct StatusBar {
     priority: i32,
     /// Isolated `M_Random()` index (`st_stuff.c:992`) — never touches `P_Random()`.
     m_rnd_index: u8,
+    /// Cached static statusbar band (backdrop wings + STBAR + arms panel).
+    /// Dynamic widgets (digits, face, keys, owned weapons) are redrawn each
+    /// frame after restoring this base. Keyed by layout and active palette.
+    base_cache: RefCell<Option<StatusBarBaseCache>>,
+    /// Fully composited statusbar band keyed by all draw-visible player
+    /// state. When only interpolation frames advance between sim tics the
+    /// pixels are identical, so a single band copy replaces all widget blits.
+    frame_cache: RefCell<Option<StatusBarFrameCache>>,
+}
+
+struct StatusBarBaseCache {
+    width: usize,
+    height: usize,
+    top: usize,
+    band_height: usize,
+    content: ContentRect,
+    palette: [u32; 256],
+    pixels: Vec<u32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StatusBarKey {
+    ready_weapon: usize,
+    face_index: usize,
+    health: i32,
+    armorpoints: i32,
+    owned: [bool; 9],
+    ammo: [i32; 4],
+    max_ammo: [i32; 4],
+    cards: [bool; 6],
+}
+
+struct StatusBarFrameCache {
+    width: usize,
+    height: usize,
+    top: usize,
+    band_height: usize,
+    content: ContentRect,
+    palette: [u32; 256],
+    key: StatusBarKey,
+    pixels: Vec<u32>,
 }
 
 impl StatusBar {
@@ -84,9 +132,12 @@ impl StatusBar {
         faces.push(load(&mut get_lump, "STFGOD0"));
         faces.push(load(&mut get_lump, "STFDEAD0"));
 
+        let sbar = load(&mut get_lump, "STBAR");
+        let sbar_opaque_full = patch_covers_rect_opaque(&sbar, VIRTUAL_WIDTH, 32);
         Self {
             backdrop: None,
-            sbar: load(&mut get_lump, "STBAR"),
+            sbar,
+            sbar_opaque_full,
             armsbg: load(&mut get_lump, "STARMS"),
             tallnum,
             shortnum,
@@ -102,6 +153,8 @@ impl StatusBar {
             last_attack_down: -1,
             priority: 0,
             m_rnd_index: 0,
+            base_cache: RefCell::new(None),
+            frame_cache: RefCell::new(None),
         }
     }
 
@@ -109,6 +162,8 @@ impl StatusBar {
     /// (`ViewBorder` receives the same flat from `main.rs`).
     pub fn set_backdrop(&mut self, backdrop: Option<[u8; 4096]>) {
         self.backdrop = backdrop;
+        self.base_cache.get_mut().take();
+        self.frame_cache.get_mut().take();
     }
 
     /// Vanilla `ST_Start` / `ST_initData` (`st_stuff.c:1249-1278`): reset face state on level start.
@@ -275,15 +330,110 @@ impl StatusBar {
             width: fb.width,
             height: sb_bottom.saturating_sub(sb_top),
         };
-        if let Some(flat) = &self.backdrop {
-            fb.fill_flat_64_virtual_grid(pal_u32, flat, &layout, band);
+        // When STBAR opaquely covers the full centered content band, only the
+        // widescreen wings actually need the backdrop fill; the centered
+        // pixels are overwritten by the patch below.
+        let skip_content = if self.sbar_opaque_full && band.height > 0 {
+            let x0 = layout.content.x.clamp(0, fb.width);
+            let x1 = layout.content.right().clamp(0, fb.width);
+            let y0 = sb_top.max(layout.statusbar_top());
+            let y1 = sb_bottom.min(layout.statusbar_bottom());
+            (x0 < x1 && y0 < y1).then_some(ContentRect {
+                x: x0,
+                y: y0,
+                width: x1 - x0,
+                height: y1 - y0,
+            })
         } else {
-            fb.fill_rect_u32(band, BLACK_PIXEL);
+            None
+        };
+        let band_height = sb_bottom.saturating_sub(sb_top);
+        let key = StatusBarKey {
+            ready_weapon: body.weapons.ready_weapon,
+            face_index: self.face_index,
+            health: body.health,
+            armorpoints: body.armorpoints,
+            owned: body.weapons.owned,
+            ammo: body.weapons.ammo,
+            max_ammo: body.weapons.max_ammo,
+            cards: body.cards,
+        };
+        if band_height > 0 {
+            let cache = self.frame_cache.borrow();
+            if let Some(cached) = cache.as_ref() {
+                if cached.width == fb.width
+                    && cached.height == fb.height
+                    && cached.top == sb_top
+                    && cached.band_height == band_height
+                    && cached.content == layout.content
+                    && cached.palette == *pal_u32
+                    && cached.key == key
+                {
+                    for y in 0..band_height {
+                        let dst = (sb_top + y) * fb.width;
+                        let src = y * fb.width;
+                        fb.pixels[dst..dst + fb.width]
+                            .copy_from_slice(&cached.pixels[src..src + fb.width]);
+                    }
+                    return;
+                }
+            }
         }
+        let mut base_cached = false;
+        if band_height > 0 {
+            let cache = self.base_cache.borrow();
+            if let Some(cached) = cache.as_ref() {
+                if cached.width == fb.width
+                    && cached.height == fb.height
+                    && cached.top == sb_top
+                    && cached.band_height == band_height
+                    && cached.content == layout.content
+                    && cached.palette == *pal_u32
+                {
+                    for y in 0..band_height {
+                        let dst = (sb_top + y) * fb.width;
+                        let src = y * fb.width;
+                        fb.pixels[dst..dst + fb.width]
+                            .copy_from_slice(&cached.pixels[src..src + fb.width]);
+                    }
+                    base_cached = true;
+                }
+            }
+        }
+        if !base_cached {
+            if let Some(flat) = &self.backdrop {
+                if let Some(skip) = skip_content {
+                    fb.fill_flat_64_virtual_grid_skip(pal_u32, flat, &layout, band, skip);
+                } else {
+                    fb.fill_flat_64_virtual_grid(pal_u32, flat, &layout, band);
+                }
+            } else if let Some(skip) = skip_content {
+                fb.fill_rect_u32_skip(band, skip, BLACK_PIXEL);
+            } else {
+                fb.fill_rect_u32(band, BLACK_PIXEL);
+            }
 
-        // Background bar & arms panel
-        fb.draw_patch(pal_u32, 0, VIRTUAL_VIEW_HEIGHT as i32, &self.sbar);
-        fb.draw_patch(pal_u32, 104, 168, &self.armsbg);
+            // Background bar & arms panel
+            fb.draw_patch(pal_u32, 0, VIRTUAL_VIEW_HEIGHT as i32, &self.sbar);
+            fb.draw_patch(pal_u32, 104, 168, &self.armsbg);
+
+            if band_height > 0 {
+                let mut base = Vec::with_capacity(fb.width * band_height);
+                for y in 0..band_height {
+                    let src = (sb_top + y) * fb.width;
+                    base.extend_from_slice(&fb.pixels[src..src + fb.width]);
+                }
+                *self.base_cache.borrow_mut() = Some(StatusBarBaseCache {
+                    width: fb.width,
+                    height: fb.height,
+                    top: sb_top,
+                    band_height,
+                    content: layout.content,
+                    palette: *pal_u32,
+                    pixels: base,
+                });
+            }
+        }
 
         // Ready weapon ammo (right-aligned at x=44, y=171)
         let ammo_type = WeaponState::weapon_ammo_type(body.weapons.ready_weapon);
@@ -337,6 +487,46 @@ impl StatusBar {
                 false,
             );
         }
+
+        if band_height > 0 {
+            let frame_len = fb.width * band_height;
+            let mut cache = self.frame_cache.borrow_mut();
+            let reuse = cache
+                .as_ref()
+                .is_some_and(|cached| cached.pixels.len() == frame_len);
+            if reuse {
+                let cached = cache.as_mut().expect("checked above");
+                for y in 0..band_height {
+                    let src = (sb_top + y) * fb.width;
+                    let dst = y * fb.width;
+                    cached.pixels[dst..dst + fb.width]
+                        .copy_from_slice(&fb.pixels[src..src + fb.width]);
+                }
+                cached.width = fb.width;
+                cached.height = fb.height;
+                cached.top = sb_top;
+                cached.band_height = band_height;
+                cached.content = layout.content;
+                cached.palette = *pal_u32;
+                cached.key = key;
+            } else {
+                let mut frame = Vec::with_capacity(frame_len);
+                for y in 0..band_height {
+                    let src = (sb_top + y) * fb.width;
+                    frame.extend_from_slice(&fb.pixels[src..src + fb.width]);
+                }
+                *cache = Some(StatusBarFrameCache {
+                    width: fb.width,
+                    height: fb.height,
+                    top: sb_top,
+                    band_height,
+                    content: layout.content,
+                    palette: *pal_u32,
+                    key,
+                    pixels: frame,
+                });
+            }
+        }
     }
 
     fn draw_num(
@@ -376,6 +566,72 @@ impl StatusBar {
             fb.draw_patch(pal_u32, x - 8, y, &self.tallminus);
         }
     }
+}
+
+/// Returns true when `patch` has the expected `width x height` dimensions and
+/// every virtual pixel is covered by an opaque post (no transparent gaps).
+fn patch_covers_rect_opaque(patch: &[u8], width: usize, height: usize) -> bool {
+    if height > 64 || patch.len() < 8 {
+        return false;
+    }
+    let pw = i16::from_le_bytes([patch[0], patch[1]]) as i32;
+    let ph = i16::from_le_bytes([patch[2], patch[3]]) as i32;
+    let left_offset = i16::from_le_bytes([patch[4], patch[5]]) as i32;
+    let top_offset = i16::from_le_bytes([patch[6], patch[7]]) as i32;
+    if pw != width as i32 || ph != height as i32 || left_offset != 0 || top_offset != 0 {
+        return false;
+    }
+    let table_end = 8usize.saturating_add(width.saturating_mul(4));
+    if patch.len() < table_end {
+        return false;
+    }
+    for col in 0..width {
+        let ofs_pos = 8 + col * 4;
+        let mut pos = u32::from_le_bytes([
+            patch[ofs_pos],
+            patch[ofs_pos + 1],
+            patch[ofs_pos + 2],
+            patch[ofs_pos + 3],
+        ]) as usize;
+        let mut covered = 0u64;
+        let mut prev_top = -1i32;
+        while pos < patch.len() {
+            let topdelta = patch[pos];
+            if topdelta == 0xff {
+                break;
+            }
+            if pos + 3 >= patch.len() {
+                return false;
+            }
+            let raw_length = patch[pos + 1] as usize;
+            let data_start = pos + 3;
+            if data_start + raw_length + 1 > patch.len() {
+                return false;
+            }
+            let abs_top = next_patch_post_top(&mut prev_top, topdelta);
+            let length = clip_patch_post_length(height as i32, abs_top, raw_length);
+            if length > 0 && abs_top >= 0 && (abs_top as usize) < height {
+                let end = (abs_top as usize + length).min(height);
+                let count = end - abs_top as usize;
+                let mask = if count >= 64 {
+                    u64::MAX
+                } else {
+                    ((1u64 << count) - 1) << (abs_top as usize)
+                };
+                covered |= mask;
+            }
+            pos = data_start + raw_length + 1;
+        }
+        let full = if height >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << height) - 1
+        };
+        if covered != full {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -662,5 +918,31 @@ mod tests {
         sbar.tick(&body);
         assert_eq!(sbar.priority, 7);
         assert_ne!(sbar.face_index % ST_FACESTRIDE, ST_OUCHOFFSET);
+    }
+
+    #[test]
+    fn opaque_sbar_detection_requires_full_320x32_coverage() {
+        use crate::render::test_solid_patch;
+        let solid = test_solid_patch(320, 32, 0, 0, 5);
+        assert!(patch_covers_rect_opaque(&solid, VIRTUAL_WIDTH, 32));
+        assert!(!patch_covers_rect_opaque(&solid, VIRTUAL_WIDTH, 31));
+        let narrow = test_solid_patch(319, 32, 0, 0, 5);
+        assert!(!patch_covers_rect_opaque(&narrow, VIRTUAL_WIDTH, 32));
+        // One column missing its lower half must fail opaque coverage.
+        let mut gap = vec![0u8; 8 + 320 * 4];
+        gap[0..2].copy_from_slice(&320i16.to_le_bytes());
+        gap[2..4].copy_from_slice(&32i16.to_le_bytes());
+        for col in 0..320usize {
+            let ofs = gap.len() as u32;
+            gap[8 + col * 4..8 + col * 4 + 4].copy_from_slice(&ofs.to_le_bytes());
+            let len = if col == 123 { 16usize } else { 32usize };
+            gap.push(0);
+            gap.push(len as u8);
+            gap.push(0);
+            gap.extend(std::iter::repeat(5u8).take(len));
+            gap.push(0);
+            gap.push(0xff);
+        }
+        assert!(!patch_covers_rect_opaque(&gap, VIRTUAL_WIDTH, 32));
     }
 }
