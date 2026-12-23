@@ -1011,6 +1011,14 @@ pub fn cross_special_line_mobj(
     use crate::info::MobjType;
     use crate::things::TargetRef;
 
+    // Vanilla `P_CrossSpecialLine` (`doom_og/p_spec.c:503`) only skips the
+    // player line triggers when `!thing->player`. A voodoo doll is an
+    // `MT_PLAYER` whose `player` pointer still points at its owner, so it
+    // takes the full player path (e.g. walkover special 2 opens doors).
+    if level.things[mobj_idx].is_voodoo_doll {
+        return cross_special_line_impl(level, body, Some(mobj_idx), line_idx, old_side, rng);
+    }
+
     match level.things[mobj_idx].mobj_type {
         MobjType::MT_ROCKET
         | MobjType::MT_PLASMA
@@ -1059,6 +1067,19 @@ pub fn cross_special_line_mobj(
 pub fn cross_special_line(
     level: &mut Level,
     body: &mut PlayerBody,
+    line_idx: usize,
+    old_side: usize,
+    rng: &mut DoomRng,
+) -> bool {
+    cross_special_line_impl(level, body, None, line_idx, old_side, rng)
+}
+
+/// Shared player `P_CrossSpecialLine` path for the live player body
+/// (`actor_mobj == None`) or a player-owned voodoo-doll mobj (`Some(idx)`).
+fn cross_special_line_impl(
+    level: &mut Level,
+    body: &mut PlayerBody,
+    actor_mobj: Option<usize>,
     line_idx: usize,
     old_side: usize,
     rng: &mut DoomRng,
@@ -1160,7 +1181,18 @@ pub fn cross_special_line(
             level.lines[line_idx].special = 0;
         }
         39 => {
-            if ev_teleport(level, body, line_idx, old_side, rng) {
+            let ok = match actor_mobj {
+                Some(idx) => ev_teleport_actor(
+                    level,
+                    body,
+                    crate::things::TargetRef::Mobj(idx),
+                    line_idx,
+                    old_side,
+                    rng,
+                ),
+                None => ev_teleport(level, body, line_idx, old_side, rng),
+            };
+            if ok {
                 level.lines[line_idx].special = 0;
                 return true;
             }
@@ -1290,7 +1322,18 @@ pub fn cross_special_line(
             ev_do_floor(level, line_idx, FloorType::RaiseToTexture);
         }
         97 => {
-            if ev_teleport(level, body, line_idx, old_side, rng) {
+            let ok = match actor_mobj {
+                Some(idx) => ev_teleport_actor(
+                    level,
+                    body,
+                    crate::things::TargetRef::Mobj(idx),
+                    line_idx,
+                    old_side,
+                    rng,
+                ),
+                None => ev_teleport(level, body, line_idx, old_side, rng),
+            };
+            if ok {
                 return true;
             }
         }

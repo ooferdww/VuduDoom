@@ -1,5 +1,6 @@
 mod cheats;
 mod config;
+mod deh_io;
 mod demo_io;
 mod input;
 mod profile;
@@ -19,10 +20,11 @@ use std::time::Instant;
 
 use doom_sim::compat::{CompatFlags, CompatLevel};
 use doom_sim::demo::{
-    DemoHeader, DemoRecorder, TicCmd, VanillaDemo, DEFAULT_MAX_DEMO_SIZE, DEMO_HEADER_SIZE,
-    VANILLA_V19_DEMO_VERSION,
+    DemoHeader, DemoOverrunConfig, DemoRecorder, TicCmd, VanillaDemo, DEFAULT_MAX_DEMO_SIZE,
+    DEMO_HEADER_SIZE, VANILLA_V19_DEMO_VERSION,
 };
 use doom_sim::fixed::Fixed;
+use doom_sim::game_tables::GameTables;
 use doom_sim::intermission::{
     needs_commercial_finale, ExitKind, Finale, GameAction, GameMode, GameState, Intermission,
 };
@@ -118,11 +120,14 @@ fn load_level_and_player(
     prev_usedown: bool,
     prev_attackdown: bool,
     compat: CompatFlags,
+    overrun: DemoOverrunConfig,
+    game_tables: &GameTables,
     rng: &mut DoomRng,
 ) -> (MapLumps, Level, PlayerBody) {
     load_level_and_player_net(
         stack, mode, episode, map, map_name, skill, nomonsters, fast, respawn,
-        prev_usedown, prev_attackdown, compat, rng, NetGameConfig::default(),
+        prev_usedown, prev_attackdown, compat, overrun, game_tables, rng,
+        NetGameConfig::default(),
     )
 }
 
@@ -140,17 +145,30 @@ fn load_level_and_player_net(
     prev_usedown: bool,
     prev_attackdown: bool,
     compat: CompatFlags,
+    overrun: DemoOverrunConfig,
+    game_tables: &GameTables,
     rng: &mut DoomRng,
     net: NetGameConfig,
 ) -> (MapLumps, Level, PlayerBody) {
-    let lumps = MapLumps::load(stack, map_name).unwrap_or_else(|| {
-        eprintln!("Failed to load map lumps for {}", map_name);
-        process::exit(1);
-    });
-    let mut level = Level::from_map_lumps_with_netgame(&lumps, skill, nomonsters, net, compat, rng).unwrap_or_else(|| {
+    let lumps = MapLumps::load_with_options(stack, map_name, overrun.reject_emulate)
+        .unwrap_or_else(|| {
+            eprintln!("Failed to load map lumps for {}", map_name);
+            process::exit(1);
+        });
+    let mut level = Level::from_map_lumps_with_netgame_tables(
+        &lumps,
+        skill,
+        nomonsters,
+        net,
+        compat,
+        game_tables.clone(),
+        rng,
+    )
+    .unwrap_or_else(|| {
         eprintln!("Failed to construct runtime Level for {}", map_name);
         process::exit(1);
     });
+    level.apply_overrun_config(overrun);
     level.episode = episode;
     level.map = map;
     level.is_commercial = mode == GameMode::Commercial;
@@ -166,14 +184,28 @@ fn load_level_and_player_net(
             let ss_idx = level.point_in_subsector(sx, sy);
             let sec_idx = level.subsectors.get(ss_idx).map(|s| s.sector).unwrap_or(0);
             let sec = &level.sectors[sec_idx];
-            PlayerBody::spawn(sx, sy, sec.floor_height, sec.ceiling_height, sangle)
+            PlayerBody::spawn_with_tables(
+                &level.tables,
+                sx,
+                sy,
+                sec.floor_height,
+                sec.ceiling_height,
+                sangle,
+            )
         })
     } else {
         let (sx, sy, sangle) = find_player_start(&lumps, console_idx as i16 + 1);
         let ss_idx = level.point_in_subsector(sx, sy);
         let sec_idx = level.subsectors.get(ss_idx).map(|s| s.sector).unwrap_or(0);
         let sec = &level.sectors[sec_idx];
-        PlayerBody::spawn(sx, sy, sec.floor_height, sec.ceiling_height, sangle)
+        PlayerBody::spawn_with_tables(
+            &level.tables,
+            sx,
+            sy,
+            sec.floor_height,
+            sec.ceiling_height,
+            sangle,
+        )
     };
     body.player_index = console_idx;
     level.set_player_block_position(body.x, body.y);
@@ -182,13 +214,49 @@ fn load_level_and_player_net(
     (lumps, level, body)
 }
 
+/// Vanilla `P_SpawnPlayer` (`doom_og/p_mobj.c:660`) sets `mobj->health = p->health`
+/// for every player start it spawns. `Level::from_map_lumps_*` creates voodoo-doll
+/// and coop mirror `MT_PLAYER` mobjs with `mobjinfo[MT_PLAYER].spawnhealth`, so after
+/// carrying a live player's health across a level transition we must re-apply the
+/// carried health to those spawned player mobjs.
+fn assign_player_start_health(level: &mut Level, body: &PlayerBody) {
+    let mut healths = [0i32; doom_sim::player::MAXPLAYERS];
+    for i in 0..doom_sim::player::MAXPLAYERS {
+        healths[i] = doom_sim::player::pbody(level, body, i).health;
+    }
+    for idx in 0..level.things.len() {
+        if level.things[idx].mobj_type != doom_sim::info::MobjType::MT_PLAYER {
+            continue;
+        }
+        let owner = if level.things[idx].is_voodoo_doll {
+            let kind = level.things[idx].spawnpoint.kind;
+            if (1..=4).contains(&kind) {
+                Some((kind - 1) as usize)
+            } else {
+                None
+            }
+        } else {
+            level.player_mobj.iter().position(|m| *m == Some(idx))
+        };
+        if let Some(pi) = owner {
+            if pi < doom_sim::player::MAXPLAYERS && level.playeringame[pi] {
+                level.things[idx].health = healths[pi];
+            }
+        }
+    }
+}
+
 fn usage() -> ! {
     eprintln!("Usage:");
-    eprintln!("  doom_app <wad_path> -cl <complevel> [-warp <map> | -ep <ep> | -episode <ep> -warp <map> | -warp <ep> <map>] [-skill <1-5>] [-nomonsters] [-fast] [-respawn] [-loadgame <0-5>] [-record <name> [-maxdemo <KB>]] [-file <pwad...>] [-config <path>]");
+    eprintln!("  doom_app <wad_path> -cl <complevel> [-deh <path>]... [-nodeh] [-nocheats] [-warp <map> | -ep <ep> | -episode <ep> -warp <map> | -warp <ep> <map>] [-skill <1-5>] [-nomonsters] [-fast] [-respawn] [-loadgame <0-5>] [-record <name> [-maxdemo <KB>]] [-file <pwad...>] [-config <path>]");
     eprintln!("    -record is single-player only; documented recording/playback complevels are -cl 2, 3, 4 (DSDA -complevel N).");
-    eprintln!("    -record writes <name>.lmp in the current directory; replay with the same -cl (.lmp files do not store compat).");
-    eprintln!("  doom_app <wad_path> -cl <complevel> -playdemo <demo_lmp_or_lump> [-skiptic <tic>] [-file <pwad...>] [-config <path>]");
-    eprintln!("  doom_app <wad_path> -cl <complevel> -tel_check -tel_demo <dir_or_lmp> [-tel_csv <dir_or_csv>] [-file <pwad...>] [-trace-rng <tic|s:e>] [-trace-sim <tic|s:e>]");
+    eprintln!("    -record writes <name>.lmp in the current directory; .lmp files store no compat/DeH metadata, so playback requires the same -cl and DeH stack/order.");
+    eprintln!("    -deh <path> loads a .deh/.bex file (repeatable); load order: IWAD DEHACKED lumps, PWAD DEHACKED lumps, -deh files.");
+    eprintln!("    -nodeh skips WAD DEHACKED lumps (explicit -deh files still load); -nocheats ignores DeH Cheat 0 blocks.");
+    eprintln!("    .deh/.bex paths are rejected under -file; pass them with -deh instead.");
+    eprintln!("    Native v2 saves validate the DeH stack identity; load with the same -deh/WAD DeHACKED order, or a DeH mismatch is refused visibly.");
+    eprintln!("  doom_app <wad_path> -cl <complevel> -playdemo <demo_lmp_or_lump> [-skiptic <tic>] [-deh <path>]... [-nodeh] [-nocheats] [-file <pwad...>] [-config <path>]");
+    eprintln!("  doom_app <wad_path> -cl <complevel> -tel_check -tel_demo <dir_or_lmp> [-tel_csv <dir_or_csv>] [-deh <path>]... [-nodeh] [-nocheats] [-file <pwad...>] [-trace-rng <tic|s:e>] [-trace-sim <tic|s:e>]");
     process::exit(2);
 }
 
@@ -403,6 +471,45 @@ fn load_wad_stack(iwad_path: &str, pwad_paths: &[String]) -> WadStack {
     stack
 }
 
+fn load_deh_or_exit(
+    stack: &WadStack,
+    deh_files: &[String],
+    nodeh: bool,
+    nocheats: bool,
+    compat_level: CompatLevel,
+) -> deh_io::DehLoadResult {
+    let result = deh_io::load_deh(
+        stack,
+        &deh_io::DehLoadOptions {
+            deh_files,
+            load_wad_lumps: !nodeh,
+            apply_cheats: !nocheats,
+            compat_level,
+        },
+    )
+    .unwrap_or_else(|message| {
+        eprintln!("Failed to load DeH/BEX: {}", message);
+        process::exit(1);
+    });
+    for diagnostic in &result.state.diagnostics {
+        let severity = match diagnostic.severity {
+            doom_sim::deh::DehDiagnosticSeverity::Warning => "warning",
+            doom_sim::deh::DehDiagnosticSeverity::Error => "error",
+        };
+        eprintln!(
+            "DeH {} [{}:{}]: {}",
+            severity, diagnostic.source_id, diagnostic.line, diagnostic.message
+        );
+    }
+    if result.state.is_active() {
+        println!(
+            "DeH active: {} source(s), fingerprint {:016x}",
+            result.state.sources_processed, result.state.fingerprint
+        );
+    }
+    result
+}
+
 fn open_app_window(
     title: &str,
     window_width: usize,
@@ -440,9 +547,9 @@ fn presentation_framebuffer_size(target: (usize, usize)) -> (usize, usize) {
 }
 
 /// Presentation classification for the current game state/layer. Gameplay is
-/// widescreen full-target 3D; automap is a centered 4:3 map with the special
-/// full-width statusbar row; title/intermission/finale are 4:3 screens. Menus
-/// and HUD messages are 4:3 overlays that never clear or resize the background.
+/// widescreen full-target 3D; automap is a full-width map above the full-width
+/// statusbar row; title/intermission/finale are 4:3 screens. Menus and HUD
+/// messages are 4:3 overlays that never clear or resize the background.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScreenClass {
     Gameplay3d,
@@ -764,6 +871,7 @@ fn run_screen_wipe(
 fn run_interactive_map(
     stack: &WadStack,
     iwad_path: &str,
+    deh: &deh_io::DehLoadResult,
     start: StartParams,
     cli_nomonsters: bool,
     cli_fast: bool,
@@ -838,6 +946,10 @@ fn run_interactive_map(
         .map(|d| d.header.respawn)
         .unwrap_or(cli_respawn);
     let mut map_name = format_map_name(mode, episode, current_map);
+    let demo_overrun = playdemo
+        .as_ref()
+        .map(|d| d.overrun)
+        .unwrap_or_default();
     let mut rng = DoomRng::new();
     let (lumps, mut level, mut body) = load_level_and_player(
         stack,
@@ -852,6 +964,8 @@ fn run_interactive_map(
         demo_playback,
         demo_playback,
         compat,
+        demo_overrun,
+        &deh.tables,
         &mut rng,
     );
     if start.deathmatch != 0 {
@@ -912,18 +1026,18 @@ fn run_interactive_map(
     sbar.set_backdrop(backdrop_flat);
     sbar.start(&body);
     let mut hud = render::hud::HudMessenger::load(stack);
-    hud.start(map_mission, episode, current_map);
-    let mut menu = render::menu::Menu::load(stack, mode);
+    hud.start(map_mission, episode, current_map, &deh.state);
+    let mut menu = render::menu::Menu::load_with_deh(stack, mode, &deh.state);
     menu.sync_from_config(cfg, display_area);
     pal.set_gamma(menu.usegamma);
     let view_border = render::viewport::ViewBorder::load(stack, backdrop_flat);
     let pause_patch = stack.lump_data_by_name("M_PAUSE").map(|b| b.to_vec());
     let wi_render = render::intermission::IntermissionRenderer::load(stack);
-    let fin_render = render::finale::FinaleRenderer::load(stack);
+    let fin_render = render::finale::FinaleRenderer::load_with_deh(stack, &deh.state);
     let mut wipe = render::wipe::ScreenWipe::new();
     let mut turn_carry = input::TurnCarry::new();
     let mut mouse_fwd_accum: f64 = 0.0;
-    let mut atlas = render::textures::TextureAtlas::load(stack);
+    let mut atlas = render::textures::TextureAtlas::load_with_tables(stack, &level.tables);
     let mut rmap = render::viewport::RenderMap::build(
         &lumps,
         stack,
@@ -936,7 +1050,7 @@ fn run_interactive_map(
     let mut fb = render::Framebuffer::new(fb_width, fb_height);
     let mut vp_renderer = render::viewport::ViewportRenderer::new();
     vp_renderer.reset_mapped(&mut level);
-    let mut automap = render::am_map::Automap::load(stack);
+    let mut automap = render::am_map::Automap::load_with_deh(stack, &deh.state);
     let mut rgb = vec![0u32; fb_width * fb_height];
     if let Some(p) = profile.as_mut() {
         let client = window.client_size();
@@ -966,7 +1080,13 @@ fn run_interactive_map(
     } else {
         Some(std::path::Path::new(&cfg.soundfont))
     };
-    let mut sound = sound::DoomSound::new(stack, menu.sfx_volume, menu.music_volume, sf_path);
+    let mut sound = sound::DoomSound::new(
+        stack,
+        menu.sfx_volume,
+        menu.music_volume,
+        sf_path,
+        &deh.state,
+    );
     sound.set_num_channels(menu.snd_channels as usize);
 
     let mut gamestate = if demo_playback || start.autostart {
@@ -992,7 +1112,7 @@ fn run_interactive_map(
     let mut level_time = 0i32;
     let mut paused = false;
     let mut app_tic = 0i32;
-    let mut cheat_system = cheats::CheatSystem::new();
+    let mut cheat_system = cheats::CheatSystem::from_deh(&deh.state);
     let mut deferred_warp: Option<(u8, u8, u8)> = None;
 
     // Renderer-owned interpolation snapshots (read-only mirror of sim state).
@@ -1033,6 +1153,8 @@ fn run_interactive_map(
                 false,
                 false,
                 compat,
+                demo_overrun,
+                &deh.tables,
                 &mut rng,
             );
             rmap = render::viewport::RenderMap::build(
@@ -1046,7 +1168,7 @@ fn run_interactive_map(
             level = new_level;
             body = new_body;
             sbar.start(&body);
-            hud.start(map_mission, episode, current_map);
+            hud.start(map_mission, episode, current_map, &deh.state);
             vp_renderer.reset_mapped(&mut level);
             automap.stop();
             sound.start_level(stack, mode, episode, current_map);
@@ -1119,7 +1241,7 @@ fn run_interactive_map(
             wipe_gamestate = None;
             menu.clear_menus();
             sbar.start(&body);
-            hud.start(map_mission, episode, current_map);
+            hud.start(map_mission, episode, current_map, &deh.state);
             vp_renderer.reset_mapped(&mut level);
             automap.stop();
             sound.start_level(stack, mode, episode, current_map);
@@ -1132,11 +1254,12 @@ fn run_interactive_map(
     // Failures (and silent extension refusals) leave the title/startup state
     // intact. Core/I/O failures show an error message.
     if let Some(slot) = start.loadgame {
-        match save_io::load_slot(
+        match save_io::load_slot_with_tables(
             stack,
             mode,
             slot,
             compat,
+            &deh.tables,
             nomonsters,
             fast,
             respawn,
@@ -1352,7 +1475,6 @@ fn run_interactive_map(
                         netgame: level.netgame || level.deathmatch != 0,
                         menu_active: false,
                         demo: demo_playback,
-                        deh_active: false,
                         nightmare: current_skill == 4,
                     };
                     // Vanilla `G_Responder` calls `ST_Responder` before `AM_Responder`
@@ -1365,7 +1487,7 @@ fn run_interactive_map(
                     if cheat_input_allowed {
                         if let Some(byte) = cheats::key_to_doom_byte(key) {
                             if let Some(outcome) =
-                                cheat_system.handle_key(byte, &cheat_ctx, &mut body)
+                                cheat_system.handle_key(byte, &cheat_ctx, &mut body, &level.tables)
                             {
                                 match outcome {
                                     cheats::CheatOutcome::ChangeMusic { id } => {
@@ -1398,7 +1520,7 @@ fn run_interactive_map(
                         fb.height,
                     );
                     if let Some(msg) = automap.take_message() {
-                        hud.push_message(msg, false);
+                        hud.push_message(&msg, false);
                     }
                 }
             }
@@ -1446,6 +1568,8 @@ fn run_interactive_map(
                             false,
                             false,
                             compat,
+                            demo_overrun,
+                            &deh.tables,
                             &mut rng,
                         );
                         rmap = render::viewport::RenderMap::build(
@@ -1459,7 +1583,7 @@ fn run_interactive_map(
                         level = new_level;
                         body = new_body;
                         sbar.start(&body);
-                        hud.start(map_mission, episode, current_map);
+                        hud.start(map_mission, episode, current_map, &deh.state);
                         vp_renderer.reset_mapped(&mut level);
                         automap.stop();
                         sound.start_level(stack, mode, episode, current_map);
@@ -1479,11 +1603,7 @@ fn run_interactive_map(
                     render::menu::MenuCommand::SaveGame { slot, description }
                     | render::menu::MenuCommand::QuickSave { slot, description } => {
                         if demo_playback || gamestate != GameState::Level || !usergame {
-                            menu.show_message(
-                                "you can't save if you aren't playing!\n\npress a key."
-                                    .to_string(),
-                                false,
-                            );
+                            menu.show_message(deh.state.string_text("SAVEDEAD"), false);
                         } else if level.netgame || level.deathmatch != 0 {
                             menu.show_message(
                                 "you can't save in a network game!\n\npress a key."
@@ -1502,7 +1622,7 @@ fn run_interactive_map(
                                 didsecret,
                             ) {
                                 Ok(()) => {
-                                    hud.push_message("game saved.", true);
+                                    hud.push_message(&deh.state.string_text("GGSAVED"), true);
                                     menu.set_slot_summaries(save_io::read_slot_summaries());
                                 }
                                 Err(failure) => {
@@ -1524,11 +1644,12 @@ fn run_interactive_map(
                                 false,
                             );
                         } else {
-                            match save_io::load_slot(
+                            match save_io::load_slot_with_tables(
                                 stack,
                                 mode,
                                 slot,
                                 compat,
+                                &deh.tables,
                                 nomonsters,
                                 fast,
                                 respawn,
@@ -1653,7 +1774,7 @@ fn run_interactive_map(
                 menu.set_slot_summaries(save_io::read_slot_summaries());
             }
             if let Some((msg, force)) = menu.take_hud_message() {
-                hud.push_message(msg, force);
+                hud.push_message(&msg, force);
             }
         }
         // Vanilla menu behavior audited during demo recording: while the menu
@@ -1883,6 +2004,8 @@ fn run_interactive_map(
                 true,
                 true,
                 compat,
+                demo_overrun,
+                &deh.tables,
                 &mut rng,
             );
             rmap = render::viewport::RenderMap::build(
@@ -1896,7 +2019,7 @@ fn run_interactive_map(
             level = new_level;
             body = new_body;
             sbar.start(&body);
-            hud.start(map_mission, episode, current_map);
+            hud.start(map_mission, episode, current_map, &deh.state);
             vp_renderer.reset_mapped(&mut level);
             automap.stop();
             if !skipping {
@@ -1925,7 +2048,7 @@ fn run_interactive_map(
                         finale = Some(Finale::start_doom1(
                             episode,
                             current_map,
-                            render::finale::doom1_finale_text_len(episode),
+                            render::finale::doom1_finale_text_len(episode, &deh.state),
                         ));
                         if !skipping {
                             sound.change_music(stack, sound::MusicId::Victor, true);
@@ -1941,6 +2064,7 @@ fn run_interactive_map(
                                 players_arr[i] = *doom_sim::player::pbody(&level, &body, i);
                             }
                             intermission = Some(Intermission::start_netgame(
+                                &level.tables,
                                 mode,
                                 episode,
                                 current_map,
@@ -1959,6 +2083,7 @@ fn run_interactive_map(
                             ));
                         } else {
                             intermission = Some(Intermission::start(
+                                &level.tables,
                                 mode,
                                 episode,
                                 current_map,
@@ -2011,7 +2136,12 @@ fn run_interactive_map(
                         playeringame: level.playeringame,
                         consoleplayer: level.consoleplayer,
                     };
-                    let (new_lumps, new_level, mut new_body) = load_level_and_player_net(
+                    let (prev_usedown, prev_attackdown) = if was_dead {
+                        (true, true)
+                    } else {
+                        (body.usedown, body.attackdown)
+                    };
+                    let (new_lumps, mut new_level, mut new_body) = load_level_and_player_net(
                         stack,
                         mode,
                         episode,
@@ -2021,9 +2151,11 @@ fn run_interactive_map(
                         nomonsters,
                         fast,
                         respawn,
-                        body.usedown,
-                        body.attackdown,
+                        prev_usedown,
+                        prev_attackdown,
                         compat,
+                        demo_overrun,
+                        &deh.tables,
                         &mut rng,
                         net,
                     );
@@ -2037,16 +2169,20 @@ fn run_interactive_map(
                     );
                     if !was_dead {
                         new_body.weapons = prev_weapons;
-                        new_body.weapons.setup_psprites();
+                        new_body.weapons.setup_psprites(&new_level.tables);
                         new_body.health = prev_health;
+                        // `G_DoLoadLevel` -> `P_SpawnPlayer` sets
+                        // `mobj->health = p->health` on the new level mobj.
+                        new_body.mobj_health = prev_health;
                         new_body.armorpoints = prev_armorpoints;
                         new_body.armortype = prev_armortype;
                         new_body.cheats = prev_cheats;
                     }
+                    assign_player_start_health(&mut new_level, &new_body);
                     level = new_level;
                     body = new_body;
                     sbar.start(&body);
-                    hud.start(map_mission, episode, current_map);
+                    hud.start(map_mission, episode, current_map, &deh.state);
                     vp_renderer.reset_mapped(&mut level);
                     automap.stop();
                     if !skipping {
@@ -2109,7 +2245,10 @@ fn run_interactive_map(
                 }
             })
         };
-        let speed = usize::from(key_down(cfg.key_speed));
+        let speed = usize::from(input::effective_run(
+            cfg.always_run,
+            key_down(cfg.key_speed),
+        ));
         let strafe = key_down(cfg.key_strafe) || mouse_btn_down(cfg.mouseb_strafe);
 
         let mut forward_move_i32: i32 = 0;
@@ -2291,7 +2430,7 @@ fn run_interactive_map(
                             automap.stop();
                         }
                         sbar.tick(&body);
-                        hud.tick(&mut body.message, menu.show_messages);
+                        hud.tick(&mut body.message, menu.show_messages, &deh.state);
                         level_time += 1;
                         if !demo_playback
                             && body.player_state == doom_sim::player::PlayerState::Reborn
@@ -2313,16 +2452,18 @@ fn run_interactive_map(
                                 nomonsters,
                                 fast,
                                 respawn,
-                                false,
-                                false,
+                                true,
+                                true,
                                 compat,
+                                demo_overrun,
+                                &deh.tables,
                                 &mut rng,
                                 net,
                             );
                             level = new_level;
                             body = new_body;
                             sbar.start(&body);
-                            hud.start(map_mission, episode, current_map);
+                            hud.start(map_mission, episode, current_map, &deh.state);
                             vp_renderer.reset_mapped(&mut level);
                             automap.stop();
                             sound.start_level(stack, mode, episode, current_map);
@@ -2387,7 +2528,7 @@ fn run_interactive_map(
                 GameState::Finale => {
                     if let Some(fin) = finale.as_mut() {
                         let prev_stage = fin.stage;
-                        if fin.tick(&cmd) {
+                        if fin.tick(&cmd, &level.tables) {
                             gameaction = GameAction::WorldDone;
                         } else {
                             if !skipping && prev_stage != fin.stage {
@@ -2655,9 +2796,9 @@ fn run_interactive_map(
             match screen {
                 ScreenClass::Automap => {
                     // Vanilla `D_Display`: automap replaces the 3D viewport with a
-                    // centered 4:3 map, the status bar is forced on (`ST_Drawer`
-                    // with `automapactive`), and the pause pic sits at y = 4 on
-                    // top of the automap's centered canvas.
+                    // full-width map above the status bar, the status bar is
+                    // forced on (`ST_Drawer` with `automapactive`), and the pause
+                    // pic stays centered on the 4:3 overlay canvas.
                     let phase_start = profile.as_ref().map(|p| p.phase_start());
                     automap.draw_interpolated(
                         &mut fb,
@@ -2751,6 +2892,7 @@ fn run_interactive_map(
                         &atlas,
                         screenblocks,
                         0, // Graphic Detail Low/High removed: always high detail.
+                        cfg.aniso_flats,
                         vp_stats.as_mut(),
                     );
                     if let (Some(p), Some(s)) = (profile.as_mut(), vp_stats.as_ref()) {
@@ -2810,7 +2952,14 @@ fn run_interactive_map(
                 ScreenClass::Finale => {
                     let phase_start = profile.as_ref().map(|p| p.phase_start());
                     if let Some(fin) = finale.as_ref() {
-                        fin_render.draw(&mut fb, &tables.pal_u32, fin, &atlas);
+                        fin_render.draw(
+                            &mut fb,
+                            &tables.pal_u32,
+                            fin,
+                            &atlas,
+                            &level.tables,
+                            map_mission,
+                        );
                     } else {
                         fb.clear(&tables.pal_u32, 0);
                     }
@@ -2922,11 +3071,11 @@ fn run_interactive_map(
                 }
             }
             // Gameplay flashes the whole frame (3D view, STBAR, statusbar
-            // wings). Automap is a 4:3 map screen: only `content` is tinted
-            // while side bars and statusbar wings stay at the base palette.
+            // wings). The full-width automap flashes its full map/statusbar
+            // band; on taller-than-4:3 targets the letterbox bars stay black.
             let flash_start = profile.as_ref().map(|p| p.phase_start());
             let flashed = if screen == ScreenClass::Automap {
-                tables.apply_flash_content_only(pal_idx, &fb.pixels, &mut rgb, fb.layout())
+                tables.apply_flash_automap(pal_idx, &fb.pixels, &mut rgb, fb.layout())
             } else {
                 tables.apply_flash(pal_idx, &fb.pixels, &mut rgb)
             };
@@ -3007,6 +3156,9 @@ fn main() {
     let mut compat_level: Option<CompatLevel> = None;
     let mut config_path = config::DoomConfig::default_path();
     let mut pwad_files: Vec<String> = Vec::new();
+    let mut deh_files: Vec<String> = Vec::new();
+    let mut nodeh = false;
+    let mut nocheats = false;
     let mut args: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -3033,6 +3185,20 @@ fn main() {
                     usage();
                 }
             }
+            "-deh" => {
+                if i + 1 < raw_args.len()
+                    && !raw_args[i + 1].is_empty()
+                    && !raw_args[i + 1].starts_with('-')
+                {
+                    i += 1;
+                    deh_files.push(raw_args[i].clone());
+                } else {
+                    eprintln!("-deh requires a .deh/.bex path");
+                    usage();
+                }
+            }
+            "-nodeh" => nodeh = true,
+            "-nocheats" => nocheats = true,
             "-ep" | "-episode" => {
                 let flag = if raw_args[i] == "-episode" { "-episode" } else { "-ep" };
                 if i + 1 < raw_args.len() {
@@ -3226,6 +3392,13 @@ fn main() {
             "-file" => {
                 while i + 1 < raw_args.len() && !raw_args[i + 1].starts_with('-') {
                     i += 1;
+                    if deh_io::is_deh_or_bex_path(&raw_args[i]) {
+                        eprintln!(
+                            "-file does not accept DeH/BEX patches ('{}'); use -deh <path> instead",
+                            raw_args[i]
+                        );
+                        usage();
+                    }
                     pwad_files.push(raw_args[i].clone());
                 }
             }
@@ -3273,6 +3446,7 @@ fn main() {
             usage();
         }
         let stack = load_wad_stack(&args[0], &pwad_files);
+        let deh = load_deh_or_exit(&stack, &deh_files, nodeh, nocheats, compat_level);
         let demo_bytes = load_playdemo_bytes(&stack, &demo_name);
         let demo = VanillaDemo::parse(&demo_bytes).unwrap_or_else(|| {
             eprintln!("Failed to parse demo '{}'", demo_name);
@@ -3281,6 +3455,7 @@ fn main() {
         run_interactive_map(
             &stack,
             &args[0],
+            &deh,
             StartParams::default(),
             nomonsters,
             fast,
@@ -3301,6 +3476,12 @@ fn main() {
             usage();
         }
         let stack = load_wad_stack(&args[0], &pwad_files);
+        let deh = load_deh_or_exit(&stack, &deh_files, nodeh, nocheats, compat_level);
+        if record_arg.is_some() && deh.tables.deh_active {
+            eprintln!(
+                "Warning: recording a demo with DeHackEd/BEX patches active; playback requires the same DeH stack and load order (.lmp stores no DeH metadata)."
+            );
+        }
         let mode = if stack.find_lump("MAP01").is_some() {
             GameMode::Commercial
         } else {
@@ -3341,6 +3522,7 @@ fn main() {
         run_interactive_map(
             &stack,
             &args[0],
+            &deh,
             StartParams {
                 autostart,
                 episode,
@@ -3373,6 +3555,7 @@ fn main() {
     };
 
     let stack = load_wad_stack(&args[0], &pwad_files);
+    let deh = load_deh_or_exit(&stack, &deh_files, nodeh, nocheats, compat_level);
 
     let mode = if stack.find_lump("MAP01").is_some() {
         GameMode::Commercial
@@ -3386,7 +3569,15 @@ fn main() {
     let demo_arg = Path::new(&demo_target);
     if demo_arg.is_dir() {
         let csv_dir = tel_csv.as_deref().map(Path::new).unwrap_or(demo_arg);
-        run_batch_csv_check(&stack, mode, demo_arg, csv_dir, compat_flags);
+        run_batch_csv_check(
+            &stack,
+            mode,
+            demo_arg,
+            csv_dir,
+            compat_flags,
+            &deh.tables,
+            &deh.state,
+        );
         return;
     }
 
@@ -3434,6 +3625,8 @@ fn main() {
         trace_rng,
         trace_sim,
         compat_flags,
+        &deh.tables,
+        &deh.state,
     );
 
     println!("Last map: {} | Demo tics: {}", res.last_map, res.demo_tics);
@@ -3489,6 +3682,8 @@ fn run_demo_check(
     trace_rng: Option<(usize, usize)>,
     trace_sim: Option<(usize, usize)>,
     compat: CompatFlags,
+    game_tables: &GameTables,
+    deh: &doom_sim::deh::DehState,
 ) -> DemoCheckResult {
     let episode = demo.header.episode.max(1);
     let mut current_map = demo.header.map.max(1);
@@ -3507,6 +3702,8 @@ fn run_demo_check(
         true,
         true,
         compat,
+        demo.overrun,
+        game_tables,
         &mut rng,
         demo.header.net_config(),
     );
@@ -3549,6 +3746,8 @@ fn run_demo_check(
                         true,
                         true,
                         compat,
+                        demo.overrun,
+                        game_tables,
                         &mut rng,
                         demo.header.net_config(),
                     );
@@ -3568,7 +3767,12 @@ fn run_demo_check(
                         for j in 0..doom_sim::player::MAXPLAYERS {
                             players_arr[j] = *doom_sim::player::pbody(&level, &body, j);
                         }
-                        level.player_unlink(i);
+                        // Vanilla `G_DoReborn` keeps the old player mobj in the
+                        // world as a detached corpse; only the console sentinel
+                        // needs unlinking before its live body moves.
+                        if i == level.consoleplayer {
+                            level.player_unlink(i);
+                        }
                         level.do_reborn(&mut players_arr, i, &mut rng);
                         if i == console_p {
                             body = players_arr[i];
@@ -3594,7 +3798,7 @@ fn run_demo_check(
                         finale = Some(Finale::start_doom1(
                             episode,
                             current_map,
-                            render::finale::doom1_finale_text_len(episode),
+                            render::finale::doom1_finale_text_len(episode, deh),
                         ));
                         gamestate = GameState::Finale;
                     } else {
@@ -3607,6 +3811,7 @@ fn run_demo_check(
                                 players_arr[i] = *doom_sim::player::pbody(&level, &body, i);
                             }
                             intermission = Some(Intermission::start_netgame(
+                                &level.tables,
                                 mode,
                                 episode,
                                 current_map,
@@ -3625,6 +3830,7 @@ fn run_demo_check(
                             ));
                         } else {
                             intermission = Some(Intermission::start(
+                                &level.tables,
                                 mode,
                                 episode,
                                 current_map,
@@ -3658,6 +3864,15 @@ fn run_demo_check(
                     for i in 0..doom_sim::player::MAXPLAYERS {
                         prev_players[i] = *doom_sim::player::pbody(&level, &body, i);
                     }
+                    let console_dead = prev_players[console_p].player_state
+                        == doom_sim::player::PlayerState::Dead;
+                    let (prev_usedown, prev_attackdown) = if console_dead {
+                        // Vanilla `G_DoLoadLevel` -> `P_SpawnPlayer` -> `G_PlayerReborn`
+                        // resets a dead player with `usedown = attackdown = true`.
+                        (true, true)
+                    } else {
+                        (body.usedown, body.attackdown)
+                    };
                     let (_new_lumps, mut new_level, mut new_body) = load_level_and_player_net(
                         stack,
                         mode,
@@ -3668,35 +3883,45 @@ fn run_demo_check(
                         demo.header.nomonsters,
                         demo.header.fast,
                         demo.header.respawn,
-                        body.usedown,
-                        body.attackdown,
+                        prev_usedown,
+                        prev_attackdown,
                         compat,
+                        demo.overrun,
+                        game_tables,
                         &mut rng,
                         demo.header.net_config(),
                     );
                     if prev_players[console_p].player_state != doom_sim::player::PlayerState::Dead {
                         new_body.weapons = prev_players[console_p].weapons;
-                        new_body.weapons.setup_psprites();
+                        new_body.weapons.setup_psprites(&new_level.tables);
                         new_body.health = prev_players[console_p].health;
+                        new_body.mobj_health = prev_players[console_p].health;
                         new_body.armorpoints = prev_players[console_p].armorpoints;
                         new_body.armortype = prev_players[console_p].armortype;
                     }
+                    let transition_tables = new_level.tables.clone();
                     for i in 0..doom_sim::player::MAXPLAYERS {
                         if i == console_p {
                             continue;
                         }
                         if let Some(pb) = new_level.pbodies[i].as_mut() {
-                            pb.usedown = prev_players[i].usedown;
-                            pb.attackdown = prev_players[i].attackdown;
+                            if prev_players[i].player_state
+                                != doom_sim::player::PlayerState::Dead
+                            {
+                                pb.usedown = prev_players[i].usedown;
+                                pb.attackdown = prev_players[i].attackdown;
+                            }
                             if prev_players[i].player_state != doom_sim::player::PlayerState::Dead {
                                 pb.weapons = prev_players[i].weapons;
-                                pb.weapons.setup_psprites();
+                                pb.weapons.setup_psprites(&transition_tables);
                                 pb.health = prev_players[i].health;
+                                pb.mobj_health = prev_players[i].health;
                                 pb.armorpoints = prev_players[i].armorpoints;
                                 pb.armortype = prev_players[i].armortype;
                             }
                         }
                     }
+                    assign_player_start_health(&mut new_level, &new_body);
                     level = new_level;
                     body = new_body;
                     level_time = 0;
@@ -3740,7 +3965,6 @@ fn run_demo_check(
                     }
 
                     rng.trace = tracing_rng;
-                    rng.trace_sim = tracing_sim;
                     level.game_time = tic_idx as i32;
                     if level.playeringame.iter().filter(|p| **p).count() > 1 {
                         let mut arr = [doom_sim::demo::TicCmd::default(); doom_sim::player::MAXPLAYERS];
@@ -3752,7 +3976,6 @@ fn run_demo_check(
                         body.tick_movement_in_level(cmd, &mut level, &mut rng);
                     }
                     rng.trace = false;
-                    rng.trace_sim = false;
                     level_time += 1;
 
                     if level.exit_requested.is_some() {
@@ -3831,9 +4054,9 @@ fn run_demo_check(
             GameState::Finale => {
                 if let Some(fin) = finale.as_mut() {
                     let done = if level.netgame {
-                        fin.tick_mp(&cmds)
+                        fin.tick_mp(&cmds, &level.tables)
                     } else {
-                        fin.tick(cmd)
+                        fin.tick(cmd, &level.tables)
                     };
                     if done {
                         gameaction = GameAction::WorldDone;
@@ -3860,6 +4083,8 @@ fn run_batch_csv_check(
     demos_dir: &Path,
     csvs_dir: &Path,
     compat: CompatFlags,
+    game_tables: &GameTables,
+    deh: &doom_sim::deh::DehState,
 ) {
     let entries = fs::read_dir(demos_dir).unwrap_or_else(|e| {
         eprintln!("Failed to read demos directory '{}': {}", demos_dir.display(), e);
@@ -3943,6 +4168,8 @@ fn run_batch_csv_check(
             None,
             None,
             compat,
+            game_tables,
+            deh,
         );
 
         match res.first_mismatch {
@@ -4034,7 +4261,6 @@ mod tests {
             netgame: false,
             menu_active: false,
             demo: true,
-            deh_active: false,
             nightmare: false,
         };
         // Vanilla AM_Responder iddt is not demo-gated; ST_Responder cheats are.

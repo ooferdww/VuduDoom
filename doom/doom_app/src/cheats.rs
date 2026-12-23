@@ -6,24 +6,13 @@
 //! and deferred level/music actions.
 
 use doom_sim::cheats as sim;
+use doom_sim::deh::{DehCheatTarget, DehState};
+use doom_sim::game_tables::GameTables;
 use doom_sim::intermission::GameMode;
-use doom_sim::player::PlayerBody;
+use doom_sim::player::{MessageKey, PlayerBody};
 use vudu_platform::Key;
 
 use crate::sound::MusicId;
-
-pub const STSTR_MUS: &str = "Music Change";
-pub const STSTR_NOMUS: &str = "IMPOSSIBLE SELECTION";
-pub const STSTR_DQDON: &str = "Degreelessness Mode On";
-pub const STSTR_DQDOFF: &str = "Degreelessness Mode Off";
-pub const STSTR_FAADDED: &str = "Ammo (no keys) Added";
-pub const STSTR_KFAADDED: &str = "Very Happy Ammo Added";
-pub const STSTR_NCON: &str = "No Clipping Mode ON";
-pub const STSTR_NCOFF: &str = "No Clipping Mode OFF";
-pub const STSTR_BEHOLD: &str = "inVuln, Str, Inviso, Rad, Allmap, or Lite-amp";
-pub const STSTR_BEHOLDX: &str = "Power-up Toggled";
-pub const STSTR_CHOPPERS: &str = "... doesn't suck - GM";
-pub const STSTR_CLEV: &str = "Changing Level...";
 
 /// Explicit mode exclusion masks (bit set = cheat is disabled in that mode).
 pub const NOT_DM: u32 = 1 << 0;
@@ -31,18 +20,19 @@ pub const NOT_COOP: u32 = 1 << 1;
 pub const NOT_NET: u32 = 1 << 2;
 pub const NOT_MENU: u32 = 1 << 3;
 pub const NOT_DEMO: u32 = 1 << 4;
-pub const NOT_DEH: u32 = 1 << 5;
-pub const NOT_NIGHTMARE: u32 = 1 << 6;
+pub const NOT_NIGHTMARE: u32 = 1 << 5;
 
 /// Every cheat-sequence entry is disabled in all excluded modes. This
 /// intentionally closes the Vanilla gaps (Vanilla 1.10 left `gameskill !=
 /// sk_nightmare` commented out and checked `idclev` outside the `!netgame`
 /// block): per review, no `ST_Responder` cheat may fire on Nightmare, in demo
-/// playback, or in any network/co-op/deathmatch game, in addition to menus and
-/// DeHackEd modes. Automap `iddt` is the per-bug-fix demo-playback exception
-/// (`IDDT_MASK`).
+/// playback, or in any network/co-op/deathmatch game, in addition to menus.
+/// DeHackEd no longer disables cheat input: `Cheat 0` plaintext replacements
+/// mutate the sequences (suppressed only by `-nocheats`) while the same mode
+/// exclusions still apply. Automap `iddt` is the per-bug-fix demo-playback
+/// exception (`IDDT_MASK`).
 pub const ALL_CHEAT_EXCLUSIONS: u32 =
-    NOT_DM | NOT_COOP | NOT_NET | NOT_MENU | NOT_DEMO | NOT_DEH | NOT_NIGHTMARE;
+    NOT_DM | NOT_COOP | NOT_NET | NOT_MENU | NOT_DEMO | NOT_NIGHTMARE;
 
 /// Standard `ST_Responder` cheat block plus the explicit review exclusions.
 pub const STANDARD_CHEAT_MASK: u32 = ALL_CHEAT_EXCLUSIONS;
@@ -94,7 +84,6 @@ pub struct CheatContext {
     pub netgame: bool,
     pub menu_active: bool,
     pub demo: bool,
-    pub deh_active: bool,
     pub nightmare: bool,
 }
 
@@ -105,7 +94,6 @@ impl CheatContext {
             && !((mask & NOT_NET) != 0 && self.netgame)
             && !((mask & NOT_MENU) != 0 && self.menu_active)
             && !((mask & NOT_DEMO) != 0 && self.demo)
-            && !((mask & NOT_DEH) != 0 && self.deh_active)
             && !((mask & NOT_NIGHTMARE) != 0 && self.nightmare)
     }
 }
@@ -265,6 +253,42 @@ pub const CHEAT_POWERUP_SEQS: [[u8; 10]; 7] = [
 ];
 pub const CHEAT_CLEV_SEQ: &[u8] = &[0xb2, 0x26, 0xe2, 0x36, 0xa6, 0x6e, 1, 0, 0, 0xff];
 pub const CHEAT_MYPOS_SEQ: &[u8] = &[0xb2, 0x26, 0xb6, 0xba, 0x2a, 0xf6, 0xea, 0xff];
+/// Automap `iddt` sequence (`am_map.c:287`; mutable via DeH `Map cheat`).
+pub const CHEAT_AMAP_SEQ: &[u8] = &[0xb2, 0x26, 0x26, 0x2e, 0xff];
+
+/// Maximum accepted DeH cheat plaintext length. DSDA uses a dynamically
+/// allocated string; this cap keeps hostile patches bounded while leaving
+/// ample room over the longest Vanilla/BOOM sequence.
+pub const MAX_DEH_CHEAT_LEN: usize = 128;
+
+/// Re-encode a DeH `Cheat` plaintext value into Vudu's encrypted `CheatSeq`
+/// format (`SCRAMBLE_TABLE` bytes + optional trailing parameter marker/slots
+/// and the `0xff` terminator).
+pub fn encode_deh_cheat(plaintext: &[u8], param_count: usize) -> Vec<u8> {
+    let clamped = &plaintext[..plaintext.len().min(MAX_DEH_CHEAT_LEN)];
+    let mut seq = Vec::with_capacity(clamped.len() + param_count + 2);
+    for &b in clamped {
+        seq.push(SCRAMBLE_TABLE[b as usize]);
+    }
+    if param_count > 0 {
+        seq.push(1);
+        seq.resize(seq.len() + param_count, 0);
+    }
+    seq.push(0xff);
+    seq
+}
+
+/// Current encrypted sequence for automap `Map cheat` (`iddt`), applying any
+/// active DeH `Cheat 0` replacement in load order.
+pub fn map_cheat_sequence(deh: &DehState) -> Vec<u8> {
+    let mut sequence = CHEAT_AMAP_SEQ.to_vec();
+    for patch in &deh.cheat_patches {
+        if patch.applied && patch.target == DehCheatTarget::MapCheat {
+            sequence = encode_deh_cheat(&patch.sequence, 0);
+        }
+    }
+    sequence
+}
 
 #[derive(Debug, Clone)]
 pub struct CheatSystem {
@@ -309,34 +333,77 @@ impl CheatSystem {
         }
     }
 
+    /// Build the Vanilla cheat table and apply each active DeH `Cheat 0`
+    /// replacement in load order. A fresh `CheatSeq` resets all cursors, matching
+    /// the parser/load boundary (DeH patches are applied before play starts).
+    pub fn from_deh(deh: &DehState) -> Self {
+        let mut system = Self::new();
+        for patch in &deh.cheat_patches {
+            if !patch.applied {
+                continue;
+            }
+            let seq = match patch.target {
+                DehCheatTarget::Mus => encode_deh_cheat(&patch.sequence, 2),
+                DehCheatTarget::Clev => encode_deh_cheat(&patch.sequence, 2),
+                _ => encode_deh_cheat(&patch.sequence, 0),
+            };
+            let cheats = &mut system;
+            match patch.target {
+                DehCheatTarget::Mus => cheats.mus = CheatSeq::new(&seq),
+                DehCheatTarget::Choppers => cheats.choppers = CheatSeq::new(&seq),
+                DehCheatTarget::God => cheats.god = CheatSeq::new(&seq),
+                DehCheatTarget::Ammo => cheats.ammo = CheatSeq::new(&seq),
+                DehCheatTarget::AmmoNoKey => cheats.ammonokey = CheatSeq::new(&seq),
+                DehCheatTarget::NoClip => cheats.noclip = CheatSeq::new(&seq),
+                DehCheatTarget::CommercialNoClip => {
+                    cheats.commercial_noclip = CheatSeq::new(&seq)
+                }
+                DehCheatTarget::Powerup(i) => {
+                    if let Some(slot) = cheats.powerup.get_mut(i) {
+                        *slot = CheatSeq::new(&seq);
+                    }
+                }
+                DehCheatTarget::Clev => cheats.clev = CheatSeq::new(&seq),
+                DehCheatTarget::MyPos => cheats.mypos = CheatSeq::new(&seq),
+                DehCheatTarget::MapCheat => {}
+            }
+        }
+        system
+    }
+
     /// Feed one Doom key byte through `ST_Responder`'s cheat dispatch order.
     pub fn handle_key(
         &mut self,
         key: u8,
         ctx: &CheatContext,
         body: &mut PlayerBody,
+        tables: &GameTables,
     ) -> Option<CheatOutcome> {
         let mut outcome = None;
 
         // Vanilla dispatch order matters because all sequences share the "id" prefix.
         if ctx.allows(cheat_mask(CheatKind::God)) && self.god.check_cheat(key) {
-            let on = sim::toggle_god(body);
-            body.message = Some(if on { STSTR_DQDON } else { STSTR_DQDOFF });
+            let on = sim::toggle_god(body, tables);
+            body.message = Some(if on {
+                MessageKey::CheatGodOn
+            } else {
+                MessageKey::CheatGodOff
+            });
         } else if ctx.allows(cheat_mask(CheatKind::AmmoNoKey))
             && self.ammonokey.check_cheat(key)
         {
-            sim::give_fa(body);
-            body.message = Some(STSTR_FAADDED);
+            sim::give_fa(body, tables);
+            body.message = Some(MessageKey::CheatAmmoNoKey);
         } else if ctx.allows(cheat_mask(CheatKind::Ammo)) && self.ammo.check_cheat(key) {
-            sim::give_kfa(body);
-            body.message = Some(STSTR_KFAADDED);
+            sim::give_kfa(body, tables);
+            body.message = Some(MessageKey::CheatAmmoKeys);
         } else if ctx.allows(cheat_mask(CheatKind::Mus)) && self.mus.check_cheat(key) {
             let param = self.mus.get_param();
             if let Some(id) = music_for_cheat(ctx.mode, &param) {
-                body.message = Some(STSTR_MUS);
+                body.message = Some(MessageKey::CheatMusic);
                 outcome = Some(CheatOutcome::ChangeMusic { id });
             } else {
-                body.message = Some(STSTR_NOMUS);
+                body.message = Some(MessageKey::CheatNoMusic);
             }
         } else if (ctx.allows(cheat_mask(CheatKind::NoClip))
             && self.noclip.check_cheat(key))
@@ -344,7 +411,11 @@ impl CheatSystem {
                 && self.commercial_noclip.check_cheat(key))
         {
             let on = sim::toggle_noclip(body);
-            body.message = Some(if on { STSTR_NCON } else { STSTR_NCOFF });
+            body.message = Some(if on {
+                MessageKey::CheatNoClipOn
+            } else {
+                MessageKey::CheatNoClipOff
+            });
         }
 
         // 'behold?' power-up cheats
@@ -352,17 +423,17 @@ impl CheatSystem {
             if ctx.allows(cheat_mask(CheatKind::Powerup(i)))
                 && self.powerup[i].check_cheat(key)
             {
-                sim::toggle_power(body, i);
-                body.message = Some(STSTR_BEHOLDX);
+                sim::toggle_power(body, tables, i);
+                body.message = Some(MessageKey::CheatBeholdX);
             }
         }
 
         // 'behold' menu, 'choppers', 'mypos' (Vanilla if/else-if chain).
         if ctx.allows(cheat_mask(CheatKind::Powerup(6))) && self.powerup[6].check_cheat(key) {
-            body.message = Some(STSTR_BEHOLD);
+            body.message = Some(MessageKey::CheatBehold);
         } else if ctx.allows(cheat_mask(CheatKind::Choppers)) && self.choppers.check_cheat(key) {
             sim::give_choppers(body);
-            body.message = Some(STSTR_CHOPPERS);
+            body.message = Some(MessageKey::CheatChoppers);
         } else if ctx.allows(cheat_mask(CheatKind::MyPos)) && self.mypos.check_cheat(key) {
             body.message = None;
             outcome = Some(CheatOutcome::DynamicMessage(format!(
@@ -375,7 +446,7 @@ impl CheatSystem {
         if ctx.allows(cheat_mask(CheatKind::Clev)) && self.clev.check_cheat(key) {
             let param = self.clev.get_param();
             if let Some((episode, map)) = parse_clev(ctx.mode, &param) {
-                body.message = Some(STSTR_CLEV);
+                body.message = Some(MessageKey::CheatClev);
                 outcome = Some(CheatOutcome::Warp {
                     skill: ctx.skill,
                     episode,
@@ -477,14 +548,18 @@ mod tests {
             netgame: false,
             menu_active: false,
             demo: false,
-            deh_active: false,
             nightmare: false,
         }
     }
 
+    fn test_tables() -> GameTables {
+        GameTables::vanilla()
+    }
+
     fn feed(sys: &mut CheatSystem, text: &str, ctx: &CheatContext, body: &mut PlayerBody) {
+        let tables = test_tables();
         for b in text.bytes() {
-            let _ = sys.handle_key(b, ctx, body);
+            let _ = sys.handle_key(b, ctx, body, &tables);
         }
     }
 
@@ -591,7 +666,6 @@ mod tests {
         assert!(cheat_mask(CheatKind::God) & NOT_NET != 0);
         assert!(cheat_mask(CheatKind::God) & NOT_MENU != 0);
         assert!(cheat_mask(CheatKind::God) & NOT_DEMO != 0);
-        assert!(cheat_mask(CheatKind::God) & NOT_DEH != 0);
         assert!(cheat_mask(CheatKind::God) & NOT_NIGHTMARE != 0);
         assert_eq!(cheat_mask(CheatKind::Clev), CLEV_MASK);
         assert_eq!(cheat_mask(CheatKind::MyPos), STANDARD_CHEAT_MASK);
@@ -621,12 +695,6 @@ mod tests {
         assert!(!demo.allows(CLEV_MASK));
         feed(&mut sys, "idfa", &demo, &mut body);
         assert_eq!(body.armorpoints, 0);
-        let deh = CheatContext {
-            deh_active: true,
-            ..ctx(GameMode::Doom1)
-        };
-        feed(&mut sys, "idfa", &deh, &mut body);
-        assert_eq!(body.armorpoints, 0);
         let nightmare = CheatContext {
             nightmare: true,
             skill: 4,
@@ -637,14 +705,15 @@ mod tests {
         feed(&mut sys, "idfa", &nightmare, &mut body);
         assert_eq!(body.armorpoints, 0);
         // idclev is also part of the explicit network/nightmare exclusions.
+        let tables = test_tables();
         let mut sys = CheatSystem::new();
         for b in b"idclev12" {
-            let outcome = sys.handle_key(*b, &dm, &mut body);
+            let outcome = sys.handle_key(*b, &dm, &mut body, &tables);
             assert_eq!(outcome, None);
         }
         let mut sys = CheatSystem::new();
         for b in b"idclev12" {
-            let outcome = sys.handle_key(*b, &nightmare, &mut body);
+            let outcome = sys.handle_key(*b, &nightmare, &mut body, &tables);
             assert_eq!(outcome, None);
         }
     }
@@ -659,40 +728,40 @@ mod tests {
         feed(&mut sys, "iddqd", &c, &mut body);
         assert_eq!(body.cheats & sim::CF_GODMODE, sim::CF_GODMODE);
         assert_eq!(body.health, 100);
-        assert_eq!(body.message, Some(STSTR_DQDON));
+        assert_eq!(body.message, Some(MessageKey::CheatGodOn));
         feed(&mut sys, "iddqd", &c, &mut body);
         assert_eq!(body.cheats & sim::CF_GODMODE, 0);
-        assert_eq!(body.message, Some(STSTR_DQDOFF));
+        assert_eq!(body.message, Some(MessageKey::CheatGodOff));
 
         feed(&mut sys, "idfa", &c, &mut body);
         assert_eq!(body.armorpoints, 200);
         assert_eq!(body.armortype, 2);
         assert!(body.weapons.owned.iter().all(|&o| o));
-        assert_eq!(body.message, Some(STSTR_FAADDED));
+        assert_eq!(body.message, Some(MessageKey::CheatAmmoNoKey));
 
         feed(&mut sys, "idkfa", &c, &mut body);
         assert_eq!(body.cards, [true; 6]);
-        assert_eq!(body.message, Some(STSTR_KFAADDED));
+        assert_eq!(body.message, Some(MessageKey::CheatAmmoKeys));
 
         feed(&mut sys, "idclip", &c, &mut body);
         assert_eq!(body.cheats & sim::CF_NOCLIP, sim::CF_NOCLIP);
-        assert_eq!(body.message, Some(STSTR_NCON));
+        assert_eq!(body.message, Some(MessageKey::CheatNoClipOn));
         feed(&mut sys, "idspispopd", &c, &mut body);
         assert_eq!(body.cheats & sim::CF_NOCLIP, 0);
-        assert_eq!(body.message, Some(STSTR_NCOFF));
+        assert_eq!(body.message, Some(MessageKey::CheatNoClipOff));
 
         feed(&mut sys, "idbehold", &c, &mut body);
-        assert_eq!(body.message, Some(STSTR_BEHOLD));
+        assert_eq!(body.message, Some(MessageKey::CheatBehold));
         // A stray key clears the per-letter suffixes left waiting after `idbehold`.
         feed(&mut sys, "x", &c, &mut body);
         feed(&mut sys, "idbeholdv", &c, &mut body);
         assert_eq!(body.invulnerability_tics, sim::INVULNTICS);
-        assert_eq!(body.message, Some(STSTR_BEHOLDX));
+        assert_eq!(body.message, Some(MessageKey::CheatBeholdX));
         feed(&mut sys, "idbeholdv", &c, &mut body);
         assert_eq!(body.invulnerability_tics, 1);
 
         feed(&mut sys, "idbeholds", &c, &mut body);
-        assert_eq!(body.message, Some(STSTR_BEHOLDX));
+        assert_eq!(body.message, Some(MessageKey::CheatBeholdX));
         assert_eq!(body.strength_tics, 1);
         feed(&mut sys, "idbeholds", &c, &mut body);
         assert_eq!(body.strength_tics, 0);
@@ -700,7 +769,7 @@ mod tests {
         feed(&mut sys, "idchoppers", &c, &mut body);
         assert!(body.weapons.owned[WP_CHAINSAW]);
         assert_eq!(body.invulnerability_tics, 1);
-        assert_eq!(body.message, Some(STSTR_CHOPPERS));
+        assert_eq!(body.message, Some(MessageKey::CheatChoppers));
     }
 
     #[test]
@@ -711,9 +780,10 @@ mod tests {
         body.y = Fixed(-1);
         let mut sys = CheatSystem::new();
         let c = ctx(GameMode::Commercial);
+        let tables = test_tables();
         let mut outcome = None;
         for b in b"idmypos" {
-            outcome = sys.handle_key(*b, &c, &mut body);
+            outcome = sys.handle_key(*b, &c, &mut body, &tables);
         }
         assert_eq!(body.message, None);
         assert_eq!(
@@ -728,25 +798,26 @@ mod tests {
     fn idmus_selects_music_and_reports_invalid() {
         let mut body = test_body();
         let c = ctx(GameMode::Commercial);
+        let tables = test_tables();
         let mut sys = CheatSystem::new();
         let mut outcome = None;
         for b in b"idmus03" {
-            outcome = sys.handle_key(*b, &c, &mut body);
+            outcome = sys.handle_key(*b, &c, &mut body, &tables);
         }
         assert_eq!(outcome, Some(CheatOutcome::ChangeMusic { id: MusicId::Countd }));
-        assert_eq!(body.message, Some(STSTR_MUS));
+        assert_eq!(body.message, Some(MessageKey::CheatMusic));
 
         let mut sys = CheatSystem::new();
         for b in b"idmus99" {
-            outcome = sys.handle_key(*b, &c, &mut body);
+            outcome = sys.handle_key(*b, &c, &mut body, &tables);
         }
         assert_eq!(outcome, None);
-        assert_eq!(body.message, Some(STSTR_NOMUS));
+        assert_eq!(body.message, Some(MessageKey::CheatNoMusic));
 
         let c1 = ctx(GameMode::Doom1);
         let mut sys = CheatSystem::new();
         for b in b"idmus21" {
-            outcome = sys.handle_key(*b, &c1, &mut body);
+            outcome = sys.handle_key(*b, &c1, &mut body, &tables);
         }
         assert_eq!(outcome, Some(CheatOutcome::ChangeMusic { id: MusicId::E2m1 }));
     }
@@ -755,10 +826,11 @@ mod tests {
     fn idclev_validates_parameters_and_reports_warp() {
         let mut body = test_body();
         let c1 = ctx(GameMode::Doom1);
+        let tables = test_tables();
         let mut sys = CheatSystem::new();
         let mut outcome = None;
         for b in b"idclev23" {
-            outcome = sys.handle_key(*b, &c1, &mut body);
+            outcome = sys.handle_key(*b, &c1, &mut body, &tables);
         }
         assert_eq!(
             outcome,
@@ -768,19 +840,19 @@ mod tests {
                 map: 3
             })
         );
-        assert_eq!(body.message, Some(STSTR_CLEV));
+        assert_eq!(body.message, Some(MessageKey::CheatClev));
 
         let mut sys = CheatSystem::new();
         let mut outcome = None;
         for b in b"idclev59" {
-            outcome = sys.handle_key(*b, &c1, &mut body);
+            outcome = sys.handle_key(*b, &c1, &mut body, &tables);
         }
         assert_eq!(outcome, None);
 
         let cc = ctx(GameMode::Commercial);
         let mut sys = CheatSystem::new();
         for b in b"idclev32" {
-            outcome = sys.handle_key(*b, &cc, &mut body);
+            outcome = sys.handle_key(*b, &cc, &mut body, &tables);
         }
         assert_eq!(
             outcome,
@@ -792,8 +864,108 @@ mod tests {
         );
         let mut sys = CheatSystem::new();
         for b in b"idclev00" {
-            outcome = sys.handle_key(*b, &cc, &mut body);
+            outcome = sys.handle_key(*b, &cc, &mut body, &tables);
         }
         assert_eq!(outcome, None);
+    }
+
+    #[test]
+    fn deh_cheat_plaintext_reencodes_with_parameter_slots_and_map_cheat() {
+        use doom_sim::deh::{DehCheatPatch, DehSource, DehParserOptions};
+
+        // Single target roundtrip.
+        let encoded = encode_deh_cheat(b"mygod", 0);
+        let mut seq = CheatSeq::new(&encoded);
+        for b in b"mygo" {
+            assert!(!seq.check_cheat(*b));
+        }
+        assert!(seq.check_cheat(b'd'));
+        assert_eq!(encoded.last(), Some(&0xff));
+
+        // Parameterized cheat: marker + two zero slots before terminator.
+        let param = encode_deh_cheat(b"mymus", 2);
+        assert_eq!(&param[param.len() - 4..], &[1, 0, 0, 0xff]);
+        let mut seq = CheatSeq::new(&param);
+        for b in b"mymu" {
+            assert!(!seq.check_cheat(*b));
+        }
+        assert!(!seq.check_cheat(b's'));
+        assert!(!seq.check_cheat(b'0'));
+        assert!(seq.check_cheat(b'3'));
+        assert_eq!(seq.get_param(), vec![b'0', b'3', 0]);
+
+        // `Cheat 0` parsed patches drive from_deh; -nocheats leaves applied=false.
+        let source = b"Patch File for DeHackEd v3.0\n\nCheat 0\nGod mode = mygod\nChange music = mymus\nPlayer Position = mypos\nMap cheat = ddtmap\n";
+        let mut state = DehState::new();
+        let mut tables = GameTables::vanilla();
+        let mut options = DehParserOptions::default();
+        options.apply_cheats = true;
+        state.apply_source(
+            &mut tables,
+            DehSource::lump("TEST", source),
+            None,
+            &options,
+        );
+        let mut sys = CheatSystem::from_deh(&state);
+        let ctx1 = ctx(GameMode::Doom1);
+        let tables_v = GameTables::vanilla();
+        let mut body = test_body();
+        for b in b"mygod" {
+            let _ = sys.handle_key(*b, &ctx1, &mut body, &tables_v);
+        }
+        assert_ne!(body.cheats & sim::CF_GODMODE, 0);
+        // Vanilla `iddqd` no longer matches after replacement.
+        let mut body2 = test_body();
+        let mut sys = CheatSystem::from_deh(&state);
+        for b in b"iddqd" {
+            let _ = sys.handle_key(*b, &ctx1, &mut body2, &tables_v);
+        }
+        assert_eq!(body2.cheats & sim::CF_GODMODE, 0);
+
+        // Vanilla/Chocolate `Player Position` renames the already-implemented
+        // `idmypos` sequence instead of emitting an unknown-cheat warning.
+        let mut body3 = test_body();
+        let mut sys = CheatSystem::from_deh(&state);
+        let mut mypos_outcome = None;
+        for b in b"mypos" {
+            mypos_outcome = sys.handle_key(*b, &ctx1, &mut body3, &tables_v);
+        }
+        assert!(matches!(
+            mypos_outcome,
+            Some(CheatOutcome::DynamicMessage(_))
+        ));
+        assert!(body3.message.is_none());
+
+        let mut map_seq = CheatSeq::new(&map_cheat_sequence(&state));
+        for b in b"ddtma" {
+            assert!(!map_seq.check_cheat(*b));
+        }
+        assert!(map_seq.check_cheat(b'p'));
+
+        // `-nocheats` records patches as not applied, leaving vanilla sequences.
+        let mut state = DehState::new();
+        let mut tables = GameTables::vanilla();
+        options.apply_cheats = false;
+        state.apply_source(
+            &mut tables,
+            DehSource::lump("TEST", source),
+            None,
+            &options,
+        );
+        assert!(state.cheat_patches.iter().all(|p| !p.applied));
+        let mut sys = CheatSystem::from_deh(&state);
+        let mut body = test_body();
+        for b in b"iddqd" {
+            let _ = sys.handle_key(*b, &ctx1, &mut body, &tables_v);
+        }
+        assert_ne!(body.cheats & sim::CF_GODMODE, 0);
+        assert_eq!(map_cheat_sequence(&state), crate::cheats::CHEAT_AMAP_SEQ);
+        // Ensure construct type is still referenced in tests.
+        let _ = DehCheatPatch {
+            target: DehCheatTarget::God,
+            deh_name: "God mode".to_string(),
+            sequence: b"x".to_vec(),
+            applied: false,
+        };
     }
 }

@@ -194,10 +194,31 @@ impl DemoRecorder {
     }
 }
 
+/// Simulation-affecting overrun emulation switches from a DSDA/PrBoom+
+/// extended-demo footer (`CMDLINE` `-set overrun_*_emulate=N`). Defaults match
+/// DSDA-Doom's configuration defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DemoOverrunConfig {
+    pub spechit_emulate: bool,
+    pub reject_emulate: bool,
+    pub intercept_emulate: bool,
+}
+
+impl Default for DemoOverrunConfig {
+    fn default() -> Self {
+        Self {
+            spechit_emulate: true,
+            reject_emulate: true,
+            intercept_emulate: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct VanillaDemo {
     pub header: DemoHeader,
     pub tics: Vec<TicCmd>,
+    pub overrun: DemoOverrunConfig,
 }
 
 impl VanillaDemo {
@@ -274,8 +295,93 @@ impl VanillaDemo {
             pos += bytes_per_tic;
         }
 
-        Some(Self { header, tics })
+        let overrun = if pos < data.len() && data[pos] == DEMOMARKER {
+            parse_demo_footer_overrun(&data[pos + 1..])
+        } else {
+            DemoOverrunConfig::default()
+        };
+
+        Some(Self { header, tics, overrun })
     }
+}
+
+/// Parse the `CMDLINE` lump of a DSDA/PrBoom+ extended-demo footer (`PWAD`
+/// table stored after the `0x80` end marker) for overrun emulation switches.
+fn parse_demo_footer_overrun(after_marker: &[u8]) -> DemoOverrunConfig {
+    let mut cfg = DemoOverrunConfig::default();
+    let Some(pwad_rel) = after_marker
+        .windows(4)
+        .position(|window| window == b"PWAD")
+    else {
+        return cfg;
+    };
+    let footer = &after_marker[pwad_rel..];
+    if footer.len() < 12 {
+        return cfg;
+    }
+    let numlumps = i32::from_le_bytes([footer[4], footer[5], footer[6], footer[7]]);
+    let infotableofs = i32::from_le_bytes([footer[8], footer[9], footer[10], footer[11]]);
+    if numlumps <= 0 || infotableofs < 0 {
+        return cfg;
+    }
+    let dir_start = infotableofs as usize;
+    for i in 0..numlumps as usize {
+        let Some(entry) = dir_start
+            .checked_add(i.checked_mul(16).unwrap_or(usize::MAX))
+            .and_then(|off| off.checked_add(16).and_then(|end| footer.get(off..end)))
+        else {
+            break;
+        };
+        let name_len = entry[8..16].iter().position(|&b| b == 0).unwrap_or(8);
+        if !entry[8..8 + name_len].eq_ignore_ascii_case(b"CMDLINE") {
+            continue;
+        }
+        let filepos = i32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
+        let size = i32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
+        if filepos < 0 || size < 0 {
+            break;
+        }
+        let Some(cmdline) = (filepos as usize)
+            .checked_add(size as usize)
+            .and_then(|end| footer.get(filepos as usize..end))
+        else {
+            break;
+        };
+        if let Some(v) = parse_footer_set_int(cmdline, "overrun_spechit_emulate") {
+            cfg.spechit_emulate = v != 0;
+        }
+        if let Some(v) = parse_footer_set_int(cmdline, "overrun_reject_emulate") {
+            cfg.reject_emulate = v != 0;
+        }
+        if let Some(v) = parse_footer_set_int(cmdline, "overrun_intercept_emulate") {
+            cfg.intercept_emulate = v != 0;
+        }
+        break;
+    }
+    cfg
+}
+
+/// Match DSDA `DemoEx_GetParams`: look for `-set <name>` in the raw footer
+/// command line, then parse an optional whitespace-separated `= <int>`.
+fn parse_footer_set_int(cmdline: &[u8], name: &str) -> Option<i64> {
+    let text = std::str::from_utf8(cmdline).ok()?;
+    let needle = format!("-set {}", name);
+    let start = text.find(&needle)?;
+    let rest = text[start + needle.len()..].trim_start();
+    let rest = rest.strip_prefix('=')?.trim_start();
+    let bytes = rest.as_bytes();
+    let mut end = 0usize;
+    if end < bytes.len() && (bytes[end] == b'-' || bytes[end] == b'+') {
+        end += 1;
+    }
+    let digits_start = end;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end == digits_start {
+        return None;
+    }
+    rest[..end].parse::<i64>().ok()
 }
 
 #[cfg(test)]

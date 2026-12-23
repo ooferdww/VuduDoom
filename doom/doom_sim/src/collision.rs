@@ -10,7 +10,7 @@ use crate::player::{PlayerBody, FRICTION, MAXMOVE, STOPSPEED};
 use crate::rng::DoomRng;
 use crate::specials::{cross_special_line, shoot_special_line};
 use crate::tables::{fine_cosine, fine_sine, ANG180};
-use crate::things::{TargetRef, MF_SHOOTABLE, MF_SOLID, MF_SPECIAL};
+use crate::things::{MobjType, TargetRef, MF_SHOOTABLE, MF_SOLID, MF_SPECIAL};
 
 pub const MAX_STEP_HEIGHT: Fixed = Fixed(24 * FRACUNIT);
 pub const MAXRADIUS: i32 = 32 * FRACUNIT;
@@ -119,7 +119,7 @@ fn check_position_inner_raw(
                     if let Some(b) = body_opt.as_deref() {
                         if b.player_index != level.consoleplayer && missile_z.is_none() {
                             if let Some(cb) = level.pbodies[level.consoleplayer] {
-                                if cb.health <= 0 {
+                                if !cb.mobj_alive() {
                                     continue;
                                 }
                                 let bd = cb.radius.0 + radius.0;
@@ -169,6 +169,7 @@ fn check_position_inner_raw(
                         let (picked, sfx) = crate::things::touch_special_thing_net(
                             &thing,
                             b,
+                            &level.tables,
                             level.skill,
                             level.netgame,
                             level.deathmatch,
@@ -195,6 +196,7 @@ fn check_position_inner_raw(
     }
 
     if ok_pos {
+        let spechit_emulate = level.overrun_spechit_emulate;
         let xl = (tmbbox[BOXLEFT].0 - level.blockmap.orgx.0) >> MAPBLOCKSHIFT;
         let xh = (tmbbox[BOXRIGHT].0 - level.blockmap.orgx.0) >> MAPBLOCKSHIFT;
         let yl = (tmbbox[BOXBOTTOM].0 - level.blockmap.orgy.0) >> MAPBLOCKSHIFT;
@@ -241,7 +243,7 @@ fn check_position_inner_raw(
                         // Vanilla `spechit[8]` (`MAXSPECIALCROSS = 8`) overrun emulation
                         // (`prboom2/src/g_overflow.c:SpechitOverrun`):
                         // entries 9..=12 clobber `tmbbox[0..=3]`.
-                        if spechit.len() >= 9 && spechit.len() <= 12 {
+                        if spechit_emulate && spechit.len() >= 9 && spechit.len() <= 12 {
                             let addr = 0x01C0_9C98u32
                                 .wrapping_add((line_idx as u32).wrapping_mul(0x3E))
                                 as i32;
@@ -498,7 +500,7 @@ pub(crate) fn collect_line_intercepts(
 }
 
 /// Vanilla `P_HitSlideLine` (`p_map.c`): projects `(tmxmove, tmymove)` along `ld`.
-fn hit_slide_line(body: &PlayerBody, ld: &LineDef, tmxmove: &mut Fixed, tmymove: &mut Fixed) {
+fn hit_slide_line(x: Fixed, y: Fixed, ld: &LineDef, tmxmove: &mut Fixed, tmymove: &mut Fixed) {
     if ld.slopetype == SlopeType::Horizontal {
         *tmymove = Fixed::ZERO;
         return;
@@ -508,7 +510,7 @@ fn hit_slide_line(body: &PlayerBody, ld: &LineDef, tmxmove: &mut Fixed, tmymove:
         return;
     }
 
-    let side = point_on_line_side(body.x, body.y, ld);
+    let side = point_on_line_side(x, y, ld);
     let mut lineangle = point_to_angle(Fixed::ZERO, Fixed::ZERO, ld.dx, ld.dy);
     if side == 1 {
         lineangle = lineangle.wrapping_add(ANG180);
@@ -617,7 +619,7 @@ pub fn slide_move(body: &mut PlayerBody, level: &mut Level, rng: &mut DoomRng) {
         let mut tmxmove = body.momx.mul(best_frac);
         let mut tmymove = body.momy.mul(best_frac);
         let ld = level.lines[slide_line_idx];
-        hit_slide_line(body, &ld, &mut tmxmove, &mut tmymove);
+        hit_slide_line(body.x, body.y, &ld, &mut tmxmove, &mut tmymove);
 
         body.momx = tmxmove;
         body.momy = tmymove;
@@ -631,6 +633,137 @@ pub fn slide_move(body: &mut PlayerBody, level: &mut Level, rng: &mut DoomRng) {
 fn stairstep(body: &mut PlayerBody, level: &mut Level, rng: &mut DoomRng) {
     if !try_move(body, level, body.x, body.y + body.momy, rng) {
         try_move(body, level, body.x + body.momx, body.y, rng);
+    }
+}
+
+/// Vanilla `P_SlideMove` (`doom_og/p_map.c:835-933`) for a player-owned mobj
+/// (e.g. an earlier Player 1 start voodoo doll whose `mobj->player` is set).
+pub fn slide_move_mobj(
+    level: &mut Level,
+    body: &mut PlayerBody,
+    idx: usize,
+    rng: &mut DoomRng,
+) {
+    let mut hitcount = 0;
+
+    loop {
+        hitcount += 1;
+        if hitcount == 3 {
+            stairstep_mobj(level, body, idx, rng);
+            return;
+        }
+
+        let (momx, momy, x, y, radius, height, z) = {
+            let mo = &level.things[idx];
+            (mo.momx, mo.momy, mo.x, mo.y, mo.radius, mo.height, mo.z)
+        };
+        let (leadx, trailx) = if momx.0 > 0 {
+            (x + radius, x - radius)
+        } else {
+            (x - radius, x + radius)
+        };
+        let (leady, traily) = if momy.0 > 0 {
+            (y + radius, y - radius)
+        } else {
+            (y - radius, y + radius)
+        };
+
+        let mut best_frac = Fixed(FRACUNIT + 1);
+        let mut best_line: Option<usize> = None;
+
+        let corners = [(leadx, leady), (trailx, leady), (leadx, traily)];
+        for (cx, cy) in corners {
+            let mut intercepts = collect_line_intercepts(level, cx, cy, cx + momx, cy + momy);
+            while let Some((min_pos, &inc)) = intercepts
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, inc)| inc.frac.0)
+            {
+                if inc.frac.0 > FRACUNIT {
+                    break;
+                }
+                intercepts[min_pos].frac = Fixed(i32::MAX);
+
+                let ld = level.lines[inc.line_idx];
+                let blocking = if (ld.flags & ML_TWOSIDED) == 0 {
+                    point_on_line_side(x, y, &ld) == 0
+                } else {
+                    let opening = level.line_opening(&ld);
+                    opening.openrange < height
+                        || (opening.opentop - z) < height
+                        || (opening.openbottom - z) > MAX_STEP_HEIGHT
+                };
+
+                if blocking {
+                    if inc.frac < best_frac {
+                        best_frac = inc.frac;
+                        best_line = Some(inc.line_idx);
+                    }
+                    break;
+                }
+            }
+        }
+
+        let Some(slide_line_idx) = best_line else {
+            stairstep_mobj(level, body, idx, rng);
+            return;
+        };
+        if best_frac.0 == FRACUNIT + 1 {
+            stairstep_mobj(level, body, idx, rng);
+            return;
+        }
+
+        best_frac = Fixed(best_frac.0 - 0x800);
+        if best_frac.0 > 0 {
+            let newx = momx.mul(best_frac);
+            let newy = momy.mul(best_frac);
+            let (nx, ny) = {
+                let mo = &level.things[idx];
+                (mo.x + newx, mo.y + newy)
+            };
+            if !try_move_mobj(level, body, idx, nx, ny, rng).moved {
+                stairstep_mobj(level, body, idx, rng);
+                return;
+            }
+        }
+
+        best_frac = Fixed(FRACUNIT - (best_frac.0 + 0x800));
+        if best_frac.0 > FRACUNIT {
+            best_frac = Fixed(FRACUNIT);
+        }
+        if best_frac.0 <= 0 {
+            return;
+        }
+
+        let mut tmxmove = momx.mul(best_frac);
+        let mut tmymove = momy.mul(best_frac);
+        let ld = level.lines[slide_line_idx];
+        let (cur_x, cur_y) = {
+            let mo = &level.things[idx];
+            (mo.x, mo.y)
+        };
+        hit_slide_line(cur_x, cur_y, &ld, &mut tmxmove, &mut tmymove);
+
+        let (next_x, next_y) = {
+            let mo = &mut level.things[idx];
+            mo.momx = tmxmove;
+            mo.momy = tmymove;
+            (mo.x + tmxmove, mo.y + tmymove)
+        };
+
+        if try_move_mobj(level, body, idx, next_x, next_y, rng).moved {
+            return;
+        }
+    }
+}
+
+fn stairstep_mobj(level: &mut Level, body: &mut PlayerBody, idx: usize, rng: &mut DoomRng) {
+    let (x, y, momx, momy) = {
+        let mo = &level.things[idx];
+        (mo.x, mo.y, mo.momx, mo.momy)
+    };
+    if !try_move_mobj(level, body, idx, x, y + momy, rng).moved {
+        let _ = try_move_mobj(level, body, idx, x + momx, y, rng);
     }
 }
 
@@ -656,7 +789,7 @@ struct PathIntercept {
 /// adjacent BSS globals (`bmapwidth`, `bmaporgx`, `bmaporgy`, `bmapheight`).
 fn emulate_intercepts_overrun(level: &mut Level, num_intercepts: usize, frac: i32, is_line: bool) {
     const MAXINTERCEPTS_ORIGINAL: usize = 128;
-    if num_intercepts <= MAXINTERCEPTS_ORIGINAL {
+    if !level.overrun_intercept_emulate || num_intercepts <= MAXINTERCEPTS_ORIGINAL {
         return;
     }
     let location = (num_intercepts - MAXINTERCEPTS_ORIGINAL - 1) * 12;
@@ -996,7 +1129,7 @@ pub fn aim_line_attack_from(
                 };
             }
             PathInterceptKind::Player => {
-                if shooter == TargetRef::Player(cbody.player_index) || cbody.health <= 0 {
+                if shooter == TargetRef::Player(cbody.player_index) || !cbody.mobj_alive() {
                     continue;
                 }
                 let dist = attackrange.mul(inc.frac);
@@ -1091,34 +1224,6 @@ pub fn line_attack_from(
 
     let cbody = *crate::player::pbody(level, body, level.consoleplayer);
     let mut intercepts = collect_path_intercepts(level, Some(&cbody), x1, y1, x2, y2, true);
-    if rng.trace_sim {
-        eprintln!(
-            "[LINEATK] shootz={} aimslope={} angle={} intercepts={} org=({},{})",
-            shootz.0,
-            aimslope.0,
-            angle,
-            intercepts.len(),
-            level.blockmap.orgx.0 >> 16,
-            level.blockmap.orgy.0 >> 16
-        );
-        if let Some(th) = level.things.get(72) {
-            let bx = (th.x.0 - level.blockmap.orgx.0) >> MAPBLOCKSHIFT;
-            let by = (th.y.0 - level.blockmap.orgy.0) >> MAPBLOCKSHIFT;
-            let bidx = (by as usize) * (level.blockmap.width as usize) + (bx as usize);
-            eprintln!(
-                "[LINEATK] thing72=({},{}) cell=({},{}) head={:?} ray=({},{})->({},{})",
-                th.x.0,
-                th.y.0,
-                bx,
-                by,
-                level.blocklinks.get(bidx),
-                x1.0,
-                y1.0,
-                x2.0,
-                y2.0
-            );
-        }
-    }
 
     while let Some((min_pos, &inc)) = intercepts
         .iter()
@@ -1160,12 +1265,6 @@ pub fn line_attack_from(
                 }
 
                 if hit_line {
-                    if rng.trace_sim {
-                        eprintln!(
-                            "[LINEATK] HIT LINE idx={} frac={} flags={}",
-                            line_idx, inc.frac.0, ld.flags
-                        );
-                    }
                     let frac = inc.frac - Fixed(4 * FRACUNIT).div(attackrange);
                     let z = shootz + aimslope.mul(frac.mul(attackrange));
                     if let Some(f) = ld.front_sector {
@@ -1203,12 +1302,6 @@ pub fn line_attack_from(
                 let dist = attackrange.mul(inc.frac);
                 let thingtopslope = (th.z + th.height - shootz).div(dist);
                 let thingbottomslope = (th.z - shootz).div(dist);
-                if rng.trace_sim {
-                    eprintln!(
-                        "[LINEATK] THING idx={} type={:?} frac={} top={} bot={} aim={}",
-                        ti, th.mobj_type, inc.frac.0, thingtopslope.0, thingbottomslope.0, aimslope.0
-                    );
-                }
                 if thingtopslope < aimslope {
                     continue;
                 }
@@ -1239,18 +1332,12 @@ pub fn line_attack_from(
                 return;
             }
             PathInterceptKind::Player => {
-                if shooter == TargetRef::Player(cbody.player_index) || cbody.health <= 0 {
+                if shooter == TargetRef::Player(cbody.player_index) || !cbody.mobj_alive() {
                     continue;
                 }
                 let dist = attackrange.mul(inc.frac);
                 let thingtopslope = (cbody.z + crate::player::PLAYER_HEIGHT - shootz).div(dist);
                 let thingbottomslope = (cbody.z - shootz).div(dist);
-                if rng.trace_sim {
-                    eprintln!(
-                        "[LINEATK] PLAYER frac={} top={} bot={} aim={}",
-                        inc.frac.0, thingtopslope.0, thingbottomslope.0, aimslope.0
-                    );
-                }
                 if thingtopslope < aimslope {
                     continue;
                 }
@@ -1316,7 +1403,7 @@ fn explode_barrel(level: &mut Level, src_idx: usize, body: &mut PlayerBody, rng:
     if dist < 0 {
         dist = 0;
     }
-    if dist < 128 && body.player_state != crate::player::PlayerState::Dead && body.health > 0 {
+    if dist < 128 && body.mobj_alive() {
         let damage = 128 - dist;
         if !crate::cheats::player_immune_to_damage(body, damage) {
             let _ = rng.p_random(); // `P_DamageMobj` `painchance`
@@ -1355,7 +1442,7 @@ fn explode_barrel(level: &mut Level, src_idx: usize, body: &mut PlayerBody, rng:
         if level.things[ti].health <= 0 {
             level.things[ti].flags &= !(MF_SHOOTABLE | MF_SOLID);
             let r = rng.p_random() as i16;
-            if level.things[ti].doomednum == 2035 {
+            if level.things[ti].mobj_type == MobjType::MT_BARREL {
                 level.things[ti].exploding = true;
                 level.things[ti].anim_frame = 0;
                 level.things[ti].anim_tics = (5 - (r & 3)).max(1);
@@ -1371,7 +1458,7 @@ pub fn tick_things(level: &mut Level, body: &mut PlayerBody, rng: &mut DoomRng) 
         if !level.things[ti].active {
             continue;
         }
-        if crate::things::step_thing_anim(&mut level.things[ti]) {
+        if crate::things::step_thing_anim(&mut level.things[ti], &level.tables) {
             explode_barrel(level, ti, body, rng);
         }
         let th = level.things[ti];
@@ -1505,7 +1592,7 @@ fn check_position_mobj_raw(
     y: Fixed,
     rng: &mut DoomRng,
 ) -> (bool, MobjPositionCheck) {
-    use crate::info::{MobjType, MOBJINFO};
+    use crate::info::MobjType;
     use crate::things::{TargetRef, MF_MISSILE, MF_NOCLIP, MF_SKULLFLY};
 
     let (radius, height, mz, tmflags, mover_type, mover_target) = {
@@ -1599,13 +1686,13 @@ fn check_position_mobj_raw(
                     cur = level.player_bnext;
                     let ci = level.consoleplayer;
                     let cb = *crate::player::pbody(level, body, ci);
-                    if cb.health > 0 {
+                    if cb.mobj_alive() {
                         let blockdist = cb.radius.0 + radius.0;
                         if (cb.x.0 - x.0).wrapping_abs() < blockdist
                             && (cb.y.0 - y.0).wrapping_abs() < blockdist
                         {
                             if (tmflags & MF_SKULLFLY) != 0 {
-                                let info = &MOBJINFO[mover_type as usize];
+                                let info = level.tables.mobjinfo[mover_type as usize];
                                 let damage = ((rng.p_random() as i32 % 8) + 1) * info.damage;
                                 crate::inter::damage_mobj(
                                     level,
@@ -1626,7 +1713,7 @@ fn check_position_mobj_raw(
                             if (tmflags & MF_MISSILE) != 0 {
                                 if mz <= cb.z + cb.height && mz + height >= cb.z {
                                     if mover_target != Some(TargetRef::Player(ci)) {
-                                        let info = &MOBJINFO[mover_type as usize];
+                                        let info = level.tables.mobjinfo[mover_type as usize];
                                         let damage = ((rng.p_random() as i32 % 8) + 1) * info.damage;
                                         crate::inter::damage_mobj(
                                             level,
@@ -1664,7 +1751,7 @@ fn check_position_mobj_raw(
 
                 // Skulls slamming into things
                 if (tmflags & MF_SKULLFLY) != 0 {
-                    let info = &MOBJINFO[mover_type as usize];
+                    let info = level.tables.mobjinfo[mover_type as usize];
                     let damage = ((rng.p_random() as i32 % 8) + 1) * info.damage;
                     crate::inter::damage_mobj(
                         level,
@@ -1677,7 +1764,7 @@ fn check_position_mobj_raw(
                     );
                     let tm = level.tmthing.unwrap_or(mover_idx);
                     if tm < level.things.len() && level.things[tm].active {
-                        let tm_spawn = MOBJINFO[level.things[tm].mobj_type as usize].spawnstate;
+                        let tm_spawn = level.tables.mobjinfo[level.things[tm].mobj_type as usize].spawnstate;
                         level.things[tm].flags &= !MF_SKULLFLY;
                         level.things[tm].momx = Fixed::ZERO;
                         level.things[tm].momy = Fixed::ZERO;
@@ -1694,7 +1781,7 @@ fn check_position_mobj_raw(
                     }
                     if let Some(tref) = mover_target {
                         let orig_type = match tref {
-                            TargetRef::Player(pi) => MobjType::MT_PLAYER,
+                            TargetRef::Player(_pi) => MobjType::MT_PLAYER,
                             TargetRef::Mobj(oi) => level.things[oi].mobj_type,
                         };
                         let same_species = orig_type == thing.mobj_type
@@ -1722,7 +1809,7 @@ fn check_position_mobj_raw(
                         }
                         continue;
                     }
-                    let info = &MOBJINFO[mover_type as usize];
+                    let info = level.tables.mobjinfo[mover_type as usize];
                     let damage = ((rng.p_random() as i32 % 8) + 1) * info.damage;
                     crate::inter::damage_mobj(
                         level,
@@ -1745,16 +1832,34 @@ fn check_position_mobj_raw(
                             let skill = level.skill;
                             let netgame = level.netgame;
                             let deathmatch = level.deathmatch;
-                            // Vanilla uses `toucher->z`/`toucher->height` for reach
-                            // and `toucher->player` for the inventory update; the
+                            // Vanilla uses `toucher->z`/`toucher->height`/
+                            // `toucher->health` for reach and dead checks and
+                            // `toucher->player` for the inventory update; the
                             // voodoo doll's mobj is separate from the active body.
+                            let toucher_health = level.things[mover_idx].health;
                             let (picked, sfx) = if owner == body.player_index {
                                 crate::things::touch_special_thing_net_with_toucher(
-                                    &thing, body, mz, height, skill, netgame, deathmatch,
+                                    &thing,
+                                    body,
+                                    &level.tables,
+                                    mz,
+                                    height,
+                                    toucher_health,
+                                    skill,
+                                    netgame,
+                                    deathmatch,
                                 )
                             } else if let Some(pb) = level.pbodies[owner].as_mut() {
                                 crate::things::touch_special_thing_net_with_toucher(
-                                    &thing, pb, mz, height, skill, netgame, deathmatch,
+                                    &thing,
+                                    pb,
+                                    &level.tables,
+                                    mz,
+                                    height,
+                                    toucher_health,
+                                    skill,
+                                    netgame,
+                                    deathmatch,
                                 )
                             } else {
                                 (false, None)
@@ -2065,14 +2170,14 @@ pub fn change_sector(
                         }
                     }
                     if !fits {
-                        if body.health <= 0 {
+                        if body.mobj_health <= 0 {
                             // Vanilla `PIT_ChangeSector` (`doom_og/p_map.c:1268-1279`):
                             // crunch dead bodies to `S_GIBS` (zero height/radius, drop
                             // solidity). The next height clip then uses the zero-radius
                             // bounding box, matching corpse behavior under crushed floors.
                             body.height = Fixed::ZERO;
                             body.radius = Fixed::ZERO;
-                        } else if body.health > 0 {
+                        } else if body.mobj_health > 0 {
                             nofit = true;
                             if crunch && (leveltime & 3) == 0 {
                                 crate::inter::damage_mobj(
@@ -2194,7 +2299,11 @@ pub fn teleport_move(
         TargetRef::Player(pi) => crate::player::pbody(level, body, pi).radius,
         TargetRef::Mobj(idx) => level.things[idx].radius,
     };
-    let is_player = matches!(mover, TargetRef::Player(_));
+    // Vanilla `PIT_StompThing` (`doom_og/p_map.c:102`) allows telefrag when
+    // `tmthing->player` is set, even on non-boss maps. A voodoo doll is a
+    // player-owned `MT_PLAYER` mobj, so it takes the player path too.
+    let is_player = matches!(mover, TargetRef::Player(_))
+        || matches!(mover, TargetRef::Mobj(idx) if level.things[idx].is_voodoo_doll);
 
     let left = x - radius;
     let right = x + radius;
@@ -2219,7 +2328,7 @@ pub fn teleport_move(
     let bm_width = bm.width as usize;
 
     // If a monster is teleporting, also check against the PlayerBody (which is not in blocklinks).
-    if !is_player && body.health > 0 {
+    if !is_player && body.mobj_alive() {
         let blockdist = body.radius + radius;
         if Fixed((body.x.0 - x.0).abs()) < blockdist && Fixed((body.y.0 - y.0).abs()) < blockdist {
             if level.map != 30 {
@@ -2247,7 +2356,7 @@ pub fn teleport_move(
                     let ci = level.consoleplayer;
                     if mover != TargetRef::Player(ci) {
                         let cb = *crate::player::pbody(level, body, ci);
-                        if cb.health > 0 {
+                        if cb.mobj_alive() {
                             let blockdist = cb.radius + radius;
                             if Fixed((cb.x.0 - x.0).abs()) < blockdist
                                 && Fixed((cb.y.0 - y.0).abs()) < blockdist
@@ -2306,7 +2415,7 @@ pub fn teleport_move(
 
     // Move is ok: link the thing into its new position.
     match mover {
-        TargetRef::Player(pi) => {
+        TargetRef::Player(_pi) => {
             level.player_unlink(body.player_index);
             body.floorz = tmfloorz;
             body.ceilingz = tmceilingz;

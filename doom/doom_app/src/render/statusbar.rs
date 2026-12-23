@@ -7,7 +7,7 @@ use crate::render::{
 use doom_sim::player::PlayerBody;
 use doom_sim::rng::RNDTABLE;
 use doom_sim::tables::{point_to_angle2, ANG180, ANG45};
-use doom_sim::weapons::{WeaponState, AM_NOAMMO};
+use doom_sim::weapons::AM_NOAMMO;
 
 // Vanilla status bar face constants (`doom_og/st_stuff.c:96-126`).
 const TICRATE: i32 = 35;
@@ -436,7 +436,7 @@ impl StatusBar {
         }
 
         // Ready weapon ammo (right-aligned at x=44, y=171)
-        let ammo_type = WeaponState::weapon_ammo_type(body.weapons.ready_weapon);
+        let ammo_type = body.weapons.ammo_type_for(body.weapons.ready_weapon);
         if ammo_type != AM_NOAMMO {
             self.draw_num(fb, pal_u32, 44, 171, body.weapons.ammo[ammo_type], 3, true);
         }

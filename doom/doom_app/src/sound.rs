@@ -8,10 +8,11 @@
 //! - Clean `origin` clearing on channel stop
 //! - DMX 16-byte start/end pad stripping
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use doom_sim::deh::DehState;
 use doom_sim::fixed::{Fixed, FRACBITS, FRACUNIT};
 use doom_sim::intermission::GameMode;
 use doom_sim::level::point_to_angle;
@@ -156,6 +157,55 @@ const NORM_SEP: i32 = 128;
 struct SfxMeta {
     lump_suffix: &'static str,
     priority: i32,
+}
+
+/// Vanilla `S_sfx[]` link target used by `I_GetSfxLumpNum`
+/// (`doom_sfx.h`/`sounds.c`): `sfx_chgun` links to `sfx_pistol`.
+#[inline]
+fn sfx_linked_lump_id(id: SfxId) -> SfxId {
+    match id {
+        SfxId::Chgun => SfxId::Pistol,
+        _ => id,
+    }
+}
+
+/// Current `DS<name>` WAD lump for a sound, applying `[SOUNDS]`/legacy `Text`
+/// renames from `deh`. DeH sound names are stored without DSDA's internal `ds`
+/// prefix, and `chgun` resolves through its Vanilla `pistol` link.
+fn sfx_lump_name(deh: &DehState, id: SfxId) -> String {
+    let source = sfx_linked_lump_id(id);
+    let meta = sfx_meta(source);
+    let raw = deh.sfx_name(source as usize).unwrap_or(meta.lump_suffix.as_bytes());
+    let mut out = String::with_capacity(2 + raw.len());
+    out.push_str("DS");
+    out.push_str(&String::from_utf8_lossy(raw).to_ascii_uppercase());
+    out
+}
+
+/// Current `D_<name>` WAD lump for a music track, applying `[MUSIC]`/legacy
+/// `Text` renames from `deh` (DSDA `dsda_LegacyMusicIndexToLumpNum`).
+fn music_lump_name(deh: &DehState, id: MusicId) -> Option<String> {
+    let default_name = id.lump_name()?;
+    let raw = deh.music_name(id as usize);
+    match raw {
+        Some(bytes) if !bytes.is_empty() => {
+            let name = String::from_utf8_lossy(bytes);
+            Some(format!("D_{}", name.to_ascii_uppercase()))
+        }
+        _ => Some(default_name.to_string()),
+    }
+}
+
+/// DSDA pitch-step lookup (`i_sound.c:steptable`): `1.2^((pitch - 128)/64)`.
+/// Vanilla `NORM_PITCH` is 128 and negative `S_sfx[]::pitch` means normal pitch.
+fn pitch_scaled_step_fp(sample_rate: u32, output_rate: u32, pitch: i32) -> u64 {
+    let base = ((sample_rate as u64) << 16) / (output_rate.max(1) as u64);
+    let pitch = if pitch < 0 { 128 } else { pitch.clamp(0, 255) };
+    if pitch == 128 {
+        return base;
+    }
+    let factor = 1.2_f64.powf((pitch as f64 - 128.0) / 64.0);
+    ((sample_rate as f64 / output_rate.max(1) as f64) * factor * 65536.0) as u64
 }
 
 fn sfx_meta(id: SfxId) -> SfxMeta {
@@ -457,6 +507,11 @@ pub struct DoomSound {
     mus_paused: bool,
     /// Active mixing channel limit (`1..=NUM_CHANNELS`, from `snd_channels`).
     num_channels: usize,
+    /// Active DeH/BEX sound/music name tables and SFX priority/pitch overrides.
+    deh: DehState,
+    /// Renamed music lumps already reported missing, so fallback warnings are
+    /// emitted once per track rather than on every map change.
+    warned_missing_music: HashSet<String>,
 }
 
 impl DoomSound {
@@ -468,6 +523,7 @@ impl DoomSound {
         menu_sfx_volume: u8,
         menu_music_volume: u8,
         soundfont_path: Option<&Path>,
+        deh: &DehState,
     ) -> Self {
         let mixer = Arc::new(Mutex::new(MixerState::new()));
         let music: Arc<Mutex<Option<MusicPlayer>>> = Arc::new(Mutex::new(None));
@@ -532,6 +588,8 @@ impl DoomSound {
             mus_playing: None,
             mus_paused: false,
             num_channels: NUM_CHANNELS,
+            deh: deh.clone(),
+            warned_missing_music: HashSet::new(),
         };
         sound.set_sfx_volume(menu_sfx_volume);
         sound.set_music_volume(menu_music_volume);
@@ -583,11 +641,30 @@ impl DoomSound {
 
         self.stop_music();
 
-        let Some(lump_name) = id.lump_name() else {
+        let Some(lump_name) = music_lump_name(&self.deh, id) else {
             return;
         };
-        let Some(data) = stack.lump_data_by_name(lump_name) else {
-            return;
+        let default_name = id.lump_name();
+        let data = match stack.lump_data_by_name(&lump_name) {
+            Some(data) => data,
+            None => {
+                let Some(default_name) = default_name else {
+                    return;
+                };
+                if default_name.eq_ignore_ascii_case(&lump_name) {
+                    return;
+                }
+                if self.warned_missing_music.insert(lump_name.clone()) {
+                    eprintln!(
+                        "Vudu Music: missing renamed lump '{}', falling back to '{}'",
+                        lump_name, default_name
+                    );
+                }
+                let Some(data) = stack.lump_data_by_name(default_name) else {
+                    return;
+                };
+                data
+            }
         };
 
         if let Ok(mut mp) = self.music.lock() {
@@ -682,13 +759,24 @@ impl DoomSound {
             .map(Arc::new);
 
         for id in all_ids {
-            let meta = sfx_meta(id);
-            let lump_name = format!("DS{}", meta.lump_suffix.to_ascii_uppercase());
-            let data = stack
+            let meta = sfx_meta(sfx_linked_lump_id(id));
+            let default_lump = format!("DS{}", meta.lump_suffix.to_ascii_uppercase());
+            let lump_name = sfx_lump_name(&self.deh, id);
+            let mut data = stack
                 .lump_data_by_name(&lump_name)
                 .and_then(parse_dmx_lump)
-                .map(Arc::new)
-                .or_else(|| fallback.clone());
+                .map(Arc::new);
+            if data.is_none() && !lump_name.eq_ignore_ascii_case(&default_lump) {
+                eprintln!(
+                    "Vudu Audio: missing renamed sound lump '{}', falling back to '{}'",
+                    lump_name, default_lump
+                );
+                data = stack
+                    .lump_data_by_name(&default_lump)
+                    .and_then(parse_dmx_lump)
+                    .map(Arc::new);
+            }
+            let data = data.or_else(|| fallback.clone());
             if let Some(d) = data {
                 self.cache.insert(id, d);
             }
@@ -753,7 +841,10 @@ impl DoomSound {
                 let Some(data) = self.cache.get(&sfx).cloned() else {
                     return;
                 };
-                let meta = sfx_meta(sfx);
+                let priority = self
+                    .deh
+                    .sfx_priority(sfx as usize)
+                    .unwrap_or_else(|| sfx_meta(sfx).priority);
                 let (vol, sep, origin_id, origin_xy) = match origin {
                     SoundOrigin::Global => (
                         self.snd_sfx_volume,
@@ -784,7 +875,10 @@ impl DoomSound {
                 };
 
                 let (left_vol, right_vol) = stereo_vols(vol, sep);
-                let step_fp = ((data.sample_rate as u64) << 16) / (self.output_rate.max(1) as u64);
+                let step_fp = match self.deh.sfx_pitch(sfx as usize) {
+                    Some(pitch) => pitch_scaled_step_fp(data.sample_rate, self.output_rate, pitch),
+                    None => ((data.sample_rate as u64) << 16) / (self.output_rate.max(1) as u64),
+                };
 
                 if let Ok(mut m) = self.mixer.lock() {
                     // Vanilla `S_StartSound` calls `S_StopSound(origin)` before
@@ -801,13 +895,13 @@ impl DoomSound {
                     let active_slice = &m.channels[..self.num_channels];
                     let mut slot = active_slice.iter().position(|c| !c.active);
                     if slot.is_none() {
-                        slot = active_slice.iter().position(|c| c.priority >= meta.priority);
+                        slot = active_slice.iter().position(|c| c.priority >= priority);
                     }
                     if let Some(cnum) = slot {
                         let ch = &mut m.channels[cnum];
                         ch.active = true;
                         ch.sfx_id = sfx;
-                        ch.priority = meta.priority;
+                        ch.priority = priority;
                         ch.origin_id = origin_id;
                         ch.origin_xy = origin_xy;
                         ch.data = Some(data);
@@ -850,5 +944,74 @@ impl DoomSound {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_deh_sfx_and_music_lump_names_match_vanilla() {
+        let deh = DehState::new();
+        assert_eq!(sfx_lump_name(&deh, SfxId::Pistol), "DSPISTOL");
+        // `sfx_chgun` links to `sfx_pistol` for its WAD lump.
+        assert_eq!(sfx_lump_name(&deh, SfxId::Chgun), "DSPISTOL");
+        assert_eq!(sfx_lump_name(&deh, SfxId::Sawidl), "DSSAWIDL");
+        assert_eq!(music_lump_name(&deh, MusicId::None), None);
+        assert_eq!(
+            music_lump_name(&deh, MusicId::E1m1).as_deref(),
+            Some("D_E1M1")
+        );
+        assert_eq!(
+            music_lump_name(&deh, MusicId::ReadM).as_deref(),
+            Some("D_READ_M")
+        );
+        assert_eq!(deh.sfx_priority(SfxId::Pistol as usize), None);
+        assert_eq!(deh.sfx_pitch(SfxId::Pistol as usize), None);
+    }
+
+    #[test]
+    fn deh_renamed_sfx_and_music_resolve_to_uppercase_lump_names() {
+        let mut deh = DehState::new();
+        deh.sfx_current[SfxId::Shotgn as usize] = b"newgun".to_vec();
+        assert_eq!(sfx_lump_name(&deh, SfxId::Shotgn), "DSNEWGUN");
+        // Renaming `chgun` does not change its linked `pistol` lump name.
+        deh.sfx_current[SfxId::Chgun as usize] = b"other".to_vec();
+        assert_eq!(sfx_lump_name(&deh, SfxId::Chgun), "DSPISTOL");
+
+        deh.music_current[MusicId::E1m1 as usize] = b"newmus".to_vec();
+        assert_eq!(
+            music_lump_name(&deh, MusicId::E1m1).as_deref(),
+            Some("D_NEWMUS")
+        );
+        // Default tracks remain unchanged.
+        assert_eq!(
+            music_lump_name(&deh, MusicId::E1m2).as_deref(),
+            Some("D_E1M2")
+        );
+    }
+
+    #[test]
+    fn deh_sound_priority_and_pitch_overrides_apply_but_keep_normal_pitch() {
+        let mut deh = DehState::new();
+        deh.sfx_priority_override[SfxId::Shotgn as usize] = Some(96);
+        deh.sfx_pitch_override[SfxId::Shotgn as usize] = Some(160);
+        assert_eq!(deh.sfx_priority(SfxId::Shotgn as usize), Some(96));
+        assert_eq!(deh.sfx_pitch(SfxId::Shotgn as usize), Some(160));
+
+        // NORM_PITCH (128) and negative pitch use the exact existing integer
+        // step formula, so no-DeH playback stays byte-for-byte unchanged.
+        let base = (22_050u64 << 16) / 44_100u64;
+        assert_eq!(pitch_scaled_step_fp(22_050, 44_100, 128), base);
+        assert_eq!(pitch_scaled_step_fp(22_050, 44_100, -1), base);
+        assert_eq!(pitch_scaled_step_fp(22_050, 44_100, 128), base);
+
+        // DSDA `steptable[192] = 1.2^1 * 65536` at 1:1 sample/output rate.
+        let step_192 = pitch_scaled_step_fp(44_100, 44_100, 192);
+        assert!((78_640..=78_646).contains(&step_192), "step={step_192}");
+        // Zero clamps cleanly at the low end of DSDA's pitch table.
+        let step_0 = pitch_scaled_step_fp(44_100, 44_100, 0);
+        assert!(step_0 > 0 && step_0 < 65_536);
     }
 }

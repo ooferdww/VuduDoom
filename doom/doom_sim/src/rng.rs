@@ -27,12 +27,11 @@ pub struct DoomRng {
     rnd_index: u8,
     prnd_index: u8,
     pub trace: bool,
-    pub trace_sim: bool,
 }
 
 impl DoomRng {
     pub const fn new() -> Self {
-        Self { rnd_index: 0, prnd_index: 0, trace: false, trace_sim: false }
+        Self { rnd_index: 0, prnd_index: 0, trace: false }
     }
 
     pub fn clear(&mut self) {

@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 
-use doom_wad::map::{MapLumps, ML_TWOSIDED, NF_SUBSECTOR};
+use doom_wad::map::{normalize_name8, MapLumps, ML_TWOSIDED, NF_SUBSECTOR};
 use doom_wad::stack::WadStack;
 
 use crate::compat::{CompatFlags, ULTIMATE_DOOM_BASE};
 use crate::doors::DoorThinker;
 use crate::fixed::{Fixed, FRACBITS, FRACUNIT};
-use crate::info::{mobj_type_by_doomednum, state_tics, MobjType, MOBJINFO, STATES};
+use crate::game_tables::GameTables;
+use crate::info::MobjType;
 use crate::intermission::ExitKind;
 use crate::lights::{spawn_sector_light_specials, LightThinker};
 use crate::rng::DoomRng;
@@ -14,8 +15,9 @@ use crate::specials::{CeilingThinker, FloorThinker, PlatThinker};
 use crate::switches::Button;
 use crate::weapons::{Missile, Puff};
 use crate::things::{
-    thing_anim_frames, MapThingSpawn, Mobj, TargetRef, MF_AMBUSH, MF_COUNTKILL,
-    MF_NOBLOCKMAP, MF_NOSECTOR, MF_SPAWNCEILING,
+    MapThingSpawn, Mobj, TargetRef, MF_AMBUSH, MF_CORPSE, MF_COUNTKILL, MF_DROPOFF, MF_FLOAT,
+    MF_NOBLOCKMAP, MF_NOGRAVITY, MF_NOSECTOR, MF_SHOOTABLE, MF_SKULLFLY, MF_SOLID,
+    MF_SPAWNCEILING,
 };
 use crate::tables::{slope_div, tan_to_angle, ANG180, ANG270, ANG45, ANG90};
 
@@ -83,6 +85,14 @@ pub struct SideDef {
     pub bottom_tex: [u8; 8],
     pub mid_tex: [u8; 8],
     pub sector: usize,
+}
+
+/// Vanilla `skyflatnum`/`R_FlatNumForName("F_SKY1")` match: WAD flat names are
+/// case-insensitive (`W_CheckNumForName` uses `strncasecmp`), so PWADs that
+/// author sector flats as `f_sky1` still mean the sky flat.
+#[inline]
+pub fn is_sky_flat(name: &[u8; 8]) -> bool {
+    normalize_name8(name) == *b"F_SKY1\0\0"
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,6 +281,10 @@ pub struct Level {
     /// sets `numspechit = 0` at entry (even if the move fails), which terminates
     /// the `while (numspechit--)` special-line loop in `P_TryMove` (cl2 parity).
     pub spechit_reset: bool,
+    /// DSDA/PrBoom+ demo-footer `overrun_spechit_emulate` switch.
+    pub overrun_spechit_emulate: bool,
+    /// DSDA/PrBoom+ demo-footer `overrun_intercept_emulate` switch.
+    pub overrun_intercept_emulate: bool,
     pub texture_heights: HashMap<[u8; 8], Fixed>,
     pub texture0_height: Fixed,
     pub total_secrets: u32,
@@ -307,6 +321,8 @@ pub struct Level {
     pub iquetail: usize,
     /// Optional `-timer` / `-avg` deathmatch level timer in tics (`p_spec.c`).
     pub level_timer_tics: Option<i32>,
+    /// Active mutable game tables (Vanilla defaults or DeH/BEX patched).
+    pub tables: GameTables,
 }
 
 impl Level {
@@ -315,20 +331,12 @@ impl Level {
         Self::from_map_lumps_with_options(lumps, 3, false)
     }
 
-    /// Normalize an 8-byte WAD texture name to uppercase, zero-padded after the first NUL.
-    #[inline]
-    fn normalize_tex_name(raw: &[u8; 8]) -> [u8; 8] {
-        let mut out = [0u8; 8];
-        for i in 0..8 {
-            if raw[i] == 0 {
-                break;
-            }
-            out[i] = raw[i].to_ascii_uppercase();
-        }
-        out
+    /// Parse `TEXTURE1` and optional `TEXTURE2` heights for Vanilla `raiseToTexture` (`r_data.c`).
+    pub fn apply_overrun_config(&mut self, cfg: crate::demo::DemoOverrunConfig) {
+        self.overrun_spechit_emulate = cfg.spechit_emulate;
+        self.overrun_intercept_emulate = cfg.intercept_emulate;
     }
 
-    /// Parse `TEXTURE1` and optional `TEXTURE2` heights for Vanilla `raiseToTexture` (`r_data.c`).
     pub fn load_texture_heights(&mut self, stack: &WadStack) {
         self.texture_heights.clear();
         let mut first_set = false;
@@ -356,7 +364,7 @@ impl Level {
                 }
                 let mut raw = [0u8; 8];
                 raw.copy_from_slice(&data[off..off + 8]);
-                let name = Self::normalize_tex_name(&raw);
+                let name = normalize_name8(&raw);
                 let height = i16::from_le_bytes([data[off + 14], data[off + 15]]) as i32;
                 let fixed_h = Fixed::from_int(height);
                 if !first_set {
@@ -376,7 +384,7 @@ impl Level {
         if raw[0] == 0 || raw[0] == b'-' {
             return self.texture0_height;
         }
-        let key = Self::normalize_tex_name(raw);
+        let key = normalize_name8(raw);
         self.texture_heights
             .get(&key)
             .copied()
@@ -423,6 +431,18 @@ impl Level {
         compat: CompatFlags,
         rng: &mut DoomRng,
     ) -> Option<Self> {
+        Self::from_map_lumps_with_netgame_tables(lumps, skill, nomonsters, net, compat, GameTables::vanilla(), rng)
+    }
+
+    pub fn from_map_lumps_with_netgame_tables(
+        lumps: &MapLumps,
+        skill: u8,
+        nomonsters: bool,
+        net: crate::player::NetGameConfig,
+        compat: CompatFlags,
+        tables: GameTables,
+        rng: &mut DoomRng,
+    ) -> Option<Self> {
         let blockmap = Blockmap::parse(&lumps.blockmap)?;
 
         let vertexes: Vec<Vertex> = lumps
@@ -445,7 +465,7 @@ impl Level {
                 tag: s.tag,
                 floor_pic: s.floor_pic,
                 ceiling_pic: s.ceiling_pic,
-                ceiling_is_sky: s.ceiling_pic.starts_with(b"F_SKY1"),
+                ceiling_is_sky: is_sky_flat(&s.ceiling_pic),
                 has_special_data: false,
                 lines: Vec::new(),
                 soundtarget: None,
@@ -716,6 +736,8 @@ impl Level {
             game_time: 0,
             floatok: false,
             spechit_reset: false,
+            overrun_spechit_emulate: true,
+            overrun_intercept_emulate: true,
             texture_heights: HashMap::new(),
             texture0_height: Fixed::from_int(64),
             total_secrets: 0,
@@ -747,6 +769,7 @@ impl Level {
             iquehead: 0,
             iquetail: 0,
             level_timer_tics: None,
+            tables,
         };
 
         let skill_bit: i16 = match skill {
@@ -805,8 +828,8 @@ impl Level {
                     let sec_idx = level.subsectors.get(ss_idx).map(|s| s.sector).unwrap_or(0);
                     let floorz = level.sectors[sec_idx].floor_height;
                     let ceilingz = level.sectors[sec_idx].ceiling_height;
-                    let info = &MOBJINFO[MobjType::MT_PLAYER as usize];
-                    let st = &STATES[info.spawnstate as usize];
+                    let info = &level.tables.mobjinfo[MobjType::MT_PLAYER as usize];
+                    let st = &level.tables.states[info.spawnstate as usize];
                     let angle = ANG45.wrapping_mul((mt.angle / 45) as u32);
                     let thing_idx = level.things.len();
                     level.things.push(Mobj {
@@ -878,7 +901,7 @@ impl Level {
                         } else {
                             ((deg as f64) * (4_294_967_296.0 / 360.0)).round() as u32
                         };
-                        let mut pb = crate::player::PlayerBody::spawn(x, y, floorz, ceilingz, bam);
+                        let mut pb = crate::player::PlayerBody::spawn_with_tables(&level.tables, x, y, floorz, ceilingz, bam);
                         pb.player_index = p_idx;
                         pb.usedown = true;
                         pb.attackdown = true;
@@ -911,10 +934,10 @@ impl Level {
                 continue;
             }
 
-            let Some(mobj_type) = mobj_type_by_doomednum(mt.thing_type) else {
+            let Some(mobj_type) = level.tables.mobj_type_by_doomednum(mt.thing_type) else {
                 continue;
             };
-            let info = &MOBJINFO[mobj_type as usize];
+            let info = &level.tables.mobjinfo[mobj_type as usize];
             // Vanilla `p_mobj.c:764`: suppress `MF_NOTDMATCH` (keys) in deathmatch
             if level.deathmatch != 0 && (info.flags & crate::things::MF_NOTDMATCH) != 0 {
                 continue;
@@ -934,8 +957,8 @@ impl Level {
 
             let thing_idx = level.things.len();
             let lastlook = (rng.p_random() % 4) as u8; // `P_SpawnMobj` `lastlook = P_Random() % MAXPLAYERS`
-            let st = &STATES[info.spawnstate as usize];
-            let base_tics = state_tics(info.spawnstate, fast_monsters);
+            let st = &level.tables.states[info.spawnstate as usize];
+            let base_tics = level.tables.state_tics(info.spawnstate, fast_monsters);
             let tics = if base_tics > 0 {
                 1 + (rng.p_random() as i32 % base_tics) // `P_SpawnMapThing` (`p_mobj.c:788`)
             } else {
@@ -952,11 +975,7 @@ impl Level {
                 flags |= MF_AMBUSH; // `MTF_AMBUSH`
             }
             let angle = ANG45.wrapping_mul((mt.angle / 45) as u32);
-            let legacy_anim_tics = if thing_anim_frames(mt.thing_type)[0].tics > 0 {
-                tics as i16
-            } else {
-                -1
-            };
+            let legacy_anim_tics = if st.tics > 0 { tics as i16 } else { -1 };
 
             level.things.push(Mobj {
                 doomednum: mt.thing_type,
@@ -1149,13 +1168,16 @@ impl Level {
         mo.momz = body.momz;
         mo.height = body.height;
         mo.radius = body.radius;
-        mo.health = body.health;
+        mo.health = body.mobj_health;
         if crate::cheats::player_noclip(body) {
             mo.flags |= crate::things::MF_NOCLIP;
         } else {
             mo.flags &= !crate::things::MF_NOCLIP;
         }
-        if body.player_state == crate::player::PlayerState::Dead {
+        // Vanilla clears the player mobj's flags only when that mobj is
+        // killed (`p_inter.c:675-717`); voodoo-doll death leaves the main
+        // `player->mo` shootable/solid.
+        if body.mobj_health <= 0 {
             mo.flags &= !(crate::things::MF_SHOOTABLE
                 | crate::things::MF_FLOAT
                 | crate::things::MF_SKULLFLY
@@ -1425,8 +1447,17 @@ impl Level {
     }
 
     /// Vanilla `P_FindNextHighestFloor` (`p_spec.c`).
+    ///
+    /// Matches Chocolate-Doom's vanilla stack-overflow emulation
+    /// (`chocolate-doom/p_spec.c:331-402`): the original DOS executable keeps
+    /// scanning past `MAX_ADJOINING_SECTORS` (20); at `h == 21` the stack
+    /// overflow also updates the running `height` threshold, and the returned
+    /// minimum searches all 22 stored entries. Vudu previously broke at 20
+    /// entries, which picked the wrong target height on PRCP MAP25 sector 383.
     pub fn find_next_highest_floor(&self, sector_idx: usize, current_height: Fixed) -> Fixed {
+        const MAX_ADJOINING_SECTORS: usize = 20;
         let mut heights = Vec::new();
+        let mut height = current_height;
         for &line_idx in &self.sectors[sector_idx].lines {
             let ld = &self.lines[line_idx];
             if (ld.flags & ML_TWOSIDED) == 0 {
@@ -1438,11 +1469,18 @@ impl Level {
                 ld.front_sector
             };
             if let Some(oi) = other_idx {
-                if self.sectors[oi].floor_height > current_height {
-                    heights.push(self.sectors[oi].floor_height);
-                    if heights.len() >= 20 {
+                let other_floor = self.sectors[oi].floor_height;
+                if other_floor > height {
+                    if heights.len() == MAX_ADJOINING_SECTORS + 1 {
+                        // Emulation of the vanilla stack overflow at h == 21
+                        // (`chocolate-doom/p_spec.c:356-359`).
+                        height = other_floor;
+                    } else if heights.len() >= MAX_ADJOINING_SECTORS + 2 {
+                        // Vanilla crashes at 22 overflowing sectors; avoid
+                        // simulating out-of-bounds writes here.
                         break;
                     }
+                    heights.push(other_floor);
                 }
             }
         }
@@ -1630,8 +1668,76 @@ impl Level {
         if p_idx >= crate::player::MAXPLAYERS || !self.playeringame[p_idx] {
             return 0;
         }
-        if players[p_idx].player_state == crate::player::PlayerState::Reborn {
-            players[p_idx].reborn();
+        let respawning = players[p_idx].player_state == crate::player::PlayerState::Reborn;
+        if respawning {
+            // Vanilla `G_DoReborn` (`doom_og/g_game.c:937-938`): the old player
+            // mobj stays in the world as a detached corpse (`mo->player = NULL`)
+            // and all mobj pointers to it remain valid. In Vudu, non-console
+            // players already have a mirror mobj in `things`; detach it and
+            // retarget references to it. Console players have no mirror mobj,
+            // so materialize their old mobj at the death spot.
+            let old_body = players[p_idx];
+            let old_mirror = if p_idx != self.consoleplayer {
+                self.player_mobj.get(p_idx).copied().flatten()
+            } else {
+                None
+            };
+            let corpse_idx = if let Some(idx) = old_mirror {
+                let st = self.tables.states[old_body.state as usize];
+                let mo = &mut self.things[idx];
+                mo.state = old_body.state;
+                mo.sprite = st.sprite;
+                mo.frame = st.frame;
+                mo.tics = old_body.tics;
+                mo.x = old_body.x;
+                mo.y = old_body.y;
+                mo.z = old_body.z;
+                mo.angle = old_body.angle;
+                mo.momx = old_body.momx;
+                mo.momy = old_body.momy;
+                mo.momz = old_body.momz;
+                mo.floorz = old_body.floorz;
+                mo.ceilingz = old_body.ceilingz;
+                mo.height = old_body.height;
+                mo.radius = old_body.radius;
+                mo.health = old_body.mobj_health;
+                idx
+            } else {
+                self.spawn_console_corpse(&old_body)
+            };
+            self.retarget_player_references(players, p_idx, corpse_idx);
+            // Vanilla `G_CheckSpot` (`doom_og/g_game.c:871-875`) moves the
+            // detached old player mobj into `bodyque`.
+            let slot = self.bodyqueslot % BODYQUESIZE;
+            if self.bodyqueslot >= BODYQUESIZE {
+                if let Some(evict) = self.bodyque[slot] {
+                    crate::mobj::remove_mobj(self, evict);
+                }
+            }
+            self.bodyque[slot] = Some(corpse_idx);
+            self.bodyqueslot += 1;
+            players[p_idx].reborn_with_tables(&self.tables);
+            // Vanilla `G_DoReborn` leaves the old `MT_PLAYER` mobj in its
+            // original thinker slot; it keeps sliding, cycling its death
+            // state, and can still be targeted. `P_SpawnPlayer` then appends a
+            // fresh `MT_PLAYER` mobj at the END of the thinker list
+            // (`doom_og/p_mobj.c:665`, `p_mobj.c:531`). Replace the old Player
+            // thinker slot with the detached corpse mobj and append the new
+            // live player slot at the end.
+            let mut placed = false;
+            for t in &mut self.thinker_order {
+                if matches!(*t, ThinkerRef::Player(pi) if pi == p_idx) {
+                    *t = ThinkerRef::Mobj(corpse_idx);
+                    placed = true;
+                    break;
+                }
+            }
+            if !placed {
+                self.thinker_order.push(ThinkerRef::Mobj(corpse_idx));
+            }
+            self.thinker_order
+                .retain(|t| !matches!(t, ThinkerRef::Player(pi) if *pi == p_idx));
+            self.thinker_order.push(ThinkerRef::Player(p_idx));
         }
         let x = Fixed::from_int(mthing.x as i32);
         let y = Fixed::from_int(mthing.y as i32);
@@ -1658,14 +1764,165 @@ impl Level {
         p.deltaviewheight = Fixed::ZERO;
         p.bob = Fixed::ZERO;
         p.health = 100;
+        // `P_SpawnPlayer` (`p_mobj.c:673`): `mobj->health = p->health`.
+        p.mobj_health = p.health;
         p.player_state = crate::player::PlayerState::Live;
+        // Vanilla `P_SpawnPlayer` creates a fresh `MT_PLAYER` via `P_SpawnMobj`,
+        // which initializes state/tics from `mobjinfo[MT_PLAYER].spawnstate`.
+        let spawnstate = self.tables.mobjinfo[MobjType::MT_PLAYER as usize].spawnstate;
+        p.state = spawnstate;
+        p.tics = self.tables.states[spawnstate as usize].tics;
         p.player_index = p_idx;
         p.usedown = true;
         p.attackdown = true;
         if self.deathmatch != 0 {
             p.cards = [true; 6];
         }
+        if respawning && p_idx != self.consoleplayer {
+            // Vanilla `P_SpawnPlayer` (`doom_og/p_mobj.c:665`) allocates a fresh
+            // `MT_PLAYER` mobj for the respawned player instead of reusing the
+            // detached corpse. The live body already carries the player's
+            // thinker; `player_link` refreshes and links this new mirror.
+            let info = &self.tables.mobjinfo[MobjType::MT_PLAYER as usize];
+            let st = &self.tables.states[info.spawnstate as usize];
+            let thing_idx = self.things.len();
+            self.things.push(Mobj {
+                doomednum: p_idx as i16 + 1,
+                mobj_type: MobjType::MT_PLAYER,
+                state: info.spawnstate,
+                sprite: st.sprite,
+                frame: st.frame,
+                tics: st.tics,
+                x,
+                y,
+                z: floorz,
+                angle,
+                momx: Fixed::ZERO,
+                momy: Fixed::ZERO,
+                momz: Fixed::ZERO,
+                floorz,
+                ceilingz,
+                subsector: ss_idx,
+                radius: Fixed(info.radius),
+                height: Fixed(info.height),
+                flags: info.flags,
+                health: info.spawnhealth,
+                movedir: 0,
+                movecount: 0,
+                reactiontime: if self.skill == 4 { 0 } else { info.reactiontime },
+                threshold: 0,
+                lastlook,
+                target: None,
+                tracer: None,
+                bprev: None,
+                bnext: None,
+                sprev: None,
+                snext: None,
+                is_voodoo_doll: false,
+                spawnpoint: MapThingSpawn {
+                    x: mthing.x,
+                    y: mthing.y,
+                    angle: mthing.angle,
+                    kind: p_idx as i16 + 1,
+                    options: mthing.options,
+                },
+                anim_frame: 0,
+                anim_tics: -1,
+                exploding: false,
+                active: true,
+            });
+            self.player_mobj[p_idx] = Some(thing_idx);
+        }
         lastlook
+    }
+
+    /// Materialize the old `MT_PLAYER` mobj for a respawning console player.
+    /// Non-console players already have a mirror mobj; console players use the
+    /// blockmap sentinel instead.
+    fn spawn_console_corpse(&mut self, old_body: &crate::player::PlayerBody) -> usize {
+        let info = self.tables.mobjinfo[MobjType::MT_PLAYER as usize];
+        let st = self.tables.states[old_body.state as usize];
+        let ss_idx = self.point_in_subsector(old_body.x, old_body.y);
+        let mut flags = info.flags;
+        if old_body.mobj_health <= 0 {
+            // Vanilla `P_KillMobj` (`doom_og/p_inter.c:675-681,705`).
+            flags &= !(MF_SHOOTABLE | MF_FLOAT | MF_SKULLFLY | MF_NOGRAVITY | MF_SOLID);
+            flags |= MF_CORPSE | MF_DROPOFF;
+        }
+        let thing_idx = self.things.len();
+        self.things.push(Mobj {
+            doomednum: -1,
+            mobj_type: MobjType::MT_PLAYER,
+            state: old_body.state,
+            sprite: st.sprite,
+            frame: st.frame,
+            tics: old_body.tics,
+            x: old_body.x,
+            y: old_body.y,
+            z: old_body.z,
+            angle: old_body.angle,
+            momx: old_body.momx,
+            momy: old_body.momy,
+            momz: old_body.momz,
+            floorz: old_body.floorz,
+            ceilingz: old_body.ceilingz,
+            subsector: ss_idx,
+            radius: old_body.radius,
+            height: old_body.height,
+            flags,
+            health: old_body.mobj_health,
+            movedir: 0,
+            movecount: 0,
+            reactiontime: info.reactiontime,
+            threshold: 0,
+            lastlook: 0,
+            target: None,
+            tracer: None,
+            bprev: None,
+            bnext: None,
+            sprev: None,
+            snext: None,
+            is_voodoo_doll: false,
+            spawnpoint: MapThingSpawn::default(),
+            anim_frame: 0,
+            anim_tics: -1,
+            exploding: false,
+            active: true,
+        });
+        self.set_thing_position(thing_idx);
+        thing_idx
+    }
+
+    /// Vanilla `G_DoReborn` (`doom_og/g_game.c:937-938`) dissociates the dead
+    /// player mobj; all pointers to it remain valid and keep addressing that
+    /// corpse. Vudu stores player targets as `TargetRef::Player(pi)`, so on
+    /// respawn redirect those references to the detached corpse mobj.
+    fn retarget_player_references(
+        &mut self,
+        players: &mut [crate::player::PlayerBody; crate::player::MAXPLAYERS],
+        p_idx: usize,
+        corpse_idx: usize,
+    ) {
+        let stale = TargetRef::Player(p_idx);
+        let fresh = TargetRef::Mobj(corpse_idx);
+        for sec in &mut self.sectors {
+            if sec.soundtarget == Some(stale) {
+                sec.soundtarget = Some(fresh);
+            }
+        }
+        for mo in &mut self.things {
+            if mo.target == Some(stale) {
+                mo.target = Some(fresh);
+            }
+            if mo.tracer == Some(stale) {
+                mo.tracer = Some(fresh);
+            }
+        }
+        for pb in players.iter_mut() {
+            if pb.attacker == Some(stale) {
+                pb.attacker = Some(fresh);
+            }
+        }
     }
 
     /// Vanilla `G_CheckSpot` (`doom_og/g_game.c:844-889`).
@@ -1679,15 +1936,27 @@ impl Level {
         let x = Fixed::from_int(mthing.x as i32);
         let y = Fixed::from_int(mthing.y as i32);
 
-        // Check no other active player occupies the exact spot
-        for i in 0..crate::player::MAXPLAYERS {
-            if i != p_idx
-                && self.playeringame[i]
-                && players[i].x == x
-                && players[i].y == y
-            {
-                return false;
-            }
+        // Vanilla `G_CheckSpot` (`doom_og/g_game.c:868`): reject the spot if
+        // `P_CheckPosition(players[playernum].mo, x, y)` is blocked by lines,
+        // things or another live player. The respawning player's body is the
+        // mover (self-skipped via `player_mobj`; dead bodies are non-solid).
+        // `check_position` looks up the console player's stashed body for the
+        // `PLAYER_BLOCK_ID` sentinel; when the console body is currently active
+        // in the caller, provide it temporarily for the check.
+        let console = self.consoleplayer;
+        let stash_console = console != p_idx && self.pbodies[console].is_none();
+        if stash_console {
+            self.pbodies[console] = Some(players[console]);
+        }
+        let radius = players[p_idx].radius;
+        let spot_free =
+            crate::collision::check_position(self, Some(&mut players[p_idx]), x, y, radius)
+                .is_some();
+        if stash_console {
+            self.pbodies[console] = None;
+        }
+        if !spot_free {
+            return false;
         }
 
         // Queue old corpse into `bodyque` if respawning
@@ -1721,7 +1990,8 @@ impl Level {
     /// start with `P_Random() % selections` and `P_SpawnPlayer` consumes `lastlook`.
     fn spawn_deathmatch_players_initial(&mut self, rng: &mut DoomRng) {
         let console_idx = self.consoleplayer;
-        let mut players = [crate::player::PlayerBody::spawn(
+        let mut players = [crate::player::PlayerBody::spawn_with_tables(
+            &self.tables,
             Fixed::ZERO,
             Fixed::ZERO,
             Fixed::ZERO,
@@ -1770,8 +2040,8 @@ impl Level {
                 let sec_idx = self.subsectors.get(ss_idx).map(|s| s.sector).unwrap_or(0);
                 let floorz = self.sectors[sec_idx].floor_height;
                 let ceilingz = self.sectors[sec_idx].ceiling_height;
-                let info = &MOBJINFO[MobjType::MT_PLAYER as usize];
-                let st = &STATES[info.spawnstate as usize];
+                let info = &self.tables.mobjinfo[MobjType::MT_PLAYER as usize];
+                let st = &self.tables.states[info.spawnstate as usize];
                 let thing_idx = self.things.len();
                 self.things.push(Mobj {
                     doomednum: p_idx as i16 + 1,

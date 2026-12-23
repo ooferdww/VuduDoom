@@ -8,7 +8,7 @@
 use doom_sim::fixed::Fixed;
 use doom_sim::level::Level;
 use doom_sim::player::PlayerBody;
-use doom_sim::weapons::PspriteState;
+use doom_sim::info::StateNum;
 
 /// Conservative per-tic displacement threshold (map units) above which a
 /// thing/body is treated as teleported and snapped instead of streaked.
@@ -80,7 +80,7 @@ struct FogSnap {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PspriteKey {
     ready_weapon: usize,
-    state: PspriteState,
+    state: StateNum,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -117,7 +117,7 @@ impl Default for RenderSnapshot {
             ps_sy: 0.0,
             ps_key: PspriteKey {
                 ready_weapon: 0,
-                state: PspriteState::None,
+                state: StateNum::S_NULL,
             },
             sectors: Vec::new(),
             things: Vec::new(),
@@ -401,8 +401,8 @@ impl RenderInterp {
 
             // Psprites: snap pose on weapon-identity or hidden/visible
             // reset transitions; otherwise interpolate bob/raise/lower.
-            let prev_hidden = matches!(prev.ps_key.state, PspriteState::None);
-            let curr_hidden = matches!(curr.ps_key.state, PspriteState::None);
+            let prev_hidden = prev.ps_key.state == StateNum::S_NULL;
+            let curr_hidden = curr.ps_key.state == StateNum::S_NULL;
             let ps_snap = prev.ps_key.ready_weapon != curr.ps_key.ready_weapon
                 || prev_hidden != curr_hidden;
             if ps_snap {

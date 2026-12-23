@@ -13,13 +13,14 @@ use crate::compat::CompatFlags;
 use crate::demo::TicCmd;
 use crate::doors::{CrushMode, DoorThinker, DoorType};
 use crate::fixed::{Fixed, FRACBITS, FRACUNIT};
-use crate::info::{MobjType, SpriteNum, StateNum, MOBJINFO, STATES};
+use crate::game_tables::GameTables;
+use crate::info::{MobjType, SpriteNum, StateNum};
 use crate::level::{
     ItemRespawnEntry, Level, TeleportDest, ThinkerRef, BODYQUESIZE, ITEMQUESIZE, MAPBLOCKSHIFT,
     PLAYER_BLOCK_ID,
 };
 use crate::lights::LightThinker;
-use crate::player::{PlayerBody, PlayerState, MAXPLAYERS};
+use crate::player::{MessageKey, PlayerBody, PlayerState, MAXPLAYERS};
 use crate::rng::DoomRng;
 use crate::savegame_tables::{
     mobj_type_from_index, mobj_type_to_index, sprite_from_index, sprite_to_index, state_from_index,
@@ -31,7 +32,7 @@ use crate::specials::{
 };
 use crate::switches::{Button, SwitchWhere, MAXBUTTONS};
 use crate::things::{
-    thing_anim_frames, MapThingSpawn, Mobj, TargetRef, MF_NOBLOCKMAP, MF_NOSECTOR,
+    MapThingSpawn, Mobj, TargetRef, MF_NOBLOCKMAP, MF_NOSECTOR,
 };
 use crate::weapons::{
     flash_state_from_wire, flash_wire_index, psprite_state_from_wire, psprite_wire_index,
@@ -822,11 +823,11 @@ pub struct VanillaPlayerRecord {
     pub extralight: i32,
     pub fixedcolormap: i32,
     pub colormap: i32,
-    pub ps_state: PspriteState,
+    pub ps_state: StateNum,
     pub ps_tics: i32,
     pub ps_sx: Fixed,
     pub ps_sy: Fixed,
-    pub flash_state: FlashState,
+    pub flash_state: StateNum,
     pub flash_tics: i32,
     pub flash_sx: Fixed,
     pub flash_sy: Fixed,
@@ -988,7 +989,7 @@ fn write_player_record(
             return fail("player.powers", format!("negative {} power {}", name, v));
         }
     }
-    let ps_wire = match psprite_wire_index(body.weapons.ps_state, ready) {
+    let ps_wire = match crate::weapons::psprite_canonical_wire(body.weapons.ps_state, ready) {
         Some(wire) => wire,
         None if fallback => 0, // S_NULL placeholder; native extension restores exact psprite
         None => {
@@ -1003,8 +1004,20 @@ fn write_player_record(
     };
     let ps_i32 = i32::try_from(ps_wire)
         .map_err(|_| SaveError::new("player.psprite", "psprite state index overflow"))?;
-    let flash_wire = i32::try_from(flash_wire_index(body.weapons.flash_state))
-        .map_err(|_| SaveError::new("player.flash", "flash state index overflow"))?;
+    let flash_wire = match crate::weapons::flash_canonical_wire(body.weapons.flash_state) {
+        Some(wire) => i32::try_from(wire)
+            .map_err(|_| SaveError::new("player.flash", "flash state index overflow"))?,
+        None if fallback => 0,
+        None => {
+            return fail(
+                "player.flash",
+                format!(
+                    "flash state {:?} is not canonical for Vanilla wire",
+                    body.weapons.flash_state
+                ),
+            )
+        }
+    };
     let count = |v: u32, ctx: &'static str| -> SaveResult<i32> {
         match i32::try_from(v) {
             Ok(n) => Ok(n),
@@ -1206,13 +1219,19 @@ fn read_player_record(r: &mut Reader<'_>) -> SaveResult<VanillaPlayerRecord> {
     if ps_state_idx < 0 {
         return fail("player.psprite.state", format!("negative state index {}", ps_state_idx));
     }
-    let ps_state = psprite_state_from_wire(ps_state_idx as u32, ready_weapon).ok_or_else(|| {
+    let _ = psprite_state_from_wire(ps_state_idx as u32, ready_weapon).ok_or_else(|| {
         SaveError::new(
             "player.psprite.state",
             format!(
                 "non-canonical psprite state index {} for readyweapon {}",
                 ps_state_idx, ready_weapon
             ),
+        )
+    })?;
+    let ps_state = state_from_index(ps_state_idx as u32).ok_or_else(|| {
+        SaveError::new(
+            "player.psprite.state",
+            format!("psprite state index {} out of range", ps_state_idx),
         )
     })?;
     let ps_tics = r.read_i32("player.psprite.tics")?;
@@ -1223,10 +1242,16 @@ fn read_player_record(r: &mut Reader<'_>) -> SaveResult<VanillaPlayerRecord> {
     if flash_state_idx < 0 {
         return fail("player.flash.state", format!("negative flash index {}", flash_state_idx));
     }
-    let flash_state = flash_state_from_wire(flash_state_idx as u32).ok_or_else(|| {
+    let _ = flash_state_from_wire(flash_state_idx as u32).ok_or_else(|| {
         SaveError::new(
             "player.flash.state",
             format!("non-canonical flash state index {}", flash_state_idx),
+        )
+    })?;
+    let flash_state = state_from_index(flash_state_idx as u32).ok_or_else(|| {
+        SaveError::new(
+            "player.flash.state",
+            format!("flash state index {} out of range", flash_state_idx),
         )
     })?;
     let flash_tics = r.read_i32("player.flash.tics")?;
@@ -1660,13 +1685,13 @@ impl<'a> SyntheticMobj<'a> {
         }
     }
 
-    fn synthetic_player(body: &'a PlayerBody) -> Self {
-        let info = &MOBJINFO[MobjType::MT_PLAYER as usize];
+    fn synthetic_player(body: &'a PlayerBody, tables: &GameTables) -> Self {
+        let info = tables.mobjinfo[MobjType::MT_PLAYER as usize];
         let state = match body.player_state {
             PlayerState::Dead => StateNum::S_PLAY_DIE7,
             PlayerState::Live | PlayerState::Reborn => StateNum::S_PLAY,
         };
-        let st = &STATES[state_to_index(state) as usize];
+        let st = tables.states[state_to_index(state) as usize];
         let spawnpoint = MapThingSpawn {
             x: 0,
             y: 0,
@@ -1692,7 +1717,7 @@ impl<'a> SyntheticMobj<'a> {
             tics: st.tics,
             state,
             flags: info.flags,
-            health: body.health,
+            health: body.mobj_health,
             movedir: 0,
             movecount: 0,
             reactiontime: body.reactiontime,
@@ -2536,8 +2561,8 @@ fn encode_vanilla_core_inner(
         .iter()
         .any(|m| m.active && m.mobj_type == MobjType::MT_TELEPORTMAN);
     if !has_teleportman_mobj {
-        let info = &MOBJINFO[MobjType::MT_TELEPORTMAN as usize];
-        let st = &STATES[state_to_index(info.spawnstate) as usize];
+        let info = level.tables.mobjinfo[MobjType::MT_TELEPORTMAN as usize];
+        let st = level.tables.states[state_to_index(info.spawnstate) as usize];
         for td in &level.teleport_dests {
             let Some(sec) = level.sectors.get(td.sector) else {
                 return fail(
@@ -2598,7 +2623,7 @@ fn encode_vanilla_core_inner(
                     return fail("save.thinker_order", "duplicate Player(0) thinker ref");
                 }
                 emitted_player = true;
-                let synth = SyntheticMobj::synthetic_player(body);
+                let synth = SyntheticMobj::synthetic_player(body, &level.tables);
                 w.write_u8(TC_MOBJ)?;
                 w.align4()?;
                 write_mobj_payload(&mut w, &synth)?;
@@ -3161,7 +3186,7 @@ pub fn apply_vanilla_staging(
         sec.ceiling_height = rec.ceiling_height;
         sec.floor_pic = rec.floor_pic;
         sec.ceiling_pic = rec.ceiling_pic;
-        sec.ceiling_is_sky = rec.ceiling_pic.starts_with(b"F_SKY1");
+        sec.ceiling_is_sky = crate::level::is_sky_flat(&rec.ceiling_pic);
         sec.light_level = rec.light_level;
         sec.special = rec.special;
         sec.tag = rec.tag;
@@ -3206,7 +3231,7 @@ pub fn apply_vanilla_staging(
     let psec = level.subsectors.get(pss).map(|s| s.sector).unwrap_or(0);
     let p_floorz = level.sectors[psec].floor_height;
     let p_ceilingz = level.sectors[psec].ceiling_height;
-    let mut new_body = PlayerBody::spawn(pmo.x, pmo.y, p_floorz, p_ceilingz, pmo.angle);
+    let mut new_body = PlayerBody::spawn_with_tables(&level.tables, pmo.x, pmo.y, p_floorz, p_ceilingz, pmo.angle);
     new_body.x = pmo.x;
     new_body.y = pmo.y;
     new_body.z = pmo.z;
@@ -3234,6 +3259,9 @@ pub fn apply_vanilla_staging(
     new_body.damagecount = prec.damage_count;
     new_body.bonuscount = prec.bonus_count;
     new_body.health = prec.health;
+    // Canonical `player->mo->health` comes from the saved player mobj record,
+    // separate from `player_t.health` (`prec.health`).
+    new_body.mobj_health = pmo.health;
     new_body.armorpoints = prec.armorpoints;
     new_body.armortype = prec.armortype;
     new_body.player_state = prec.player_state;
@@ -3256,23 +3284,23 @@ pub fn apply_vanilla_staging(
     new_body.player_index = 0;
     new_body.frags = prec.frags;
     new_body.thing_idx = None;
-    new_body.weapons = WeaponState {
-        ready_weapon: prec.ready_weapon,
-        pending_weapon: prec.pending_weapon,
-        owned: prec.weapon_owned,
-        ammo: prec.ammo,
-        max_ammo: prec.max_ammo,
-        backpack: prec.backpack,
-        refire: prec.refire,
-        ps_state: prec.ps_state,
-        ps_tics: prec.ps_tics,
-        ps_sx: prec.ps_sx,
-        ps_sy: prec.ps_sy,
-        flash_state: prec.flash_state,
-        flash_tics: prec.flash_tics,
-        flash_sx: prec.flash_sx,
-        flash_sy: prec.flash_sy,
-    };
+    let mut weapons = WeaponState::new_game_with_tables(&level.tables);
+    weapons.ready_weapon = prec.ready_weapon;
+    weapons.pending_weapon = prec.pending_weapon;
+    weapons.owned = prec.weapon_owned;
+    weapons.ammo = prec.ammo;
+    weapons.max_ammo = prec.max_ammo;
+    weapons.backpack = prec.backpack;
+    weapons.refire = prec.refire;
+    weapons.ps_state = prec.ps_state;
+    weapons.ps_tics = prec.ps_tics;
+    weapons.ps_sx = prec.ps_sx;
+    weapons.ps_sy = prec.ps_sy;
+    weapons.flash_state = prec.flash_state;
+    weapons.flash_tics = prec.flash_tics;
+    weapons.flash_sx = prec.flash_sx;
+    weapons.flash_sy = prec.flash_sy;
+    new_body.weapons = weapons;
 
     // Vanilla saves contain `MT_TELEPORTMAN` map things as ordinary mobjs.
     // Vudu tracks those destinations separately in `Level::teleport_dests`;
@@ -3298,7 +3326,7 @@ pub fn apply_vanilla_staging(
             });
             continue;
         }
-        let info = &MOBJINFO[rec.mobj_type as usize];
+        let info = level.tables.mobjinfo[rec.mobj_type as usize];
         let doomednum = if rec.spawnpoint.kind > 0 {
             rec.spawnpoint.kind
         } else {
@@ -3342,8 +3370,8 @@ pub fn apply_vanilla_staging(
             spawnpoint: rec.spawnpoint,
             anim_frame: 0,
             anim_tics: {
-                let frames = thing_anim_frames(doomednum);
-                if frames[0].tics > 0 && rec.tics > 0 {
+                let spawn_tics = level.tables.states[info.spawnstate as usize].tics;
+                if spawn_tics > 0 && rec.tics > 0 {
                     rec.tics.min(i16::MAX as i32) as i16
                 } else {
                     -1
@@ -3423,7 +3451,10 @@ pub fn load_vanilla_into_staging(
 // ---------------------------------------------------------------------------
 
 pub const NATIVE_MAGIC: [u8; 8] = *b"VUDUSAVE";
-pub const NATIVE_VERSION: u16 = 1;
+pub const NATIVE_VERSION: u16 = 2;
+/// Legacy native extension version (no DeH identity in `SESS`). Accepted on
+/// decode; the absent DeH identity is interpreted as vanilla (`false`, `0`).
+pub const NATIVE_VERSION_V1: u16 = 1;
 pub const NATIVE_HEADER_SIZE: usize = 20;
 pub const NATIVE_FLAGS_NONE: u16 = 0;
 
@@ -3500,86 +3531,20 @@ fn checked_usize_to_u16(v: usize, context: &'static str) -> SaveResult<u16> {
     u16::try_from(v).map_err(|_| SaveError::new(context, format!("value {} exceeds u16", v)))
 }
 
-/// Canonical player HUD message strings (all assignments in `things.rs`/`doors.rs`).
-const NATIVE_MESSAGES: &[&str] = &[
-    "Picked up a blue keycard.",
-    "Picked up a yellow keycard.",
-    "Picked up a red keycard.",
-    "Picked up a blue skull key.",
-    "Picked up a yellow skull key.",
-    "Picked up a red skull key.",
-    "You got the shotgun!",
-    "You got the super shotgun!",
-    "You got the chaingun!",
-    "You got the rocket launcher!",
-    "You got the plasma gun!",
-    "You got the BFG9000!  Oh, yes.",
-    "A chainsaw!  Find some meat!",
-    "Picked up a stimpack.",
-    "Picked up a medikit that you REALLY need!",
-    "Picked up a medikit.",
-    "Picked up a health bonus.",
-    "Picked up an armor bonus.",
-    "Picked up the armor.",
-    "Picked up the MegaArmor!",
-    "Supercharge!",
-    "MegaSphere!",
-    "Picked up a clip.",
-    "Picked up a box of bullets.",
-    "Picked up a rocket.",
-    "Picked up a box of rockets.",
-    "Picked up an energy cell.",
-    "Picked up an energy cell pack.",
-    "Picked up 4 shotgun shells.",
-    "Picked up a box of shotgun shells.",
-    "Picked up a backpack full of ammo!",
-    "Invulnerability!",
-    "Berserk!",
-    "Partial Invisibility",
-    "Radiation Shielding Suit",
-    "Light Amplification Visor",
-    "Computer Area Map",
-    "You need a blue key to open this door",
-    "You need a yellow key to open this door",
-    "You need a red key to open this door",
-    "You need a blue key to activate this object",
-    "You need a red key to activate this object",
-    "You need a yellow key to activate this object",
-    // Vanilla cheat messages (`doom_og/d_englsh.h:339-354`).
-    "Music Change",
-    "IMPOSSIBLE SELECTION",
-    "Degreelessness Mode On",
-    "Degreelessness Mode Off",
-    "Ammo (no keys) Added",
-    "Very Happy Ammo Added",
-    "No Clipping Mode ON",
-    "No Clipping Mode OFF",
-    "inVuln, Str, Inviso, Rad, Allmap, or Lite-amp",
-    "Power-up Toggled",
-    "... doesn't suck - GM",
-    "Changing Level...",
-];
-
-fn message_to_wire(msg: Option<&'static str>) -> SaveResult<u16> {
-    match msg {
-        None => Ok(u16::MAX),
-        Some(s) => NATIVE_MESSAGES
-            .iter()
-            .position(|&candidate| candidate == s)
-            .map(|i| i as u16)
-            .ok_or_else(|| {
-                SaveError::new("player.message", format!("unknown static message string '{}'", s))
-            }),
-    }
+// Native save message wire IDs are the stable `MessageKey` discriminants in
+// `player.rs`; they intentionally do not depend on DeH/BEX string patches.
+fn message_to_wire(msg: Option<MessageKey>) -> SaveResult<u16> {
+    Ok(match msg {
+        None => u16::MAX,
+        Some(key) => key.wire_id(),
+    })
 }
 
-fn message_from_wire(id: u16) -> SaveResult<Option<&'static str>> {
+fn message_from_wire(id: u16) -> SaveResult<Option<MessageKey>> {
     if id == u16::MAX {
         return Ok(None);
     }
-    NATIVE_MESSAGES
-        .get(id as usize)
-        .copied()
+    MessageKey::from_wire(id)
         .map(Some)
         .ok_or_else(|| SaveError::new("player.message", format!("unknown message id {}", id)))
 }
@@ -3651,7 +3616,15 @@ fn sfx_from_wire(v: u16) -> SaveResult<SfxId> {
     })
 }
 
-fn psprite_native_encode(state: PspriteState, ready_weapon: usize) -> SaveResult<(u8, i32, u32)> {
+fn psprite_native_encode(state: StateNum, ready_weapon: usize) -> SaveResult<(u8, i32, u32)> {
+    if let Some(ps) = psprite_state_from_wire(state as u32, ready_weapon) {
+        return psprite_native_encode_enum(ps, ready_weapon);
+    }
+    let idx = state_to_index(state);
+    Ok((0xfe, idx as i32, 0xffff_ffff))
+}
+
+fn psprite_native_encode_enum(state: PspriteState, ready_weapon: usize) -> SaveResult<(u8, i32, u32)> {
     let tag = match state {
         PspriteState::None => 0,
         PspriteState::Ready => 1,
@@ -3721,13 +3694,30 @@ fn psprite_native_decode(
     canonical: u32,
     ready_weapon: usize,
     context: &'static str,
-) -> SaveResult<PspriteState> {
+) -> SaveResult<StateNum> {
     if tag == 0xfe {
         if canonical != 0xffff_ffffu32 {
-            return fail(context, "GenericAtk must carry canonical sentinel 0xffffffff");
+            return fail(context, "raw psprite must carry canonical sentinel 0xffffffff");
         }
-        return Ok(PspriteState::GenericAtk(payload));
+        if payload < 0 {
+            return fail(context, format!("negative raw psprite state index {}", payload));
+        }
+        return state_from_index(payload as u32)
+            .ok_or_else(|| SaveError::new(context, format!("raw psprite state index {} out of range", payload)));
     }
+    let state = psprite_native_decode_enum(tag, payload, canonical, ready_weapon, context)?;
+    let wire = psprite_wire_index(state, ready_weapon)
+        .ok_or_else(|| SaveError::new(context, format!("psprite state {:?} is not canonical", state)))?;
+    state_from_index(wire).ok_or_else(|| SaveError::new(context, "canonical psprite index out of range".to_string()))
+}
+
+fn psprite_native_decode_enum(
+    tag: u8,
+    payload: i32,
+    canonical: u32,
+    ready_weapon: usize,
+    context: &'static str,
+) -> SaveResult<PspriteState> {
     if payload != 0 {
         return fail(context, format!("non-Generic psprite must have zero payload, got {}", payload));
     }
@@ -3797,7 +3787,14 @@ fn psprite_native_decode(
     Ok(state)
 }
 
-fn flash_native_encode(state: FlashState) -> SaveResult<(u8, u32)> {
+fn flash_native_encode(state: StateNum) -> SaveResult<(u8, u32)> {
+    if let Some(fs) = flash_state_from_wire(state as u32) {
+        return flash_native_encode_enum(fs);
+    }
+    Ok((0xfe, state_to_index(state)))
+}
+
+fn flash_native_encode_enum(state: FlashState) -> SaveResult<(u8, u32)> {
     let tag = match state {
         FlashState::None => 0,
         FlashState::LightDone => 1,
@@ -3820,7 +3817,17 @@ fn flash_native_encode(state: FlashState) -> SaveResult<(u8, u32)> {
     Ok((tag, flash_wire_index(state)))
 }
 
-fn flash_native_decode(tag: u8, canonical: u32, context: &'static str) -> SaveResult<FlashState> {
+fn flash_native_decode(tag: u8, canonical: u32, context: &'static str) -> SaveResult<StateNum> {
+    if tag == 0xfe {
+        return state_from_index(canonical)
+            .ok_or_else(|| SaveError::new(context, format!("raw flash state index {} out of range", canonical)));
+    }
+    let state = flash_native_decode_enum(tag, canonical, context)?;
+    let wire = flash_wire_index(state);
+    state_from_index(wire).ok_or_else(|| SaveError::new(context, "canonical flash index out of range".to_string()))
+}
+
+fn flash_native_decode_enum(tag: u8, canonical: u32, context: &'static str) -> SaveResult<FlashState> {
     let state = match tag {
         0 => FlashState::None,
         1 => FlashState::LightDone,
@@ -4061,6 +4068,8 @@ pub struct NativeSession {
     pub killcount: u32,
     pub mirror_mobj: [Option<usize>; MAXPLAYERS],
     pub has_pbody: [bool; MAXPLAYERS],
+    pub deh_active: bool,
+    pub deh_fingerprint: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4387,6 +4396,8 @@ fn build_native_extension(
         killcount: level.killcount,
         mirror_mobj,
         has_pbody,
+        deh_active: level.tables.deh_active,
+        deh_fingerprint: level.tables.deh_fingerprint,
     };
     Ok(NativeExtension {
         session,
@@ -4455,6 +4466,9 @@ fn write_session_section(w: &mut Writer, s: &NativeSession) -> SaveResult<()> {
     for &b in &s.has_pbody {
         write_bool(w, b)?;
     }
+    // Version 2: DeH/BEX active identity and deterministic patch-stack hash.
+    write_bool(w, s.deh_active)?;
+    w.write_u64(s.deh_fingerprint)?;
     Ok(())
 }
 
@@ -4599,6 +4613,7 @@ fn write_player_section(w: &mut Writer, p: &PlayerBody) -> SaveResult<()> {
     w.write_i32(wp.flash_tics)?;
     w.write_i32(wp.flash_sx.0)?;
     w.write_i32(wp.flash_sy.0)?;
+    w.write_i32(p.mobj_health)?;
     Ok(())
 }
 
@@ -4892,7 +4907,7 @@ fn encode_native_extension(ext: &NativeExtension) -> SaveResult<Vec<u8>> {
     Ok(out.into_bytes())
 }
 
-fn read_session_section(r: &mut Reader<'_>) -> SaveResult<NativeSession> {
+fn read_session_section(r: &mut Reader<'_>, version: u16) -> SaveResult<NativeSession> {
     let wad_num_lumps = r.read_u32("session.wad_lumps")?;
     let wad_fingerprint = r.read_u64("session.wad_fingerprint")?;
     let map_fingerprint = r.read_u64("session.map_fingerprint")?;
@@ -4928,6 +4943,15 @@ fn read_session_section(r: &mut Reader<'_>) -> SaveResult<NativeSession> {
     for b in &mut has_pbody {
         *b = read_bool_u8(r, "session.has_pbody")?;
     }
+    let (deh_active, deh_fingerprint) = if version == NATIVE_VERSION {
+        (
+            read_bool_u8(r, "session.deh_active")?,
+            r.read_u64("session.deh_fingerprint")?,
+        )
+    } else {
+        // Legacy v1 SESS ends after has_pbody; absent identity means vanilla.
+        (false, 0)
+    };
     Ok(NativeSession {
         wad_num_lumps,
         wad_fingerprint,
@@ -4955,6 +4979,8 @@ fn read_session_section(r: &mut Reader<'_>) -> SaveResult<NativeSession> {
         killcount,
         mirror_mobj,
         has_pbody,
+        deh_active,
+        deh_fingerprint,
     })
 }
 
@@ -5018,7 +5044,7 @@ fn read_world_section(r: &mut Reader<'_>) -> SaveResult<(Vec<NativeSector>, Vec<
     Ok((sectors, sides, lines))
 }
 
-fn read_player_section(r: &mut Reader<'_>) -> SaveResult<PlayerBody> {
+fn read_player_section(r: &mut Reader<'_>, tables: &GameTables) -> SaveResult<PlayerBody> {
     let x = Fixed(r.read_i32("player.x")?);
     let y = Fixed(r.read_i32("player.y")?);
     let z = Fixed(r.read_i32("player.z")?);
@@ -5136,8 +5162,16 @@ fn read_player_section(r: &mut Reader<'_>) -> SaveResult<PlayerBody> {
     let flash_tics = r.read_i32("player.flash.tics")?;
     let flash_sx = Fixed(r.read_i32("player.flash.sx")?);
     let flash_sy = Fixed(r.read_i32("player.flash.sy")?);
+    let mobj_health = r.read_i32("player.mobj_health")?;
 
-    let mut body = PlayerBody::spawn(Fixed::ZERO, Fixed::ZERO, Fixed::ZERO, Fixed::ZERO, 0);
+    let mut body = PlayerBody::spawn_with_tables(
+        tables,
+        Fixed::ZERO,
+        Fixed::ZERO,
+        Fixed::ZERO,
+        Fixed::ZERO,
+        0,
+    );
     body.x = x;
     body.y = y;
     body.z = z;
@@ -5165,6 +5199,7 @@ fn read_player_section(r: &mut Reader<'_>) -> SaveResult<PlayerBody> {
     body.damagecount = damagecount;
     body.bonuscount = bonuscount;
     body.health = health;
+    body.mobj_health = mobj_health;
     body.armorpoints = armorpoints;
     body.armortype = armortype;
     body.player_state = player_state;
@@ -5187,23 +5222,23 @@ fn read_player_section(r: &mut Reader<'_>) -> SaveResult<PlayerBody> {
     body.player_index = player_index;
     body.frags = frags;
     body.thing_idx = thing_idx;
-    body.weapons = WeaponState {
-        ready_weapon,
-        pending_weapon,
-        owned,
-        ammo,
-        max_ammo,
-        backpack,
-        refire,
-        ps_state,
-        ps_tics,
-        ps_sx,
-        ps_sy,
-        flash_state,
-        flash_tics,
-        flash_sx,
-        flash_sy,
-    };
+    let mut weapons = WeaponState::new_game_with_tables(tables);
+    weapons.ready_weapon = ready_weapon;
+    weapons.pending_weapon = pending_weapon;
+    weapons.owned = owned;
+    weapons.ammo = ammo;
+    weapons.max_ammo = max_ammo;
+    weapons.backpack = backpack;
+    weapons.refire = refire;
+    weapons.ps_state = ps_state;
+    weapons.ps_tics = ps_tics;
+    weapons.ps_sx = ps_sx;
+    weapons.ps_sy = ps_sy;
+    weapons.flash_state = flash_state;
+    weapons.flash_tics = flash_tics;
+    weapons.flash_sx = flash_sx;
+    weapons.flash_sy = flash_sy;
+    body.weapons = weapons;
     Ok(body)
 }
 
@@ -5684,6 +5719,39 @@ fn validate_native_extension(
             ),
         );
     }
+    // DeH/BEX identity (version 2+; legacy v1 decodes as inactive/0 = vanilla).
+    // The fingerprint covers the applied patch stack bytes/order, while the
+    // staging level was built from the active tables, so mismatches are refused
+    // before any mutation. `native.session.deh` is user-visible in the app.
+    if !s.deh_active && s.deh_fingerprint != 0 {
+        return fail(
+            "native.session.deh",
+            format!(
+                "malformed DeH identity in save: inactive with fingerprint {:016x}",
+                s.deh_fingerprint
+            ),
+        );
+    }
+    if s.deh_active && s.deh_fingerprint == 0 {
+        return fail(
+            "native.session.deh",
+            "malformed DeH identity in save: active with zero fingerprint",
+        );
+    }
+    if s.deh_active != base.tables.deh_active
+        || s.deh_fingerprint != base.tables.deh_fingerprint
+    {
+        return fail(
+            "native.session.deh",
+            format!(
+                "DeHackEd/BEX identity mismatch: save active={} fp={:016x}, current active={} fp={:016x}; load requires the same DeH/BEX patches in the same stack and order",
+                s.deh_active,
+                s.deh_fingerprint,
+                base.tables.deh_active,
+                base.tables.deh_fingerprint
+            ),
+        );
+    }
     if s.skill > 4 || s.episode == 0 || s.map == 0 {
         return fail(
             "native.session",
@@ -5791,7 +5859,7 @@ fn validate_native_extension(
         );
     }
     for sec in &ext.sectors {
-        if sec.ceiling_is_sky != sec.ceiling_pic.starts_with(b"F_SKY1") {
+        if sec.ceiling_is_sky != crate::level::is_sky_flat(&sec.ceiling_pic) {
             return fail(
                 "native.world.sector",
                 "ceiling_is_sky disagrees with ceiling_pic sky identity",
@@ -6451,10 +6519,13 @@ fn parse_native_extension(
         return fail("native.magic", "trailing bytes are not a VUDUSAVE extension");
     }
     let version = r.read_u16("native.version")?;
-    if version != NATIVE_VERSION {
+    if version != NATIVE_VERSION && version != NATIVE_VERSION_V1 {
         return fail(
             "native.version",
-            format!("unsupported native extension version {} (expected {})", version, NATIVE_VERSION),
+            format!(
+                "unsupported native extension version {} (expected {} or legacy {})",
+                version, NATIVE_VERSION, NATIVE_VERSION_V1
+            ),
         );
     }
     let flags = r.read_u16("native.flags")?;
@@ -6524,7 +6595,7 @@ fn parse_native_extension(
                 if session.is_some() {
                     true
                 } else {
-                    session = Some(read_session_section(&mut sr)?);
+                    session = Some(read_session_section(&mut sr, version)?);
                     false
                 }
             }
@@ -6540,7 +6611,7 @@ fn parse_native_extension(
                 if player.is_some() {
                     true
                 } else {
-                    player = Some(read_player_section(&mut sr)?);
+                    player = Some(read_player_section(&mut sr, &base.tables)?);
                     false
                 }
             }
@@ -6828,6 +6899,7 @@ pub fn apply_native_staging(
     level.teleport_fogs = ext.teleport_fogs.clone();
 
     *body = ext.player;
+    body.weapons.refresh_tables(&level.tables);
     rng.restore_indices(s.rnd_index, s.prnd_index);
     Ok(())
 }
@@ -7067,7 +7139,7 @@ fn verify_vanilla_core_loaded(
             "consistency.vanilla.world",
             "sector.ceiling_is_sky",
             sec.ceiling_is_sky,
-            rec.ceiling_pic.starts_with(b"F_SKY1")
+            crate::level::is_sky_flat(&rec.ceiling_pic)
         );
         chk!("consistency.vanilla.world", "sector.light_level", sec.light_level, rec.light_level);
         chk!("consistency.vanilla.world", "sector.special", sec.special, rec.special);
@@ -7312,15 +7384,15 @@ fn verify_vanilla_core_loaded(
     }
     for (i, rec) in expected_mobjs.iter().enumerate() {
         let m = &level.things[i];
-        let info = &MOBJINFO[rec.mobj_type as usize];
+        let info = level.tables.mobjinfo[rec.mobj_type as usize];
         let doomednum = if rec.spawnpoint.kind > 0 {
             rec.spawnpoint.kind
         } else {
             info.doomednum as i16
         };
         let is_voodoo = rec.player == Some(0) && rec.mobj_type == MobjType::MT_PLAYER;
-        let frames = thing_anim_frames(doomednum);
-        let expected_anim_tics = if frames[0].tics > 0 && rec.tics > 0 {
+        let spawn_tics = level.tables.states[info.spawnstate as usize].tics;
+        let expected_anim_tics = if spawn_tics > 0 && rec.tics > 0 {
             rec.tics.min(i16::MAX as i32) as i16
         } else {
             -1
@@ -7473,6 +7545,12 @@ fn verify_vanilla_core_loaded(
         prec.bonus_count
     );
     chk!("consistency.vanilla.player", "body.health", body.health, prec.health);
+    chk!(
+        "consistency.vanilla.player",
+        "body.mobj_health",
+        body.mobj_health,
+        pmo.health
+    );
     chk!(
         "consistency.vanilla.player",
         "body.armorpoints",
@@ -8135,7 +8213,14 @@ mod tests {
             .map(|s| s.sector)
             .unwrap_or(0);
         let sec = &level.sectors[sec_idx];
-        let mut body = PlayerBody::spawn(x, y, sec.floor_height, sec.ceiling_height, angle);
+        let mut body = PlayerBody::spawn_with_tables(
+            &level.tables,
+            x,
+            y,
+            sec.floor_height,
+            sec.ceiling_height,
+            angle,
+        );
         body.player_index = 0;
         level.set_player_block_position(body.x, body.y);
         (level, body, rng)
@@ -8215,6 +8300,14 @@ mod tests {
     }
 
     fn build_with_sections(data: &[u8], sections: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+        build_with_sections_version(data, sections, NATIVE_VERSION)
+    }
+
+    fn build_with_sections_version(
+        data: &[u8],
+        sections: &[([u8; 4], Vec<u8>)],
+        version: u16,
+    ) -> Vec<u8> {
         let ext = extension_offset(data);
         let mut body = Writer::new(MAX_NATIVE_SAVE_SIZE);
         for (tag, payload) in sections {
@@ -8226,7 +8319,7 @@ mod tests {
         let mut out = Writer::new(MAX_NATIVE_SAVE_SIZE);
         out.write_bytes(&data[..ext]).unwrap();
         out.write_bytes(&NATIVE_MAGIC).unwrap();
-        out.write_u16(NATIVE_VERSION).unwrap();
+        out.write_u16(version).unwrap();
         out.write_u16(NATIVE_FLAGS_NONE).unwrap();
         out.write_u32(payload.len() as u32).unwrap();
         out.write_u32(crc32_ieee(&payload)).unwrap();
@@ -8410,23 +8503,37 @@ mod tests {
 
     #[test]
     fn cheat_messages_roundtrip_through_wire_table() {
-        for msg in [
-            "Music Change",
-            "IMPOSSIBLE SELECTION",
-            "Degreelessness Mode On",
-            "Degreelessness Mode Off",
-            "Ammo (no keys) Added",
-            "Very Happy Ammo Added",
-            "No Clipping Mode ON",
-            "No Clipping Mode OFF",
-            "inVuln, Str, Inviso, Rad, Allmap, or Lite-amp",
-            "Power-up Toggled",
-            "... doesn't suck - GM",
-            "Changing Level...",
-        ] {
-            let id = message_to_wire(Some(msg)).expect("cheat message must be whitelisted");
-            assert_eq!(message_from_wire(id).unwrap(), Some(msg));
+        let keys = [
+            (MessageKey::CheatMusic, "Music Change", 43u16),
+            (MessageKey::CheatNoMusic, "IMPOSSIBLE SELECTION", 44),
+            (MessageKey::CheatGodOn, "Degreelessness Mode On", 45),
+            (MessageKey::CheatGodOff, "Degreelessness Mode Off", 46),
+            (MessageKey::CheatAmmoNoKey, "Ammo (no keys) Added", 47),
+            (MessageKey::CheatAmmoKeys, "Very Happy Ammo Added", 48),
+            (MessageKey::CheatNoClipOn, "No Clipping Mode ON", 49),
+            (MessageKey::CheatNoClipOff, "No Clipping Mode OFF", 50),
+            (
+                MessageKey::CheatBehold,
+                "inVuln, Str, Inviso, Rad, Allmap, or Lite-amp",
+                51,
+            ),
+            (MessageKey::CheatBeholdX, "Power-up Toggled", 52),
+            (MessageKey::CheatChoppers, "... doesn't suck - GM", 53),
+            (MessageKey::CheatClev, "Changing Level...", 54),
+        ];
+        for (key, text, wire) in keys {
+            assert_eq!(key.default_text(), text);
+            assert_eq!(key.wire_id(), wire);
+            let id = message_to_wire(Some(key)).expect("cheat message must be whitelisted");
+            assert_eq!(id, wire);
+            assert_eq!(message_from_wire(id).unwrap(), Some(key));
         }
+        for id in 0..MessageKey::COUNT {
+            let key = MessageKey::from_wire(id).unwrap();
+            assert_eq!(message_from_wire(message_to_wire(Some(key)).unwrap()).unwrap(), Some(key));
+        }
+        assert_eq!(message_from_wire(u16::MAX).unwrap(), None);
+        assert!(message_from_wire(MessageKey::COUNT).is_err());
     }
 
     #[test]
@@ -8631,6 +8738,8 @@ mod tests {
         let ext = decoded.extension.as_ref().unwrap();
         assert_eq!(ext.session.level_time, 77);
         assert_eq!(ext.session.game_time, 91);
+        assert!(!ext.session.deh_active);
+        assert_eq!(ext.session.deh_fingerprint, 0);
 
         let (mut loaded_level, mut loaded_body, mut loaded_rng) = make_doom1_state(&stack);
         let info = load_native_into_staging(
@@ -8690,7 +8799,7 @@ mod tests {
         assert_decode_err(&bad, &wad, &level, "native.magic");
 
         let mut bad = saved.clone();
-        bad[ext + 8..ext + 10].copy_from_slice(&2u16.to_le_bytes());
+        bad[ext + 8..ext + 10].copy_from_slice(&(NATIVE_VERSION + 1).to_le_bytes());
         assert_decode_err(&bad, &wad, &level, "native.version");
 
         let mut bad = saved.clone();
@@ -9128,6 +9237,124 @@ mod tests {
             &wad,
             &level,
             "native.fog.step",
+        );
+    }
+
+    #[test]
+    fn native_deh_identity_roundtrip_migration_and_mismatch() {
+        let stack = load_stack("doom.wad");
+        let (level, mut body, rng) = make_doom1_state(&stack);
+        let wad = VanillaWadTables::from_stack(&stack).unwrap();
+        body.message = Some(crate::player::MessageKey::CheatGodOn);
+
+        // Vanilla v2 save stores inactive/zero identity.
+        let vanilla_saved = encode_native_save(&level, &body, &rng, &wad, "DEH IDENTITY", false)
+            .expect("encode vanilla save");
+        let ext = extension_offset(&vanilla_saved);
+        assert_eq!(
+            u16::from_le_bytes(vanilla_saved[ext + 8..ext + 10].try_into().unwrap()),
+            NATIVE_VERSION
+        );
+        let vanilla_decoded = decode_native_save(&vanilla_saved, &wad, &level).unwrap();
+        let vanilla_ext = vanilla_decoded.extension.as_ref().unwrap();
+        assert!(!vanilla_ext.session.deh_active);
+        assert_eq!(vanilla_ext.session.deh_fingerprint, 0);
+        assert_eq!(
+            vanilla_ext.player.message,
+            Some(crate::player::MessageKey::CheatGodOn)
+        );
+
+        // Legacy v1 save: strip v2 DeH fields from SESS and set version 1.
+        let (_ext, mut legacy_sections) = sections_of(&vanilla_saved);
+        for (tag, payload) in &mut legacy_sections {
+            if *tag == NATIVE_TAG_SESSION {
+                assert_eq!(payload.len(), 88 + 1 + 8);
+                payload.truncate(88);
+            }
+        }
+        let legacy =
+            build_with_sections_version(&vanilla_saved, &legacy_sections, NATIVE_VERSION_V1);
+        let legacy_decoded = decode_native_save(&legacy, &wad, &level).unwrap();
+        let legacy_ext = legacy_decoded.extension.as_ref().unwrap();
+        assert!(!legacy_ext.session.deh_active);
+        assert_eq!(legacy_ext.session.deh_fingerprint, 0);
+        let (mut legacy_level, mut legacy_body, mut legacy_rng) = make_doom1_state(&stack);
+        load_native_into_staging(
+            &legacy,
+            &wad,
+            &mut legacy_level,
+            &mut legacy_body,
+            &mut legacy_rng,
+        )
+        .expect("legacy v1 no-DeH save migrates");
+
+        // Active v2 save roundtrip and identity-preserving staging.
+        let mut active_level = level.clone();
+        active_level.tables.deh_active = true;
+        active_level.tables.deh_fingerprint = 0x1122_3344_5566_7788;
+        let active_saved =
+            encode_native_save(&active_level, &body, &rng, &wad, "ACTIVE DEH", false)
+                .expect("encode active DeH save");
+        let active_decoded = decode_native_save(&active_saved, &wad, &active_level).unwrap();
+        let active_ext = active_decoded.extension.as_ref().unwrap();
+        assert!(active_ext.session.deh_active);
+        assert_eq!(active_ext.session.deh_fingerprint, 0x1122_3344_5566_7788);
+        assert_eq!(
+            active_ext.player.message,
+            Some(crate::player::MessageKey::CheatGodOn)
+        );
+
+        let (mut active_loaded_level, mut active_loaded_body, mut active_loaded_rng) =
+            make_doom1_state(&stack);
+        active_loaded_level.tables = active_level.tables.clone();
+        load_native_into_staging(
+            &active_saved,
+            &wad,
+            &mut active_loaded_level,
+            &mut active_loaded_body,
+            &mut active_loaded_rng,
+        )
+        .expect("active DeH save loads with matching tables");
+        assert!(active_loaded_level.tables.deh_active);
+        assert_eq!(
+            active_loaded_level.tables.deh_fingerprint,
+            0x1122_3344_5566_7788
+        );
+
+        // Mismatches are refused with the visible `native.session.deh` context.
+        let err = decode_native_save(&active_saved, &wad, &level).unwrap_err();
+        assert_eq!(err.context, "native.session.deh");
+        let mut other_level = active_level.clone();
+        other_level.tables.deh_fingerprint ^= 1;
+        let err = decode_native_save(&active_saved, &wad, &other_level).unwrap_err();
+        assert_eq!(err.context, "native.session.deh");
+        let mut active_base = level.clone();
+        active_base.tables = active_level.tables.clone();
+        let err = decode_native_save(&vanilla_saved, &wad, &active_base).unwrap_err();
+        assert_eq!(err.context, "native.session.deh");
+        let err = decode_native_save(&legacy, &wad, &active_base).unwrap_err();
+        assert_eq!(err.context, "native.session.deh");
+
+        // Malformed identity combinations are rejected too (SESS offset 88 =
+        // deh_active bool, 89..97 = fingerprint u64).
+        assert_decode_err(
+            &mutate_section(&vanilla_saved, NATIVE_TAG_SESSION, 88, &[1]),
+            &wad,
+            &level,
+            "native.session.deh",
+        );
+        let one = 1u64.to_le_bytes();
+        assert_decode_err(
+            &mutate_section(&vanilla_saved, NATIVE_TAG_SESSION, 89, &one),
+            &wad,
+            &level,
+            "native.session.deh",
+        );
+        assert_decode_err(
+            &mutate_section(&vanilla_saved, NATIVE_TAG_SESSION, 88, &[2]),
+            &wad,
+            &level,
+            "session.deh_active",
         );
     }
 

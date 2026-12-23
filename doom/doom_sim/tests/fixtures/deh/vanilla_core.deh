@@ -1,0 +1,59 @@
+# Vanilla DeHackEd 1.9 core regression patch.
+# Covers Thing, Frame, Pointer, Sound, Ammo, Weapon, Cheat, Misc, Text.
+# Targets existing Vanilla tables in place; for parser/loader tests, not play.
+
+Thing 3 (Shotgun Guy)
+Hit points = 45
+Speed = 10
+Missile damage = 5
+Bits = 4194307
+
+Frame 22
+Duration = 2
+Unknown 1 = 7
+Unknown 2 = -3
+
+Pointer 0 (Frame 21)
+Codep Frame = 14
+
+Sound 1
+Value = 96
+Zero 2 = 0
+
+Ammo 0
+Max ammo = 250
+Per ammo = 12
+
+Weapon 2
+Ammo type = 0
+Deselect frame = 19
+Select frame = 20
+Bobbing frame = 18
+Shooting frame = 22
+Firing frame = 30
+
+Cheat 0
+God mode = iddqd
+Invincibility = idbeholdv
+Level Warp = idclev
+
+Misc 0
+Initial Health = 125
+Initial Bullets = 60
+Max Health = 125
+Max Armor = 225
+Green Armor Class = 2
+Blue Armor Class = 3
+Max Soulsphere = 225
+Soulsphere Health = 125
+Megasphere Health = 225
+God Mode Health = 125
+IDFA Armor = 225
+IDFA Armor Class = 3
+IDKFA Armor = 225
+IDKFA Armor Class = 3
+BFG Cells/Shot = 50
+Monsters Infight = 221
+
+Text 20 24
+Picked up the armor.Picked up the DEH armor.

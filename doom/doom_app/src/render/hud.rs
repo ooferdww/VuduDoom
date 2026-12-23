@@ -227,6 +227,39 @@ fn map_title(mission: Mission, episode: u8, map: u8) -> &'static str {
     }
 }
 
+fn map_title_key(mission: Mission, episode: u8, map: u8) -> Option<String> {
+    match mission {
+        Mission::Doom => {
+            if (1..=4).contains(&episode) && (1..=9).contains(&map) {
+                Some(format!("HUSTR_E{}M{}", episode, map))
+            } else {
+                None
+            }
+        }
+        Mission::Doom2 => {
+            if (1..=32).contains(&map) {
+                Some(format!("HUSTR_{}", map))
+            } else {
+                None
+            }
+        }
+        Mission::Plutonia => {
+            if (1..=32).contains(&map) {
+                Some(format!("PHUSTR_{}", map))
+            } else {
+                None
+            }
+        }
+        Mission::Tnt => {
+            if (1..=32).contains(&map) {
+                Some(format!("THUSTR_{}", map))
+            } else {
+                None
+            }
+        }
+    }
+}
+
 pub struct HudMessenger {
     font: [Option<Vec<u8>>; HU_FONTSIZE],
     message: String,
@@ -263,23 +296,23 @@ impl HudMessenger {
 
     /// Reset active message state and rebuild the map title on level start
     /// (`HU_Start` in `hu_stuff.c:419-466`).
-    pub fn start(&mut self, mission: Mission, episode: u8, map: u8) {
+    pub fn start(&mut self, mission: Mission, episode: u8, map: u8, deh: &doom_sim::deh::DehState) {
         self.message_on = false;
         self.message_dontfuckwithme = false;
         self.message_nottobefuckedwith = false;
         self.message_counter = 0;
         self.pending_system = None;
         self.title.clear();
-        self.title.extend(
-            map_title(mission, episode, map)
-                .chars()
-                .take(HU_MAXLINELENGTH),
-        );
+        let title = match map_title_key(mission, episode, map) {
+            Some(key) => deh.string_text(&key),
+            None => map_title(mission, episode, map).to_owned(),
+        };
+        self.title.extend(title.chars().take(HU_MAXLINELENGTH));
     }
 
     /// Queue a menu/system message (e.g. `MSGOFF`, `MSGON`, `DETAILHI`, `DETAILLO`).
     /// Setting `force = true` matches Vanilla `message_dontfuckwithme = true`.
-    pub fn push_message(&mut self, msg: &'static str, force: bool) {
+    pub fn push_message(&mut self, msg: &str, force: bool) {
         self.pending_system = Some(msg.to_owned());
         if force {
             self.message_dontfuckwithme = true;
@@ -304,7 +337,12 @@ impl HudMessenger {
     }
 
     /// Advance message timer and consume pending player/system messages (`HU_Ticker`, `hu_stuff.c:505-533`).
-    pub fn tick(&mut self, player_msg: &mut Option<&'static str>, show_messages: bool) {
+    pub fn tick(
+        &mut self,
+        player_msg: &mut Option<doom_sim::player::MessageKey>,
+        show_messages: bool,
+        deh: &doom_sim::deh::DehState,
+    ) {
         if self.message_counter > 0 {
             self.message_counter -= 1;
             if self.message_counter == 0 {
@@ -316,7 +354,7 @@ impl HudMessenger {
         let incoming = self
             .pending_system
             .take()
-            .or_else(|| player_msg.take().map(str::to_owned));
+            .or_else(|| player_msg.take().map(|key| deh.message_text(key)));
         if show_messages || self.message_dontfuckwithme {
             if let Some(msg) = incoming {
                 if !self.message_nottobefuckedwith || self.message_dontfuckwithme {
@@ -459,8 +497,8 @@ impl HudMessenger {
 
     /// Draw the active message at `(HU_MSGX, HU_MSGY)` anchored at the target's
     /// top-left gameplay edge (outside the centered 4:3 content box) and, while
-    /// the automap is active, the map title at `(HU_TITLEX, HU_TITLEY)` in the
-    /// centered 4:3 content (`HU_Drawer` / `HUlib_drawTextLine`).
+    /// the automap is active, the map title at `(HU_TITLEX, HU_TITLEY)` at the
+    /// left edge of the full-width map band (`HU_Drawer` / `HUlib_drawTextLine`).
     pub fn draw(&self, fb: &mut Framebuffer, pal_u32: &[u32; 256], automap_active: bool) {
         let layout = fb.layout();
         if self.message_on && !self.message.is_empty() {
@@ -484,13 +522,22 @@ impl HudMessenger {
         }
         if automap_active && !self.title.is_empty() {
             let y = HU_TITLEY_BASE - self.font_height();
+            // Keep the centered 4:3 glyph scale/height, but anchor the title
+            // at the left edge of the full-width automap map band instead of
+            // the centered 4:3 content box.
+            let title_canvas = ContentRect {
+                x: 0,
+                y: layout.content.y,
+                width: layout.content.width,
+                height: layout.content.height,
+            };
             self.draw_text_line(
                 fb,
                 pal_u32,
                 HU_TITLEX,
                 y,
                 &self.title,
-                layout.content,
+                title_canvas,
                 None,
             );
         }
@@ -530,7 +577,7 @@ mod tests {
     }
 
     #[test]
-    fn hud_message_anchors_to_target_top_left_while_title_stays_in_content() {
+    fn hud_message_and_automap_title_anchor_to_full_width_left_edge() {
         let mut stack = WadStack::new();
         stack.add_single_lump("STCFN065", test_solid_patch(4, 8, 0, 0, 7));
         let mut hud = HudMessenger::load(&stack);
@@ -564,8 +611,9 @@ mod tests {
         assert!(region.0 < layout.content.x, "message must leave the 4:3 box");
         assert!(region.2 >= layout.content.y && region.3 <= layout.content.bottom());
 
-        // Automap title stays on the centered 4:3 canvas near the bottom of
-        // the map area (virtual y = 167 - font height), never the side bars.
+        // Automap title stays at the 4:3 glyph scale/vertical position but
+        // anchors to the left edge of the full-width map band (x = 0), outside
+        // the centered 4:3 content box on widescreen targets.
         hud.message_on = false;
         hud.title = "A".to_string();
         let mut title_fb = Framebuffer::new(fb_w, fb_h);
@@ -573,13 +621,15 @@ mod tests {
         hud.draw(&mut title_fb, &pal, true);
         let title_y = HU_TITLEY_BASE - hud.font_height();
         let region = (
-            layout.virtual_x_to_target(HU_TITLEX),
-            layout.virtual_x_to_target(HU_TITLEX + 4),
+            0usize,
+            crate::render::virtual_to_native_boundary(4, layout.content.width, VIRTUAL_WIDTH),
             layout.virtual_y_to_target(title_y),
             layout.virtual_y_to_target(title_y + 8),
         );
         assert_region(&title_fb, region, pal[7], sentinel);
-        assert!(region.0 >= layout.content.x && region.1 <= layout.content.right());
+        assert_eq!(region.0, 0);
+        assert!(region.0 < layout.content.x, "title leaves the 4:3 box");
+        assert!(region.1 <= layout.content.width);
         assert!(region.2 >= layout.content.y && region.3 <= layout.content.bottom());
     }
 
@@ -902,5 +952,38 @@ mod tests {
         for &(idx, base_px) in &overlay {
             assert_eq!(fb.pixels[idx], base_px);
         }
+    }
+
+    #[test]
+    fn deh_strings_drive_hud_map_title_and_pickup_message() {
+        let mut deh = doom_sim::deh::DehState::new();
+        for (key, value) in [
+            ("HUSTR_E1M1", "E1M1: Modded Hangar"),
+            ("GOTARMOR", "Picked up modded armor."),
+        ] {
+            let entry = deh
+                .strings
+                .iter_mut()
+                .find(|entry| entry.key == key)
+                .unwrap_or_else(|| panic!("missing DeH key {key}"));
+            entry.current = value.as_bytes().to_vec();
+        }
+        let mut hud = HudMessenger::load(&WadStack::new());
+        hud.start(Mission::Doom, 1, 1, &deh);
+        assert_eq!(hud.title, "E1M1: Modded Hangar");
+
+        let mut msg = Some(doom_sim::player::MessageKey::Armor);
+        hud.tick(&mut msg, true, &deh);
+        assert!(hud.message_on);
+        assert_eq!(hud.message, "Picked up modded armor.");
+        assert_eq!(msg, None);
+
+        // Without a DeH patch the HUD uses the existing Vanilla defaults.
+        let vanilla = doom_sim::deh::DehState::new();
+        hud.start(Mission::Doom, 1, 1, &vanilla);
+        assert_eq!(hud.title, "E1M1: Hangar");
+        let mut msg = Some(doom_sim::player::MessageKey::Armor);
+        hud.tick(&mut msg, true, &vanilla);
+        assert_eq!(hud.message, "Picked up the armor.");
     }
 }

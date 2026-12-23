@@ -31,37 +31,16 @@ const HU_FONTSTART: u8 = b'!'; // 33
 const HU_FONTEND: u8 = b'_';   // 95
 const HU_FONTSIZE: usize = (HU_FONTEND - HU_FONTSTART + 1) as usize; // 63
 
-const NIGHTMARE_MSG: &str =
-    "are you sure? this skill level\nisn't even remotely fair.\n\npress y or n.";
-const ENDGAME_MSG: &str = "are you sure you want to end the game?\n\npress y or n.";
-const SAVEDEAD_MSG: &str = "you can't save if you aren't playing!\n\npress a key.";
 const SAVENET_MSG: &str = "you can't save in a network game!\n\npress a key.";
 const LOADNET_MSG: &str = "you can't do load while in a net game!\n\npress a key.";
 const QLOADNET_MSG: &str = "you can't quickload during a netgame!\n\npress a key.";
-const QSAVESPOT_MSG: &str = "you haven't picked a quicksave slot yet!\n\npress a key.";
+#[cfg(test)]
 const EMPTY_SLOT: &str = "empty slot";
 const CORRUPT_SLOT: &str = "corrupt slot";
 const SAVE_DESCRIPTION_MAX_WIDTH: i32 = 24 * 8; // `M_DrawSaveLoadBorder` width
-const DOSY: &str = "(press y to quit)";
 
-/// Vanilla Doom & Doom II quit messages (`doom_og/dstrings.c`).
-const QUIT_MESSAGES: &[&str] = &[
-    "are you sure you want to\nquit this great game?",
-    "please don't leave, there's more\ndemons to toast!",
-    "let's beat it -- this is turning\ninto a bloodbath!",
-    "i wouldn't leave if i were you.\ndos is much worse.",
-    "you're trying to say you like dos\nbetter than me, right?",
-    "don't leave yet -- there's a\ndemon around that corner!",
-    "ya know, next time you come in here\ni'm gonna toast ya.",
-    "go ahead and leave. see if i care.",
-    "you want to quit?\nthen, thou hast lost an eighth!",
-    "don't go now, there's a \ndimensional shambler waiting\nat the dos prompt!",
-    "get outta here and go back\nto your boring programs.",
-    "if i were your boss, i'd \n deathmatch ya in a minute!",
-    "look, bud. you leave now\nand you forfeit your body count!",
-    "just leave. when you come\nback, i'll be waiting with a bat.",
-    "you're lucky i don't smack\nyou for thinking about leaving.",
-];
+/// Vanilla Doom & Doom II quit message count (`QUITMSG`, `QUITMSG1`..`QUITMSG14`).
+const QUIT_MESSAGE_COUNT: usize = 15;
 
 /// High-level commands returned by the menu to the main application loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +64,7 @@ enum MenuPage {
     NewGame,
     Options,
     Display,
+    Gameplay,
     Sound,
     Keyboard,
     Mouse,
@@ -100,6 +80,7 @@ enum MenuPage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OptionField {
     OpenDisplay,
+    OpenGameplay,
     OpenSound,
     OpenKeyboard,
     OpenMouse,
@@ -114,6 +95,8 @@ enum OptionField {
     UncappedFps,
     FpsLimit,
     ShowFps,
+    AnisoFlats,
+    AlwaysRun,
     SfxVolume,
     MusicVolume,
     SoundChannels,
@@ -149,6 +132,7 @@ struct OptionEntry {
 
 const OPTIONS_ENTRIES: &[OptionEntry] = &[
     OptionEntry { field: OptionField::OpenDisplay, label: "Display", alpha_key: 'd' },
+    OptionEntry { field: OptionField::OpenGameplay, label: "Gameplay", alpha_key: 'g' },
     OptionEntry { field: OptionField::OpenSound, label: "Sound", alpha_key: 's' },
     OptionEntry { field: OptionField::OpenKeyboard, label: "Keyboard", alpha_key: 'k' },
     OptionEntry { field: OptionField::OpenMouse, label: "Mouse", alpha_key: 'm' },
@@ -166,6 +150,11 @@ const DISPLAY_ENTRIES: &[OptionEntry] = &[
     OptionEntry { field: OptionField::UncappedFps, label: "Uncapped FPS", alpha_key: 'u' },
     OptionEntry { field: OptionField::FpsLimit, label: "FPS Limit", alpha_key: 'f' },
     OptionEntry { field: OptionField::ShowFps, label: "Show FPS", alpha_key: 'p' },
+    OptionEntry { field: OptionField::AnisoFlats, label: "Anisotropic Flats", alpha_key: 'n' },
+];
+
+const GAMEPLAY_ENTRIES: &[OptionEntry] = &[
+    OptionEntry { field: OptionField::AlwaysRun, label: "Always Run", alpha_key: 'a' },
 ];
 
 const SOUND_ENTRIES: &[OptionEntry] = &[
@@ -208,6 +197,7 @@ fn option_entries(page: MenuPage) -> Option<&'static [OptionEntry]> {
     match page {
         MenuPage::Options => Some(OPTIONS_ENTRIES),
         MenuPage::Display => Some(DISPLAY_ENTRIES),
+        MenuPage::Gameplay => Some(GAMEPLAY_ENTRIES),
         MenuPage::Sound => Some(SOUND_ENTRIES),
         MenuPage::Keyboard => Some(KEYBOARD_ENTRIES),
         MenuPage::Mouse => Some(MOUSE_ENTRIES),
@@ -219,6 +209,7 @@ fn option_entries(page: MenuPage) -> Option<&'static [OptionEntry]> {
 fn option_page_title(page: MenuPage) -> &'static str {
     match page {
         MenuPage::Display => "Display",
+        MenuPage::Gameplay => "Gameplay",
         MenuPage::Sound => "Sound",
         MenuPage::Keyboard => "Keyboard",
         MenuPage::Mouse => "Mouse",
@@ -289,6 +280,7 @@ pub struct Menu {
     last_on_newgame: usize,
     last_on_options: usize,
     last_on_display: usize,
+    last_on_gameplay: usize,
     last_on_sound: usize,
     last_on_keyboard: usize,
     last_on_mouse: usize,
@@ -319,6 +311,8 @@ pub struct Menu {
     pub uncapped_fps: bool,
     pub fps_limit: i32,
     pub show_fps: bool,
+    pub aniso_flats: bool,
+    pub always_run: bool,
     pub key_right: i32,
     pub key_left: i32,
     pub key_up: i32,
@@ -349,7 +343,7 @@ pub struct Menu {
     message_needs_input: bool,
     message_last_active: bool,
     message_action: PromptAction,
-    pending_hud_message: Option<(&'static str, bool)>,
+    pending_hud_message: Option<(String, bool)>,
     pending_sound: Option<doom_sim::sound::SfxId>,
 
     /// Active numeric editor for the writable FPS Limit option.
@@ -367,10 +361,21 @@ pub struct Menu {
     // Cached WAD lumps
     patches: HashMap<&'static str, Vec<u8>>,
     hu_font: [Option<Vec<u8>>; HU_FONTSIZE],
+    /// Active DeH/BEX string registry (vanilla defaults when no patch loaded).
+    deh: doom_sim::deh::DehState,
 }
 
 impl Menu {
+    #[allow(dead_code)]
     pub fn load(stack: &WadStack, mode: GameMode) -> Self {
+        Self::load_with_deh(stack, mode, &doom_sim::deh::DehState::new())
+    }
+
+    pub fn load_with_deh(
+        stack: &WadStack,
+        mode: GameMode,
+        deh: &doom_sim::deh::DehState,
+    ) -> Self {
         const PATCH_NAMES: &[&str] = &[
             "TITLEPIC", "M_DOOM", "M_NGAME", "M_OPTION", "M_LOADG", "M_SAVEG", "M_RDTHIS",
             "M_QUITG", "M_SKULL1", "M_SKULL2", "M_NEWG", "M_SKILL", "M_JKILL", "M_ROUGH",
@@ -406,6 +411,7 @@ impl Menu {
             last_on_newgame: 2, // Vanilla default: Hurt me plenty (`hurtme`)
             last_on_options: 0,
             last_on_display: 0,
+            last_on_gameplay: 0,
             last_on_sound: 0,
             last_on_keyboard: 0,
             last_on_mouse: 0,
@@ -430,6 +436,8 @@ impl Menu {
             uncapped_fps: true,
             fps_limit: crate::timing::FPS_LIMIT_DEFAULT,
             show_fps: false,
+            aniso_flats: false,
+            always_run: true,
             key_right: crate::config::KEY_RIGHTARROW,
             key_left: crate::config::KEY_LEFTARROW,
             key_up: b'w' as i32,
@@ -460,7 +468,7 @@ impl Menu {
             pending_sound: None,
             fps_editor: None,
             slot_summaries: std::array::from_fn(|_| SlotSummary::default()),
-            save_strings: std::array::from_fn(|_| EMPTY_SLOT.to_string()),
+            save_strings: std::array::from_fn(|_| deh.string_text("EMPTYSTRING")),
             save_editor: None,
             quick_save_slot: -1,
             slot_refresh_requested: false,
@@ -468,6 +476,7 @@ impl Menu {
             pending_prompt_load_slot: None,
             patches,
             hu_font,
+            deh: deh.clone(),
         }
     }
 
@@ -487,6 +496,8 @@ impl Menu {
         self.uncapped_fps = cfg.uncapped_fps;
         self.fps_limit = crate::timing::clamp_fps_limit(cfg.fps_limit);
         self.show_fps = cfg.show_fps;
+        self.aniso_flats = cfg.aniso_flats;
+        self.always_run = cfg.always_run;
         self.fps_editor = None;
         self.display_area = display_area;
         if self.aspect_ratio == AspectRatio::SystemNative {
@@ -542,6 +553,8 @@ impl Menu {
         cfg.uncapped_fps = self.uncapped_fps;
         cfg.fps_limit = crate::timing::clamp_fps_limit(self.fps_limit);
         cfg.show_fps = self.show_fps;
+        cfg.aniso_flats = self.aniso_flats;
+        cfg.always_run = self.always_run;
         if self.aspect_ratio == AspectRatio::SystemNative
             || self.resolution_width == 0
             || self.resolution_height == 0
@@ -638,18 +651,19 @@ impl Menu {
     pub fn set_slot_summaries(&mut self, summaries: [SlotSummary; SAVE_SLOT_COUNT]) {
         self.mark_draw_dirty();
         self.slot_summaries = summaries;
+        let empty_slot = self.deh.string_text("EMPTYSTRING");
         let labels: [String; SAVE_SLOT_COUNT] = std::array::from_fn(|i| {
             let s = &self.slot_summaries[i];
             let text = if s.is_loadable() {
                 if s.description.is_empty() {
-                    EMPTY_SLOT.to_string()
+                    empty_slot.clone()
                 } else {
                     s.description.clone()
                 }
             } else if s.exists && s.corrupt {
                 CORRUPT_SLOT.to_string()
             } else {
-                EMPTY_SLOT.to_string()
+                empty_slot.clone()
             };
             self.fit_description_display(&text)
         });
@@ -693,7 +707,7 @@ impl Menu {
         out
     }
 
-    pub fn take_hud_message(&mut self) -> Option<(&'static str, bool)> {
+    pub fn take_hud_message(&mut self) -> Option<(String, bool)> {
         self.pending_hud_message.take()
     }
 
@@ -703,12 +717,8 @@ impl Menu {
 
     fn toggle_messages(&mut self) {
         self.show_messages = !self.show_messages;
-        let msg = if self.show_messages {
-            "Messages ON"
-        } else {
-            "Messages OFF"
-        };
-        self.pending_hud_message = Some((msg, true));
+        let key = if self.show_messages { "MSGON" } else { "MSGOFF" };
+        self.pending_hud_message = Some((self.deh.string_text(key), true));
     }
 
     #[inline]
@@ -774,6 +784,7 @@ impl Menu {
             MenuPage::NewGame => self.last_on_newgame = self.item_on,
             MenuPage::Options => self.last_on_options = self.item_on,
             MenuPage::Display => self.last_on_display = self.item_on,
+            MenuPage::Gameplay => self.last_on_gameplay = self.item_on,
             MenuPage::Sound => self.last_on_sound = self.item_on,
             MenuPage::Keyboard => self.last_on_keyboard = self.item_on,
             MenuPage::Mouse => self.last_on_mouse = self.item_on,
@@ -795,6 +806,7 @@ impl Menu {
             MenuPage::NewGame => self.last_on_newgame,
             MenuPage::Options => self.last_on_options,
             MenuPage::Display => self.last_on_display,
+            MenuPage::Gameplay => self.last_on_gameplay,
             MenuPage::Sound => self.last_on_sound,
             MenuPage::Keyboard => self.last_on_keyboard,
             MenuPage::Mouse => self.last_on_mouse,
@@ -831,6 +843,7 @@ impl Menu {
             }
             MenuPage::Options => Some(MenuPage::Main),
             MenuPage::Display
+            | MenuPage::Gameplay
             | MenuPage::Sound
             | MenuPage::Keyboard
             | MenuPage::Mouse
@@ -852,6 +865,7 @@ impl Menu {
             MenuPage::Episode | MenuPage::NewGame => (48, 63),
             MenuPage::Options => (72, 48),
             MenuPage::Display
+            | MenuPage::Gameplay
             | MenuPage::Sound
             | MenuPage::Keyboard
             | MenuPage::Mouse
@@ -937,6 +951,14 @@ impl Menu {
                     }
                 })
                 .collect(),
+            MenuPage::Gameplay => GAMEPLAY_ENTRIES
+                .iter()
+                .map(|e| MenuItemDef {
+                    status: 1,
+                    patch: "",
+                    alpha_key: e.alpha_key,
+                })
+                .collect(),
             MenuPage::Sound => SOUND_ENTRIES
                 .iter()
                 .map(|e| MenuItemDef {
@@ -992,7 +1014,8 @@ impl Menu {
     /// Vanilla `M_SaveSelect`: enter description-edit mode with backup/cursor at end.
     fn begin_save_edit(&mut self, slot: usize) {
         let old_string = self.save_strings[slot].clone();
-        if !self.slot_is_loadable(slot) || self.save_strings[slot] == EMPTY_SLOT {
+        let empty_slot = self.deh.string_text("EMPTYSTRING");
+        if !self.slot_is_loadable(slot) || self.save_strings[slot] == empty_slot {
             self.save_strings[slot].clear();
         }
         let char_index = self.save_strings[slot].len();
@@ -1175,13 +1198,15 @@ impl Menu {
             return None;
         }
         if self.quick_save_slot < 0 {
-            self.start_message(QSAVESPOT_MSG.to_string(), PromptAction::None, false);
+            let msg = self.deh.string_text("QSAVESPOT");
+            self.start_message(msg, PromptAction::None, false);
             return None;
         }
         let slot = self.quick_save_slot as usize;
         if slot >= SAVE_SLOT_COUNT {
             self.quick_save_slot = -1;
-            self.start_message(QSAVESPOT_MSG.to_string(), PromptAction::None, false);
+            let msg = self.deh.string_text("QSAVESPOT");
+            self.start_message(msg, PromptAction::None, false);
             return None;
         }
         let description = self.save_strings[slot].clone();
@@ -1353,7 +1378,8 @@ impl Menu {
                 Key::F2 => {
                     self.start_control_panel();
                     if !in_game {
-                        self.start_message(SAVEDEAD_MSG.to_string(), PromptAction::None, false);
+                        let msg = self.deh.string_text("SAVEDEAD");
+                        self.start_message(msg, PromptAction::None, false);
                     } else if netgame {
                         self.start_message(SAVENET_MSG.to_string(), PromptAction::None, false);
                     } else if in_level {
@@ -1380,7 +1406,8 @@ impl Menu {
                 }
                 Key::F7 => {
                     if in_game {
-                        self.start_message(ENDGAME_MSG.to_string(), PromptAction::EndGame, true);
+                        let msg = self.deh.string_text("ENDGAME");
+                        self.start_message(msg, PromptAction::EndGame, true);
                     }
                 }
                 Key::F8 => {
@@ -1396,13 +1423,8 @@ impl Menu {
                 }
                 Key::F11 => {
                     self.usegamma = (self.usegamma + 1) % super::NUM_GAMMA_LEVELS;
-                    let msg = match self.usegamma {
-                        0 => "Gamma correction OFF",
-                        1 => "Gamma correction level 1",
-                        2 => "Gamma correction level 2",
-                        3 => "Gamma correction level 3",
-                        _ => "Gamma correction level 4",
-                    };
+                    let key = format!("GAMMALVL{}", self.usegamma.min(4));
+                    let msg = self.deh.string_text(&key);
                     self.pending_hud_message = Some((msg, true));
                     return Some(MenuCommand::SettingsChanged);
                 }
@@ -1572,6 +1594,10 @@ impl Menu {
                 }
             }
             OptionField::ShowFps => if self.show_fps { "ON" } else { "OFF" }.to_string(),
+            OptionField::AnisoFlats => {
+                if self.aniso_flats { "ON" } else { "OFF" }.to_string()
+            }
+            OptionField::AlwaysRun => if self.always_run { "ON" } else { "OFF" }.to_string(),
             OptionField::SfxVolume => format!("{}", self.sfx_volume),
             OptionField::MusicVolume => format!("{}", self.music_volume),
             OptionField::SoundChannels => format!("{}", self.snd_channels),
@@ -1599,6 +1625,7 @@ impl Menu {
             OptionField::JoySpeed => joystick_button_name(self.joyb_speed),
             OptionField::JoyUse => joystick_button_name(self.joyb_use),
             OptionField::OpenDisplay
+            | OptionField::OpenGameplay
             | OptionField::OpenSound
             | OptionField::OpenKeyboard
             | OptionField::OpenMouse
@@ -1732,6 +1759,14 @@ impl Menu {
                 self.show_fps = !self.show_fps;
                 true
             }
+            OptionField::AnisoFlats => {
+                self.aniso_flats = !self.aniso_flats;
+                true
+            }
+            OptionField::AlwaysRun => {
+                self.always_run = !self.always_run;
+                true
+            }
             OptionField::SfxVolume => {
                 let changed = Self::step_u8(&mut self.sfx_volume, 0, 15, dir);
                 if changed {
@@ -1770,6 +1805,7 @@ impl Menu {
             }
             OptionField::JoySpeed => Self::step_i32(&mut self.joyb_speed, -1, 29, dir),
             OptionField::OpenDisplay
+            | OptionField::OpenGameplay
             | OptionField::OpenSound
             | OptionField::OpenKeyboard
             | OptionField::OpenMouse
@@ -1796,6 +1832,11 @@ impl Menu {
                 self.pending_sound = Some(doom_sim::sound::SfxId::Pistol);
                 None
             }
+            OptionField::OpenGameplay => {
+                self.setup_next_menu(MenuPage::Gameplay);
+                self.pending_sound = Some(doom_sim::sound::SfxId::Pistol);
+                None
+            }
             OptionField::OpenSound => {
                 self.setup_next_menu(MenuPage::Sound);
                 self.pending_sound = Some(doom_sim::sound::SfxId::Pistol);
@@ -1818,7 +1859,8 @@ impl Menu {
             }
             OptionField::EndGame => {
                 if in_game {
-                    self.start_message(ENDGAME_MSG.to_string(), PromptAction::EndGame, true);
+                    let msg = self.deh.string_text("ENDGAME");
+                    self.start_message(msg, PromptAction::EndGame, true);
                 } else {
                     self.pending_sound = Some(doom_sim::sound::SfxId::Oof);
                 }
@@ -1860,9 +1902,14 @@ impl Menu {
     }
 
     fn prompt_quit(&mut self, gametic: i32) {
-        let count = QUIT_MESSAGES.len().saturating_sub(1).max(1);
+        let count = QUIT_MESSAGE_COUNT.saturating_sub(1).max(1);
         let idx = ((gametic.unsigned_abs() as usize) % count) + 1;
-        let msg = format!("{}\n\n{}", QUIT_MESSAGES[idx.min(QUIT_MESSAGES.len() - 1)], DOSY);
+        let key = if idx == 0 {
+            "QUITMSG".to_string()
+        } else {
+            format!("QUITMSG{}", idx.min(QUIT_MESSAGE_COUNT - 1))
+        };
+        let msg = format!("{}\n\n{}", self.deh.string_text(&key), self.deh.string_text("DOSY"));
         self.start_message(msg, PromptAction::Quit, true);
     }
 
@@ -1893,7 +1940,8 @@ impl Menu {
                 }
                 3 => {
                     if !in_game {
-                        self.start_message(SAVEDEAD_MSG.to_string(), PromptAction::None, false);
+                        let msg = self.deh.string_text("SAVEDEAD");
+                        self.start_message(msg, PromptAction::None, false);
                     } else if netgame {
                         self.start_message(SAVENET_MSG.to_string(), PromptAction::None, false);
                     } else if in_level {
@@ -1917,7 +1965,8 @@ impl Menu {
             MenuPage::NewGame => {
                 let skill = self.item_on as u8;
                 if skill == 4 {
-                    self.start_message(NIGHTMARE_MSG.to_string(), PromptAction::Nightmare, true);
+                    let msg = self.deh.string_text("NIGHTMARE");
+                    self.start_message(msg, PromptAction::Nightmare, true);
                 } else {
                     self.save_last_on();
                     self.clear_menus();
@@ -1931,6 +1980,7 @@ impl Menu {
             // Options submenus dispatch through `activate_option`.
             MenuPage::Options
             | MenuPage::Display
+            | MenuPage::Gameplay
             | MenuPage::Sound
             | MenuPage::Keyboard
             | MenuPage::Mouse
@@ -2166,6 +2216,7 @@ impl Menu {
                 self.draw_patch(fb, pal_u32, 108, 15, "M_OPTTTL");
             }
             MenuPage::Display
+            | MenuPage::Gameplay
             | MenuPage::Sound
             | MenuPage::Keyboard
             | MenuPage::Mouse
@@ -2598,7 +2649,7 @@ mod tests {
     }
 
     #[test]
-    fn options_menu_navigation_across_all_six_submenus() {
+    fn options_menu_navigation_across_all_submenus() {
         let expected = [
             (
                 MenuPage::Display,
@@ -2612,8 +2663,10 @@ mod tests {
                     "Uncapped FPS",
                     "FPS Limit",
                     "Show FPS",
+                    "Anisotropic Flats",
                 ],
             ),
+            (MenuPage::Gameplay, vec!["Always Run"]),
             (
                 MenuPage::Sound,
                 vec!["Sound Volume", "Music Volume", "Sound Channels"],
@@ -2660,7 +2713,15 @@ mod tests {
             open_options(&mut menu);
             assert_eq!(
                 labels_for(MenuPage::Options),
-                vec!["Display", "Sound", "Keyboard", "Mouse", "Joystick", "End Game"]
+                vec![
+                    "Display",
+                    "Gameplay",
+                    "Sound",
+                    "Keyboard",
+                    "Mouse",
+                    "Joystick",
+                    "End Game",
+                ]
             );
             for _ in 0..index {
                 assert!(menu.handle_key(Key::Down, true, true, false, 0).is_none());
@@ -2680,13 +2741,13 @@ mod tests {
             assert_eq!(menu.page, MenuPage::Options);
         }
 
-        // End Game is the sixth option and prompts for confirmation in game.
+        // End Game is the seventh option and prompts for confirmation in game.
         let mut menu = test_menu();
         open_options(&mut menu);
-        for _ in 0..5 {
+        for _ in 0..6 {
             assert!(menu.handle_key(Key::Down, true, true, false, 0).is_none());
         }
-        assert_eq!(menu.item_on, 5);
+        assert_eq!(menu.item_on, 6);
         assert!(menu.handle_key(Key::Enter, true, true, false, 0).is_none());
         assert!(menu
             .message_text
@@ -2708,6 +2769,8 @@ mod tests {
         assert_eq!(menu.aspect_ratio, AspectRatio::Ratio4x3);
         assert_eq!((menu.resolution_width, menu.resolution_height), (0, 0));
         assert!(!menu.show_fps);
+        assert!(!menu.aniso_flats);
+        assert!(menu.always_run);
         assert_eq!(menu.key_up, b'w' as i32);
         assert_eq!(menu.key_down, b's' as i32);
         assert_eq!(menu.key_strafeleft, b'a' as i32);
@@ -2733,6 +2796,8 @@ mod tests {
         cfg.resolution_width = 1280;
         cfg.resolution_height = 720;
         cfg.show_fps = true;
+        cfg.aniso_flats = true;
+        cfg.always_run = false;
         cfg.key_up = b'z' as i32;
         cfg.key_down = b'x' as i32;
         cfg.key_left = b'q' as i32;
@@ -2765,6 +2830,8 @@ mod tests {
         assert_eq!(menu.aspect_ratio, AspectRatio::Ratio16x9);
         assert_eq!((menu.resolution_width, menu.resolution_height), (1280, 720));
         assert!(menu.show_fps);
+        assert!(menu.aniso_flats);
+        assert!(!menu.always_run);
         assert!(!menu.use_mouse);
         assert_eq!(menu.mouseb_fire, 2);
         assert_eq!(menu.mouseb_strafe, 0);
@@ -2779,6 +2846,91 @@ mod tests {
         let mut written = DoomConfig::default();
         menu.write_to_config(&mut written);
         assert_eq!(written, cfg);
+    }
+
+    #[test]
+    fn display_anisotropic_flats_toggles_and_roundtrips() {
+        let mut menu = test_menu();
+        menu.sync_from_config(&DoomConfig::default(), (1920, 1080));
+        open_submenu(&mut menu, 0);
+        let aniso_index = display_index(OptionField::AnisoFlats);
+        assert_eq!(menu.option_value(OptionField::AnisoFlats), "OFF");
+
+        menu.item_on = aniso_index;
+        assert_eq!(
+            menu.handle_key(Key::Enter, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert!(menu.aniso_flats);
+        assert_eq!(menu.option_value(OptionField::AnisoFlats), "ON");
+        assert_eq!(
+            menu.handle_key(Key::Right, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert!(!menu.aniso_flats);
+
+        // Alpha shortcut 'n' selects Anisotropic Flats within Display.
+        menu.item_on = 0;
+        assert_eq!(menu.handle_key(Key::Char('n'), true, true, false, 0), None);
+        assert_eq!(menu.item_on, aniso_index);
+
+        let mut cfg = DoomConfig::default();
+        menu.write_to_config(&mut cfg);
+        assert!(!cfg.aniso_flats);
+        menu.aniso_flats = true;
+        menu.write_to_config(&mut cfg);
+        assert!(cfg.aniso_flats);
+        let text = cfg.to_vanilla_string();
+        assert!(text.contains("aniso_flats\t\t1\n"));
+        let mut loaded = DoomConfig::default();
+        loaded.parse_str(&text);
+        assert!(loaded.aniso_flats);
+        menu.sync_from_config(&loaded, (1920, 1080));
+        assert!(menu.aniso_flats);
+    }
+
+    #[test]
+    fn gameplay_always_run_page_defaults_on_and_roundtrips() {
+        let mut menu = test_menu();
+        menu.sync_from_config(&DoomConfig::default(), (1920, 1080));
+        assert!(menu.always_run);
+        assert_eq!(menu.option_value(OptionField::AlwaysRun), "ON");
+
+        open_submenu(&mut menu, 1);
+        assert_eq!(menu.page, MenuPage::Gameplay);
+        assert_eq!(labels_for(MenuPage::Gameplay), vec!["Always Run"]);
+
+        // Enter toggles OFF and reports SettingsChanged; Left/Right toggle too.
+        assert_eq!(
+            menu.handle_key(Key::Enter, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert!(!menu.always_run);
+        assert_eq!(menu.option_value(OptionField::AlwaysRun), "OFF");
+        assert_eq!(
+            menu.handle_key(Key::Right, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert!(menu.always_run);
+        assert_eq!(
+            menu.handle_key(Key::Left, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert!(!menu.always_run);
+
+        let mut cfg = DoomConfig::default();
+        menu.write_to_config(&mut cfg);
+        assert!(!cfg.always_run);
+        let text = cfg.to_vanilla_string();
+        assert!(text.contains("always_run\t\t0\n"));
+        let mut loaded = DoomConfig::default();
+        loaded.parse_str(&text);
+        assert!(!loaded.always_run);
+        menu.sync_from_config(&loaded, (1920, 1080));
+        assert!(!menu.always_run);
+
+        assert!(menu.handle_key(Key::Backspace, true, true, false, 0).is_none());
+        assert_eq!(menu.page, MenuPage::Options);
     }
 
     #[test]
@@ -2877,6 +3029,7 @@ mod tests {
         for page in [
             MenuPage::Options,
             MenuPage::Display,
+            MenuPage::Gameplay,
             MenuPage::Sound,
             MenuPage::Keyboard,
             MenuPage::Mouse,
@@ -2902,7 +3055,7 @@ mod tests {
         let uncapped_index = display_index(OptionField::UncappedFps);
         let fps_index = display_index(OptionField::FpsLimit);
         let show_index = display_index(OptionField::ShowFps);
-        assert_eq!(menu.page_items().len(), 9);
+        assert_eq!(menu.page_items().len(), 10);
         assert_eq!(menu.option_value(OptionField::UncappedFps), "ON");
         assert_eq!(menu.option_value(OptionField::FpsLimit), "120");
         assert_eq!(menu.page_items()[fps_index].status, 1);
@@ -3175,7 +3328,7 @@ mod tests {
         assert_eq!(menu.option_value(OptionField::JoyUse), "JOY4");
 
         // Sound page: volumes 0..15; channels 1..8 with default 8.
-        open_submenu(&mut menu, 1);
+        open_submenu(&mut menu, 2);
         assert_eq!(menu.page, MenuPage::Sound);
         assert_eq!(menu.snd_channels, 8);
         menu.item_on = 2;
@@ -3192,7 +3345,7 @@ mod tests {
         // Mouse page toggles and sensitivity bounds.
         let mut mouse_menu = test_menu();
         mouse_menu.sync_from_config(&cfg, (1920, 1080));
-        open_submenu(&mut mouse_menu, 3);
+        open_submenu(&mut mouse_menu, 4);
         assert_eq!(mouse_menu.page, MenuPage::Mouse);
         assert_eq!(
             mouse_menu.handle_key(Key::Enter, true, true, false, 0),
@@ -3221,7 +3374,7 @@ mod tests {
         // Keyboard capture: reserved keys ignored, Escape cancels, valid key binds.
         let mut key_menu = test_menu();
         key_menu.sync_from_config(&cfg, (1920, 1080));
-        open_submenu(&mut key_menu, 2);
+        open_submenu(&mut key_menu, 3);
         assert_eq!(key_menu.page, MenuPage::Keyboard);
         assert!(key_menu.handle_key(Key::Enter, true, true, false, 0).is_none());
         assert_eq!(key_menu.key_capture, Some(OptionField::KeyUp));
@@ -3402,16 +3555,20 @@ mod tests {
         menu.tick();
         let r2 = menu.draw_revision();
         assert_ne!(r2, r_before_flip);
-        for _ in 0..8 {
+        for _ in 0..7 {
             menu.tick();
         }
         assert_eq!(menu.draw_revision(), r2);
+        // The counter resets to 8, so the 8th following tick flips again.
+        menu.tick();
+        let r2_flip = menu.draw_revision();
+        assert_ne!(r2_flip, r2);
 
         // Any menu key event conservatively advances the revision.
         menu.handle_key(Key::Escape, false, false, false, 0);
         let r3 = menu.draw_revision();
-        assert_ne!(r3, r2);
-        assert!(menu.is_active());
+        assert_ne!(r3, r2_flip);
+        assert!(!menu.is_active());
 
         // Display-area/mode changes only bump when the value changes.
         let default_area = menu.display_area;
@@ -3437,5 +3594,67 @@ mod tests {
         assert_ne!(r6, r5);
         menu.show_message("test message".to_string(), false);
         assert_ne!(menu.draw_revision(), r6);
+    }
+
+    #[test]
+    fn deh_string_table_drives_menu_prompts_and_slot_labels() {
+        fn set_string(deh: &mut doom_sim::deh::DehState, key: &str, value: &str) {
+            let entry = deh
+                .strings
+                .iter_mut()
+                .find(|entry| entry.key == key)
+                .unwrap_or_else(|| panic!("missing DeH key {key}"));
+            entry.current = value.as_bytes().to_vec();
+        }
+
+        let mut deh = doom_sim::deh::DehState::new();
+        set_string(&mut deh, "EMPTYSTRING", "vacant");
+        set_string(&mut deh, "SAVEDEAD", "no saving now");
+        set_string(&mut deh, "ENDGAME", "leave level?");
+        set_string(&mut deh, "QSAVESPOT", "pick a quickslot");
+        set_string(&mut deh, "MSGON", "messages enabled");
+        set_string(&mut deh, "MSGOFF", "messages disabled");
+
+        let mut menu = Menu::load_with_deh(&WadStack::new(), GameMode::Doom1, &deh);
+        assert_eq!(menu.save_strings[0], "vacant");
+        assert!(menu.handle_key(Key::F2, false, true, false, 0).is_none());
+        assert_eq!(menu.message_text.as_deref(), Some("no saving now"));
+        assert!(menu.handle_key(Key::Space, false, true, false, 0).is_none());
+        assert!(menu.handle_key(Key::F7, true, true, false, 0).is_none());
+        assert_eq!(menu.message_text.as_deref(), Some("leave level?"));
+        assert!(menu.handle_key(Key::Char('n'), true, true, false, 0).is_none());
+
+        let mut menu = Menu::load_with_deh(&WadStack::new(), GameMode::Doom1, &deh);
+        assert!(menu.handle_key(Key::F9, true, true, false, 0).is_none());
+        assert_eq!(menu.message_text.as_deref(), Some("pick a quickslot"));
+        assert!(menu.handle_key(Key::Space, true, true, false, 0).is_none());
+        assert_eq!(
+            menu.handle_key(Key::F8, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert_eq!(
+            menu.take_hud_message(),
+            Some(("messages disabled".to_string(), true))
+        );
+        assert_eq!(
+            menu.handle_key(Key::F8, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert_eq!(
+            menu.take_hud_message(),
+            Some(("messages enabled".to_string(), true))
+        );
+
+        // Network guard strings are not part of DSDA's DeH string registry and
+        // stay fixed even when other menu labels are patched.
+        let mut net = Menu::load_with_deh(&WadStack::new(), GameMode::Doom1, &deh);
+        assert!(net.handle_key(Key::F2, true, true, true, 0).is_none());
+        assert_eq!(net.message_text.as_deref(), Some(SAVENET_MSG));
+        assert!(net.handle_key(Key::Space, true, true, true, 0).is_none());
+        assert!(net.handle_key(Key::F3, true, true, true, 0).is_none());
+        assert_eq!(net.message_text.as_deref(), Some(LOADNET_MSG));
+        assert!(net.handle_key(Key::Space, true, true, true, 0).is_none());
+        assert!(net.handle_key(Key::F9, true, true, true, 0).is_none());
+        assert_eq!(net.message_text.as_deref(), Some(QLOADNET_MSG));
     }
 }

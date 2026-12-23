@@ -2810,8 +2810,7 @@ pub fn mobj_type_by_doomednum(doomednum: i16) -> Option<MobjType> {
     let target = doomednum as i32;
     for (i, info) in MOBJINFO.iter().enumerate() {
         if info.doomednum == target {
-            // Safety: `i < NUMMOBJTYPES` matches `#[repr(u16)] MobjType`.
-            return Some(unsafe { std::mem::transmute::<u16, MobjType>(i as u16) });
+            return crate::savegame_tables::mobj_type_from_index(i as u32);
         }
     }
     None

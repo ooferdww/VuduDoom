@@ -4,6 +4,8 @@ use crate::collision::{
 };
 use crate::demo::TicCmd;
 use crate::fixed::{Fixed, FRACBITS, FRACUNIT};
+use crate::game_tables::GameTables;
+use crate::info::{Action, StateNum, FF_FRAMEMASK, FF_FULLBRIGHT};
 use crate::level::{point_to_angle, Level};
 use crate::player::{PlayerBody, BT_ATTACK, BT_CHANGE, BT_SPECIAL, MAXMOVE};
 use crate::rng::DoomRng;
@@ -137,13 +139,23 @@ pub struct WeaponState {
     pub owned: [bool; 9],
     pub ammo: [i32; 4],
     pub max_ammo: [i32; 4],
+    pub clip_ammo: [i32; 4],
+    pub weapon_ammo: [usize; 9],
+    pub upstate: [StateNum; 9],
+    pub downstate: [StateNum; 9],
+    pub readystate: [StateNum; 9],
+    pub atkstate: [StateNum; 9],
+    pub flashstate: [StateNum; 9],
+    pub bfg_cells: i32,
     pub backpack: bool,
     pub refire: i32,
-    pub ps_state: PspriteState,
+    /// `psprites[ps_weapon]` (`p_pspr.h:pspdef_t`), stored as a state index.
+    pub ps_state: StateNum,
     pub ps_tics: i32,
     pub ps_sx: Fixed,
     pub ps_sy: Fixed,
-    pub flash_state: FlashState,
+    /// `psprites[ps_flash]` (`pspdef_t`), stored as a state index.
+    pub flash_state: StateNum,
     pub flash_tics: i32,
     pub flash_sx: Fixed,
     pub flash_sy: Fixed,
@@ -151,26 +163,55 @@ pub struct WeaponState {
 
 impl WeaponState {
     pub fn new_game() -> Self {
+        let tables = GameTables::vanilla();
+        Self::new_game_with_tables(&tables)
+    }
+
+    pub fn new_game_with_tables(tables: &GameTables) -> Self {
         let mut owned = [false; 9];
         owned[WP_FIST] = true;
         owned[WP_PISTOL] = true;
         let mut ammo = [0; 4];
-        ammo[AM_CLIP] = 50;
+        ammo[AM_CLIP] = tables.misc.initial_bullets;
+        let mut weapon_ammo = [AM_NOAMMO; 9];
+        let mut upstate = [StateNum::S_NULL; 9];
+        let mut downstate = [StateNum::S_NULL; 9];
+        let mut readystate = [StateNum::S_NULL; 9];
+        let mut atkstate = [StateNum::S_NULL; 9];
+        let mut flashstate = [StateNum::S_NULL; 9];
+        for w in 0..9 {
+            weapon_ammo[w] = tables.weapon_ammo_type(w);
+            upstate[w] = tables.weapon_upstate(w);
+            downstate[w] = tables.weapon_downstate(w);
+            readystate[w] = tables.weapon_readystate(w);
+            atkstate[w] = tables.weapon_atkstate(w);
+            flashstate[w] = tables.weapon_flashstate(w);
+        }
+        let up = upstate[WP_PISTOL];
+        let up_tics = tables.states[up as usize].tics;
         Self {
             ready_weapon: WP_PISTOL,
             pending_weapon: WP_NOCHANGE,
             owned,
             ammo,
-            max_ammo: BASE_MAX_AMMO,
+            max_ammo: tables.max_ammo,
+            clip_ammo: tables.clip_ammo,
+            weapon_ammo,
+            upstate,
+            downstate,
+            readystate,
+            atkstate,
+            flashstate,
+            bfg_cells: tables.misc.bfg_cells,
             backpack: false,
             refire: 0,
-            ps_state: PspriteState::Up,
-            ps_tics: 1,
+            ps_state: up,
+            ps_tics: up_tics,
             ps_sx: Fixed(FRACUNIT),
             // Vanilla `P_SpawnPlayer` calls `P_SetupPsprites` -> `P_BringUpWeapon` ->
             // `P_SetPsprite(upstate)`, which runs `A_Raise` immediately before tic 0.
             ps_sy: WEAPONBOTTOM - RAISESPEED,
-            flash_state: FlashState::None,
+            flash_state: StateNum::S_NULL,
             flash_tics: 0,
             flash_sx: Fixed::ZERO,
             flash_sy: Fixed::ZERO,
@@ -178,111 +219,137 @@ impl WeaponState {
     }
 
     /// Vanilla `P_SetupPsprites` (`p_pspr.c`): called at the start of every level.
-    pub fn setup_psprites(&mut self) {
-        self.flash_state = FlashState::None;
+    pub fn setup_psprites(&mut self, tables: &GameTables) {
+        self.flash_state = StateNum::S_NULL;
         self.flash_tics = 0;
         self.refire = 0;
         self.pending_weapon = self.ready_weapon;
-        self.bring_up_weapon();
+        self.bring_up_weapon_tables(tables);
     }
 
-    /// Active `ps_weapon` sprite & frame from Vanilla `states[]` (`doom_og/info.c:136-225`).
-    pub fn weapon_frame(&self, _level_time: i32) -> Option<PspriteFrame> {
-        let (sprite, frame) = match self.ps_state {
-            PspriteState::None => return None,
-            PspriteState::Ready => match self.ready_weapon {
-                WP_FIST => (*b"PUNG", 0),
-                WP_PISTOL => (*b"PISG", 0),
-                WP_SHOTGUN => (*b"SHTG", 0),
-                WP_CHAINGUN => (*b"CHGG", 0),
-                WP_MISSILE => (*b"MISG", 0),
-                WP_PLASMA => (*b"PLSG", 0),
-                WP_BFG => (*b"BFGG", 0),
-                WP_CHAINSAW => (*b"SAWG", 2),
-                WP_SUPERSHOTGUN => (*b"SHT2", 0),
-                _ => return None,
-            },
-            PspriteState::SawReadyB => (*b"SAWG", 3),
-            PspriteState::Down | PspriteState::Up | PspriteState::GenericAtk(_) => {
-                match self.ready_weapon {
-                    WP_FIST => (*b"PUNG", 0),
-                    WP_PISTOL => (*b"PISG", 0),
-                    WP_SHOTGUN => (*b"SHTG", 0),
-                    WP_CHAINGUN => (*b"CHGG", 0),
-                    WP_MISSILE => (*b"MISG", 0),
-                    WP_PLASMA => (*b"PLSG", 0),
-                    WP_BFG => (*b"BFGG", 0),
-                    WP_CHAINSAW => (*b"SAWG", 2),
-                    WP_SUPERSHOTGUN => (*b"SHT2", 0),
-                    _ => return None,
+    /// `P_BringUpWeapon` without the level-dependent action dispatch; the normal
+    /// upstate action (`A_Raise`) only needs local psp fields and the tables.
+    fn bring_up_weapon_tables(&mut self, tables: &GameTables) {
+        if self.pending_weapon == WP_NOCHANGE {
+            self.pending_weapon = self.ready_weapon;
+        }
+        let newstate = self.upstate[self.pending_weapon.min(8)];
+        self.pending_weapon = WP_NOCHANGE;
+        self.ps_sy = WEAPONBOTTOM;
+        self.apply_state_tables(tables, newstate, true);
+    }
+
+    fn apply_state_tables(&mut self, tables: &GameTables, mut stnum: StateNum, weapon_slot: bool) {
+        loop {
+            if stnum == StateNum::S_NULL {
+                if weapon_slot {
+                    self.ps_state = StateNum::S_NULL;
+                } else {
+                    self.flash_state = StateNum::S_NULL;
+                }
+                return;
+            }
+            let idx = stnum as usize;
+            if idx >= tables.states.len() {
+                return;
+            }
+            let st = tables.states[idx];
+            let misc1 = tables.state_misc1[idx];
+            if weapon_slot {
+                self.ps_state = stnum;
+                self.ps_tics = st.tics;
+                if misc1 != 0 {
+                    self.ps_sx = Fixed(misc1.wrapping_mul(FRACUNIT));
+                    self.ps_sy = Fixed(tables.state_misc2[idx].wrapping_mul(FRACUNIT));
+                }
+            } else {
+                self.flash_state = stnum;
+                self.flash_tics = st.tics;
+                if misc1 != 0 {
+                    self.flash_sx = Fixed(misc1.wrapping_mul(FRACUNIT));
+                    self.flash_sy = Fixed(tables.state_misc2[idx].wrapping_mul(FRACUNIT));
                 }
             }
-            PspriteState::Punch1 | PspriteState::Punch5 => (*b"PUNG", 1),
-            PspriteState::Punch2 | PspriteState::Punch4 => (*b"PUNG", 2),
-            PspriteState::Punch3 => (*b"PUNG", 3),
-            PspriteState::Pistol1 => (*b"PISG", 0),
-            PspriteState::Pistol2 | PspriteState::Pistol4 => (*b"PISG", 1),
-            PspriteState::Pistol3 => (*b"PISG", 2),
-            PspriteState::Sgun1 | PspriteState::Sgun2 | PspriteState::Sgun8 | PspriteState::Sgun9 => {
-                (*b"SHTG", 0)
+            if weapon_slot {
+                match st.action {
+                    Action::A_Raise => {
+                        self.ps_sy -= RAISESPEED;
+                        if self.ps_sy > WEAPONTOP {
+                            return;
+                        }
+                        self.ps_sy = WEAPONTOP;
+                        stnum = self.readystate[self.ready_weapon.min(8)];
+                    }
+                    Action::A_Lower => {
+                        self.ps_sy += LOWERSPEED;
+                        if self.ps_sy < WEAPONBOTTOM {
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            } else if st.action == Action::A_Light0 {
+                // handled by caller's body in the full path; setup clears light
             }
-            PspriteState::Sgun3 | PspriteState::Sgun7 => (*b"SHTG", 1),
-            PspriteState::Sgun4 | PspriteState::Sgun6 => (*b"SHTG", 2),
-            PspriteState::Sgun5 => (*b"SHTG", 3),
-            PspriteState::DSgun1 | PspriteState::DSgun2 | PspriteState::DSgun10 => (*b"SHT2", 0),
-            PspriteState::DSgun3 => (*b"SHT2", 1),
-            PspriteState::DSgun4 => (*b"SHT2", 2),
-            PspriteState::DSgun5 => (*b"SHT2", 3),
-            PspriteState::DSgun6 => (*b"SHT2", 4),
-            PspriteState::DSgun7 => (*b"SHT2", 5),
-            PspriteState::DSgun8 => (*b"SHT2", 6),
-            PspriteState::DSgun9 => (*b"SHT2", 7),
-            PspriteState::Chain1 => (*b"CHGG", 0),
-            PspriteState::Chain2 | PspriteState::Chain3 => (*b"CHGG", 1),
-            PspriteState::Saw1 => (*b"SAWG", 0),
-            PspriteState::Saw2 | PspriteState::Saw3 => (*b"SAWG", 1),
-            PspriteState::Missile1 | PspriteState::Missile2 | PspriteState::Missile3 => {
-                (*b"MISG", 1)
+            if self.ps_tics != 0 && weapon_slot {
+                return;
             }
-            PspriteState::Plasma1 => (*b"PLSG", 0),
-            PspriteState::Plasma2 => (*b"PLSG", 1),
-            PspriteState::Bfg1 => (*b"BFGG", 0),
-            PspriteState::Bfg2 | PspriteState::Bfg3 | PspriteState::Bfg4 => (*b"BFGG", 1),
-        };
+            if self.flash_tics != 0 && !weapon_slot {
+                return;
+            }
+            stnum = tables.states[stnum as usize].nextstate;
+        }
+    }
+
+    /// Active `ps_weapon` sprite & frame from `states[]`.
+    pub fn weapon_frame(&self, tables: &GameTables, _level_time: i32) -> Option<PspriteFrame> {
+        if self.ps_state == StateNum::S_NULL {
+            return None;
+        }
+        let st = tables.states.get(self.ps_state as usize)?;
+        let sprite = *tables.sprnames.get(st.sprite as usize)?;
         Some(PspriteFrame {
             sprite,
-            frame,
-            fullbright: false,
+            frame: (st.frame & FF_FRAMEMASK) as u8,
+            fullbright: (st.frame & FF_FULLBRIGHT) != 0,
         })
     }
 
-    /// Active `ps_flash` muzzle flash sprite & frame (`doom_og/info.c:153-225`).
-    pub fn flash_frame(&self) -> Option<PspriteFrame> {
-        let (sprite, frame) = match self.flash_state {
-            FlashState::None | FlashState::LightDone => return None,
-            FlashState::PistolFlash => (*b"PISF", 0),
-            FlashState::SgunFlash1 => (*b"SHTF", 0),
-            FlashState::SgunFlash2 => (*b"SHTF", 1),
-            FlashState::DSgunFlash1 => (*b"SHT2", 8),
-            FlashState::DSgunFlash2 => (*b"SHT2", 9),
-            FlashState::ChainFlash1 => (*b"CHGF", 0),
-            FlashState::ChainFlash2 => (*b"CHGF", 1),
-            FlashState::MissileFlash1 => (*b"MISF", 0),
-            FlashState::MissileFlash2 => (*b"MISF", 1),
-            FlashState::MissileFlash3 => (*b"MISF", 2),
-            FlashState::MissileFlash4 => (*b"MISF", 3),
-            FlashState::PlasmaFlash1 => (*b"PLSF", 0),
-            FlashState::PlasmaFlash2 => (*b"PLSF", 1),
-            FlashState::BfgFlash1 => (*b"BFGF", 0),
-            FlashState::BfgFlash2 => (*b"BFGF", 1),
-        };
+    /// Active `ps_flash` muzzle flash sprite & frame from `states[]`.
+    pub fn flash_frame(&self, tables: &GameTables) -> Option<PspriteFrame> {
+        if self.flash_state == StateNum::S_NULL {
+            return None;
+        }
+        let st = tables.states.get(self.flash_state as usize)?;
+        let sprite = *tables.sprnames.get(st.sprite as usize)?;
         Some(PspriteFrame {
             sprite,
-            frame,
-            fullbright: true,
+            frame: (st.frame & FF_FRAMEMASK) as u8,
+            fullbright: (st.frame & FF_FULLBRIGHT) != 0,
         })
     }
 
+    /// Refresh table-derived weapon metadata after loading a save under a
+    /// different (possibly DeH-patched) `GameTables` instance.
+    pub fn refresh_tables(&mut self, tables: &GameTables) {
+        self.clip_ammo = tables.clip_ammo;
+        self.bfg_cells = tables.misc.bfg_cells;
+        for w in 0..9 {
+            self.weapon_ammo[w] = tables.weapon_ammo_type(w);
+            self.upstate[w] = tables.weapon_upstate(w);
+            self.downstate[w] = tables.weapon_downstate(w);
+            self.readystate[w] = tables.weapon_readystate(w);
+            self.atkstate[w] = tables.weapon_atkstate(w);
+            self.flashstate[w] = tables.weapon_flashstate(w);
+        }
+    }
+
+    /// Vanilla `weaponinfo[weapon].ammo` for the stored tables.
+    pub fn ammo_type_for(&self, weapon: usize) -> usize {
+        self.weapon_ammo.get(weapon).copied().unwrap_or(AM_NOAMMO)
+    }
+
+    /// Static Vanilla mapping kept for callers/tests without a `WeaponState`.
     pub fn weapon_ammo_type(weapon: usize) -> usize {
         match weapon {
             WP_PISTOL | WP_CHAINGUN => AM_CLIP,
@@ -308,9 +375,9 @@ impl WeaponState {
             return false;
         }
         let mut add = if clips > 0 {
-            clips * CLIP_AMMO[ammo_type]
+            clips * self.clip_ammo[ammo_type]
         } else {
-            CLIP_AMMO[ammo_type] / 2
+            self.clip_ammo[ammo_type] / 2
         };
         if double_ammo {
             add <<= 1;
@@ -362,7 +429,7 @@ impl WeaponState {
     /// Vanilla `P_GiveWeapon` (`p_inter.c:164-205`):
     /// Dropped weapons (`MF_DROPPED`) give 1 clip of ammo instead of 2.
     pub fn give_weapon_dropped(&mut self, weapon: usize, dropped: bool, double_ammo: bool) -> bool {
-        let ammo_type = Self::weapon_ammo_type(weapon);
+        let ammo_type = self.ammo_type_for(weapon);
         let gave_ammo = if ammo_type < 4 {
             self.give_ammo_scaled(ammo_type, if dropped { 1 } else { 2 }, double_ammo)
         } else {
@@ -376,52 +443,6 @@ impl WeaponState {
             true
         };
         gave_weapon || gave_ammo
-    }
-
-    fn bring_up_weapon(&mut self) {
-        if self.pending_weapon == WP_NOCHANGE {
-            self.pending_weapon = self.ready_weapon;
-        }
-        self.pending_weapon = WP_NOCHANGE;
-        // `P_SetPsprite` runs `A_Raise` immediately on entering `Up`.
-        self.ps_sx = Fixed(FRACUNIT);
-        self.ps_sy = WEAPONBOTTOM - RAISESPEED;
-        self.ps_state = PspriteState::Up;
-        self.ps_tics = 1;
-    }
-
-    fn check_ammo(&mut self) -> bool {
-        let ammo_type = Self::weapon_ammo_type(self.ready_weapon);
-        let count = match self.ready_weapon {
-            WP_BFG => 40,
-            WP_SUPERSHOTGUN => 2,
-            _ => 1,
-        };
-        if ammo_type == AM_NOAMMO || self.ammo[ammo_type] >= count {
-            return true;
-        }
-        self.pending_weapon = if self.owned[WP_PLASMA] && self.ammo[AM_CELL] > 0 {
-            WP_PLASMA
-        } else if self.owned[WP_SUPERSHOTGUN] && self.ammo[AM_SHELL] > 2 {
-            WP_SUPERSHOTGUN
-        } else if self.owned[WP_CHAINGUN] && self.ammo[AM_CLIP] > 0 {
-            WP_CHAINGUN
-        } else if self.owned[WP_SHOTGUN] && self.ammo[AM_SHELL] > 0 {
-            WP_SHOTGUN
-        } else if self.ammo[AM_CLIP] > 0 {
-            WP_PISTOL
-        } else if self.owned[WP_CHAINSAW] {
-            WP_CHAINSAW
-        } else if self.owned[WP_MISSILE] && self.ammo[AM_MISL] > 0 {
-            WP_MISSILE
-        } else if self.owned[WP_BFG] && self.ammo[AM_CELL] > 40 {
-            WP_BFG
-        } else {
-            WP_FIST
-        };
-        self.ps_state = PspriteState::Down;
-        self.ps_tics = 1;
-        false
     }
 }
 
@@ -533,78 +554,20 @@ pub fn handle_weapon_change(body: &mut PlayerBody, cmd: &TicCmd) {
     }
 }
 
-fn weapon_atk_state(weapon: usize) -> PspriteState {
+#[cfg(test)]
+fn weapon_atk_state(weapon: usize) -> StateNum {
+    // Vanilla `weaponinfo[].atkstate` mapping (kept for the default-tables unit test).
     match weapon {
-        WP_FIST => PspriteState::Punch1,
-        WP_PISTOL => PspriteState::Pistol1,
-        WP_SHOTGUN => PspriteState::Sgun1,
-        WP_SUPERSHOTGUN => PspriteState::DSgun1,
-        WP_CHAINGUN => PspriteState::Chain1,
-        WP_CHAINSAW => PspriteState::Saw1,
-        WP_MISSILE => PspriteState::Missile1,
-        WP_PLASMA => PspriteState::Plasma1,
-        WP_BFG => PspriteState::Bfg1,
-        _ => PspriteState::GenericAtk(10),
-    }
-}
-
-fn next_psprite_state(state: PspriteState, ready_weapon: usize) -> PspriteState {
-    match state {
-        PspriteState::None => PspriteState::None,
-        PspriteState::Ready => {
-            if ready_weapon == WP_CHAINSAW {
-                PspriteState::SawReadyB
-            } else {
-                PspriteState::Ready
-            }
-        }
-        PspriteState::SawReadyB => PspriteState::Ready,
-        PspriteState::Down => PspriteState::Down,
-        PspriteState::Up => PspriteState::Up,
-        PspriteState::Punch1 => PspriteState::Punch2,
-        PspriteState::Punch2 => PspriteState::Punch3,
-        PspriteState::Punch3 => PspriteState::Punch4,
-        PspriteState::Punch4 => PspriteState::Punch5,
-        PspriteState::Punch5 => PspriteState::Ready,
-        PspriteState::Pistol1 => PspriteState::Pistol2,
-        PspriteState::Pistol2 => PspriteState::Pistol3,
-        PspriteState::Pistol3 => PspriteState::Pistol4,
-        PspriteState::Pistol4 => PspriteState::Ready,
-        PspriteState::Sgun1 => PspriteState::Sgun2,
-        PspriteState::Sgun2 => PspriteState::Sgun3,
-        PspriteState::Sgun3 => PspriteState::Sgun4,
-        PspriteState::Sgun4 => PspriteState::Sgun5,
-        PspriteState::Sgun5 => PspriteState::Sgun6,
-        PspriteState::Sgun6 => PspriteState::Sgun7,
-        PspriteState::Sgun7 => PspriteState::Sgun8,
-        PspriteState::Sgun8 => PspriteState::Sgun9,
-        PspriteState::Sgun9 => PspriteState::Ready,
-        PspriteState::DSgun1 => PspriteState::DSgun2,
-        PspriteState::DSgun2 => PspriteState::DSgun3,
-        PspriteState::DSgun3 => PspriteState::DSgun4,
-        PspriteState::DSgun4 => PspriteState::DSgun5,
-        PspriteState::DSgun5 => PspriteState::DSgun6,
-        PspriteState::DSgun6 => PspriteState::DSgun7,
-        PspriteState::DSgun7 => PspriteState::DSgun8,
-        PspriteState::DSgun8 => PspriteState::DSgun9,
-        PspriteState::DSgun9 => PspriteState::DSgun10,
-        PspriteState::DSgun10 => PspriteState::Ready,
-        PspriteState::Chain1 => PspriteState::Chain2,
-        PspriteState::Chain2 => PspriteState::Chain3,
-        PspriteState::Chain3 => PspriteState::Ready,
-        PspriteState::Saw1 => PspriteState::Saw2,
-        PspriteState::Saw2 => PspriteState::Saw3,
-        PspriteState::Saw3 => PspriteState::Ready,
-        PspriteState::Missile1 => PspriteState::Missile2,
-        PspriteState::Missile2 => PspriteState::Missile3,
-        PspriteState::Missile3 => PspriteState::Ready,
-        PspriteState::Plasma1 => PspriteState::Plasma2,
-        PspriteState::Plasma2 => PspriteState::Ready,
-        PspriteState::Bfg1 => PspriteState::Bfg2,
-        PspriteState::Bfg2 => PspriteState::Bfg3,
-        PspriteState::Bfg3 => PspriteState::Bfg4,
-        PspriteState::Bfg4 => PspriteState::Ready,
-        PspriteState::GenericAtk(_) => PspriteState::Ready,
+        WP_FIST => StateNum::S_PUNCH1,
+        WP_PISTOL => StateNum::S_PISTOL1,
+        WP_SHOTGUN => StateNum::S_SGUN1,
+        WP_SUPERSHOTGUN => StateNum::S_DSGUN1,
+        WP_CHAINGUN => StateNum::S_CHAIN1,
+        WP_CHAINSAW => StateNum::S_SAW1,
+        WP_MISSILE => StateNum::S_MISSILE1,
+        WP_PLASMA => StateNum::S_PLASMA1,
+        WP_BFG => StateNum::S_BFG1,
+        _ => StateNum::S_PUNCH1,
     }
 }
 
@@ -642,445 +605,452 @@ pub fn gun_shot(
     line_attack(body, level, rng, angle, MISSILERANGE, bulletslope, damage);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PspriteSlot {
+    Weapon,
+    Flash,
+}
+
+fn psp_state(body: &PlayerBody, slot: PspriteSlot) -> StateNum {
+    match slot {
+        PspriteSlot::Weapon => body.weapons.ps_state,
+        PspriteSlot::Flash => body.weapons.flash_state,
+    }
+}
+
+fn psp_tics(body: &PlayerBody, slot: PspriteSlot) -> i32 {
+    match slot {
+        PspriteSlot::Weapon => body.weapons.ps_tics,
+        PspriteSlot::Flash => body.weapons.flash_tics,
+    }
+}
+
+fn psp_sy(body: &PlayerBody, slot: PspriteSlot) -> Fixed {
+    match slot {
+        PspriteSlot::Weapon => body.weapons.ps_sy,
+        PspriteSlot::Flash => body.weapons.flash_sy,
+    }
+}
+
+fn set_psp_state(body: &mut PlayerBody, slot: PspriteSlot, state: StateNum) {
+    match slot {
+        PspriteSlot::Weapon => body.weapons.ps_state = state,
+        PspriteSlot::Flash => body.weapons.flash_state = state,
+    }
+}
+
+fn set_psp_tics(body: &mut PlayerBody, slot: PspriteSlot, tics: i32) {
+    match slot {
+        PspriteSlot::Weapon => body.weapons.ps_tics = tics,
+        PspriteSlot::Flash => body.weapons.flash_tics = tics,
+    }
+}
+
+fn set_psp_sx(body: &mut PlayerBody, slot: PspriteSlot, sx: Fixed) {
+    match slot {
+        PspriteSlot::Weapon => body.weapons.ps_sx = sx,
+        PspriteSlot::Flash => body.weapons.flash_sx = sx,
+    }
+}
+
+fn set_psp_sy(body: &mut PlayerBody, slot: PspriteSlot, sy: Fixed) {
+    match slot {
+        PspriteSlot::Weapon => body.weapons.ps_sy = sy,
+        PspriteSlot::Flash => body.weapons.flash_sy = sy,
+    }
+}
+
+/// Vanilla `P_CheckAmmo` (`p_pspr.c`): returns true when the ready weapon has
+/// enough ammo; otherwise selects the next owned weapon and enters its
+/// `downstate` via `P_SetPsprite`.
+fn check_ammo(
+    body: &mut PlayerBody,
+    buttons: u8,
+    level: &mut Level,
+    rng: &mut DoomRng,
+) -> bool {
+    let ready = body.weapons.ready_weapon;
+    let ammo_type = body.weapons.ammo_type_for(ready);
+    let count = if ready == WP_BFG {
+        body.weapons.bfg_cells
+    } else if ready == WP_SUPERSHOTGUN {
+        2
+    } else {
+        1
+    };
+    if ammo_type == AM_NOAMMO || body.weapons.ammo[ammo_type] >= count {
+        return true;
+    }
+
+    body.weapons.pending_weapon = if body.weapons.owned[WP_PLASMA] && body.weapons.ammo[AM_CELL] != 0 {
+        WP_PLASMA
+    } else if body.weapons.owned[WP_SUPERSHOTGUN] && body.weapons.ammo[AM_SHELL] > 2 {
+        WP_SUPERSHOTGUN
+    } else if body.weapons.owned[WP_CHAINGUN] && body.weapons.ammo[AM_CLIP] != 0 {
+        WP_CHAINGUN
+    } else if body.weapons.owned[WP_SHOTGUN] && body.weapons.ammo[AM_SHELL] != 0 {
+        WP_SHOTGUN
+    } else if body.weapons.ammo[AM_CLIP] != 0 {
+        WP_PISTOL
+    } else if body.weapons.owned[WP_CHAINSAW] {
+        WP_CHAINSAW
+    } else if body.weapons.owned[WP_MISSILE] && body.weapons.ammo[AM_MISL] != 0 {
+        WP_MISSILE
+    } else if body.weapons.owned[WP_BFG]
+        && body.weapons.ammo[AM_CELL] > body.weapons.bfg_cells
+    {
+        WP_BFG
+    } else {
+        WP_FIST
+    };
+    let down = body.weapons.downstate[ready.min(8)];
+    set_psprite(body, buttons, level, rng, PspriteSlot::Weapon, down);
+    false
+}
+
 /// Vanilla `P_FireWeapon` (`p_pspr.c`).
 fn fire_weapon(body: &mut PlayerBody, buttons: u8, level: &mut Level, rng: &mut DoomRng) {
-    if !body.weapons.check_ammo() {
-        set_psprite(body, buttons, level, rng, PspriteState::Down);
+    if !check_ammo(body, buttons, level, rng) {
         return;
     }
-    let atk = weapon_atk_state(body.weapons.ready_weapon);
-    set_psprite(body, buttons, level, rng, atk);
+    let atk = body.weapons.atkstate[body.weapons.ready_weapon.min(8)];
+    set_psprite(body, buttons, level, rng, PspriteSlot::Weapon, atk);
     let ss = level.point_in_subsector(body.x, body.y);
     let emitter_sector = level.subsectors.get(ss).map(|s| s.sector).unwrap_or(0);
     crate::enemy::noise_alert(level, crate::things::TargetRef::Player(body.player_index), emitter_sector);
 }
 
-fn next_flash_state(st: FlashState) -> FlashState {
-    match st {
-        FlashState::None | FlashState::LightDone => FlashState::None,
-        FlashState::PistolFlash
-        | FlashState::SgunFlash2
-        | FlashState::DSgunFlash2
-        | FlashState::ChainFlash1
-        | FlashState::ChainFlash2
-        | FlashState::MissileFlash4
-        | FlashState::PlasmaFlash1
-        | FlashState::PlasmaFlash2
-        | FlashState::BfgFlash2 => FlashState::LightDone,
-        FlashState::SgunFlash1 => FlashState::SgunFlash2,
-        FlashState::DSgunFlash1 => FlashState::DSgunFlash2,
-        FlashState::MissileFlash1 => FlashState::MissileFlash2,
-        FlashState::MissileFlash2 => FlashState::MissileFlash3,
-        FlashState::MissileFlash3 => FlashState::MissileFlash4,
-        FlashState::BfgFlash1 => FlashState::BfgFlash2,
-    }
-}
-
-/// Vanilla `P_SetPsprite(player, ps_flash, stnum)` (`p_pspr.c`): drives muzzle flash
-/// overlays and `A_Light0` / `A_Light1` / `A_Light2` `extralight` updates.
-fn set_flash_psprite(body: &mut PlayerBody, mut st: FlashState) {
-    loop {
-        if st == FlashState::None {
-            body.weapons.flash_state = FlashState::None;
-            body.weapons.flash_tics = 0;
-            return;
-        }
-        body.weapons.flash_state = st;
-        body.weapons.flash_tics = match st {
-            FlashState::None | FlashState::LightDone => 0,
-            FlashState::PistolFlash => 7,
-            FlashState::SgunFlash1
-            | FlashState::DSgunFlash2
-            | FlashState::MissileFlash2
-            | FlashState::MissileFlash3
-            | FlashState::MissileFlash4
-            | FlashState::PlasmaFlash1
-            | FlashState::PlasmaFlash2 => 4,
-            FlashState::SgunFlash2 | FlashState::MissileFlash1 => 3,
-            FlashState::DSgunFlash1 | FlashState::ChainFlash1 | FlashState::ChainFlash2 => 5,
-            FlashState::BfgFlash1 => 11,
-            FlashState::BfgFlash2 => 6,
-        };
-        match st {
-            FlashState::LightDone => body.extralight = 0,
-            FlashState::PistolFlash
-            | FlashState::SgunFlash1
-            | FlashState::DSgunFlash1
-            | FlashState::ChainFlash1
-            | FlashState::MissileFlash1
-            | FlashState::PlasmaFlash1
-            | FlashState::PlasmaFlash2
-            | FlashState::BfgFlash1 => body.extralight = 1,
-            FlashState::SgunFlash2
-            | FlashState::DSgunFlash2
-            | FlashState::ChainFlash2
-            | FlashState::MissileFlash3
-            | FlashState::MissileFlash4
-            | FlashState::BfgFlash2 => body.extralight = 2,
-            FlashState::None | FlashState::MissileFlash2 => {}
-        }
-        if body.weapons.flash_tics != 0 {
-            return;
-        }
-        st = next_flash_state(st);
-    }
-}
-
-/// Vanilla `A_ReFire` (`p_pspr.c`).
-fn a_refire(body: &mut PlayerBody, buttons: u8, level: &mut Level, rng: &mut DoomRng) -> bool {
+fn do_a_refire(body: &mut PlayerBody, buttons: u8, level: &mut Level, rng: &mut DoomRng) {
     if (buttons & BT_ATTACK) != 0
         && body.weapons.pending_weapon == WP_NOCHANGE
         && body.health > 0
     {
         body.weapons.refire += 1;
         fire_weapon(body, buttons, level, rng);
-        true
     } else {
         body.weapons.refire = 0;
-        if !body.weapons.check_ammo() {
-            set_psprite(body, buttons, level, rng, PspriteState::Down);
-            true
-        } else {
-            false
-        }
+        let _ = check_ammo(body, buttons, level, rng);
     }
 }
 
-/// Vanilla `P_SetPsprite` (`p_pspr.c`): enters `state`, runs its action immediately,
-/// and chains through 0-tic states.
+/// Vanilla `P_SetPsprite` (`p_pspr.c`): enters `stnum`, runs its action
+/// immediately, and chains through 0-tic states.
 fn set_psprite(
     body: &mut PlayerBody,
     buttons: u8,
     level: &mut Level,
     rng: &mut DoomRng,
-    mut st: PspriteState,
+    slot: PspriteSlot,
+    mut stnum: StateNum,
 ) {
+    let mut guard = 0usize;
     loop {
-        if st == PspriteState::None {
-            body.weapons.ps_state = PspriteState::None;
+        guard += 1;
+        if guard > 100_000 {
             return;
         }
-
-        body.weapons.ps_state = st;
-        body.weapons.ps_tics = match st {
-            PspriteState::Ready => {
-                if body.weapons.ready_weapon == WP_CHAINSAW {
-                    4
-                } else {
-                    1
-                }
-            }
-            PspriteState::SawReadyB => 4,
-            PspriteState::Down | PspriteState::Up => 1,
-            PspriteState::Punch1 | PspriteState::Punch2 | PspriteState::Punch4 => 4,
-            PspriteState::Punch3 | PspriteState::Punch5 => 5,
-            PspriteState::Pistol1 | PspriteState::Pistol3 => 4,
-            PspriteState::Pistol2 => 6,
-            PspriteState::Pistol4 => 5,
-            PspriteState::Sgun1 | PspriteState::Sgun8 => 3,
-            PspriteState::Sgun2 | PspriteState::Sgun9 => 7,
-            PspriteState::Sgun3
-            | PspriteState::Sgun4
-            | PspriteState::Sgun6
-            | PspriteState::Sgun7 => 5,
-            PspriteState::Sgun5 => 4,
-            PspriteState::DSgun1 => 3,
-            PspriteState::DSgun2
-            | PspriteState::DSgun3
-            | PspriteState::DSgun4
-            | PspriteState::DSgun5
-            | PspriteState::DSgun6
-            | PspriteState::DSgun7 => 7,
-            PspriteState::DSgun8 | PspriteState::DSgun9 => 6,
-            PspriteState::DSgun10 => 5,
-            PspriteState::Chain1 | PspriteState::Chain2 => 4,
-            PspriteState::Chain3 => 0,
-            PspriteState::Saw1 | PspriteState::Saw2 => 4,
-            PspriteState::Saw3 => 0,
-            PspriteState::Missile1 => 8,
-            PspriteState::Missile2 => 12,
-            PspriteState::Missile3 => 0,
-            PspriteState::Plasma1 => 3,
-            PspriteState::Plasma2 => 20,
-            PspriteState::Bfg1 | PspriteState::Bfg4 => 20,
-            PspriteState::Bfg2 | PspriteState::Bfg3 => 10,
-            PspriteState::GenericAtk(t) => t,
-            PspriteState::None => 0,
+        if stnum == StateNum::S_NULL {
+            set_psp_state(body, slot, StateNum::S_NULL);
+            return;
+        }
+        let idx = stnum as usize;
+        let Some(st) = level.tables.states.get(idx).copied() else {
+            set_psp_state(body, slot, StateNum::S_NULL);
+            return;
         };
-
-        // Run state entry action
-        match st {
-            PspriteState::Ready | PspriteState::SawReadyB => {
-                // Vanilla `A_WeaponReady` (`p_pspr.c:296-300`): play `sfx_sawidl` on `S_SAW`
-                // entry BEFORE checking `pendingweapon`, so releasing fire or switching weapons
-                // immediately cuts off `sfx_sawful` / `sfx_sawhit` on `player->mo`.
-                if st == PspriteState::Ready && body.weapons.ready_weapon == WP_CHAINSAW {
-                    level.emit_sound(SfxId::Sawidl, SoundOrigin::Player);
-                }
-
-                if body.weapons.pending_weapon != WP_NOCHANGE || body.health <= 0 {
-                    set_psprite(body, buttons, level, rng, PspriteState::Down);
-                    return;
-                }
-                if (buttons & BT_ATTACK) != 0 {
-                    if !body.attackdown
-                        || (body.weapons.ready_weapon != WP_MISSILE
-                            && body.weapons.ready_weapon != WP_BFG)
-                    {
-                        body.attackdown = true;
-                        fire_weapon(body, buttons, level, rng);
-                        return;
-                    }
-                } else {
-                    body.attackdown = false;
-                }
-
-                // Vanilla `A_WeaponReady` (`p_pspr.c`): bob weapon (`sx` cosine, `sy` sine in 32..=48).
-                // Affects `A_Lower` duration by up to 2 tics when switching weapons while moving.
-                let full_angle = ((128i32.wrapping_mul(level.level_time)) as u32) & 8191;
-                body.weapons.ps_sx = Fixed(FRACUNIT) + body.bob.mul(fine_cosine(full_angle << 19));
-                let fine_angle = full_angle & 4095;
-                body.weapons.ps_sy = WEAPONTOP + body.bob.mul(fine_sine(fine_angle << 19));
-            }
-            PspriteState::Down => {
-                body.weapons.ps_sy += LOWERSPEED;
-                if body.weapons.ps_sy >= WEAPONBOTTOM {
-                    if body.player_state == crate::player::PlayerState::Dead {
-                        body.weapons.ps_sy = WEAPONBOTTOM;
-                        // Player is dead: don't bring weapon back up.
-                        return;
-                    }
-                    if body.health <= 0 {
-                        // Zombie player (0 health while PST_LIVE): keep weapon off screen.
-                        body.weapons.ps_state = PspriteState::None;
-                        body.weapons.ps_tics = 0;
-                        return;
-                    }
-                    body.weapons.ready_weapon = body.weapons.pending_weapon;
-                    body.weapons.pending_weapon = WP_NOCHANGE;
-                    body.weapons.ps_sy = WEAPONBOTTOM;
-                    if body.weapons.ready_weapon == WP_CHAINSAW {
-                        level.emit_sound(SfxId::Sawup, SoundOrigin::Player);
-                    }
-                    set_psprite(body, buttons, level, rng, PspriteState::Up);
-                    return;
-                }
-            }
-            PspriteState::Up => {
-                body.weapons.ps_sy -= RAISESPEED;
-                if body.weapons.ps_sy <= WEAPONTOP {
-                    body.weapons.ps_sy = WEAPONTOP;
-                    set_psprite(body, buttons, level, rng, PspriteState::Ready);
-                    return;
-                }
-            }
-            PspriteState::Punch2 => {
-                // `A_Punch` (`p_pspr.c:470-495`)
-                let mut damage = ((rng.p_random() as i32 % 10) + 1) << 1;
-                if body.strength_tics > 0 {
-                    damage *= 10;
-                }
-                let r1 = rng.p_random() as i32;
-                let r2 = rng.p_random() as i32;
-                let angle = body.angle.wrapping_add(((r1 - r2) << 18) as u32);
-                let aim = aim_line_attack(body, level, angle, MELEERANGE);
-                line_attack(body, level, rng, angle, MELEERANGE, aim.slope, damage);
-                if let Some(tref) = aim.target {
-                    level.emit_sound(SfxId::Punch, SoundOrigin::Player);
-                    let (tx, ty) = match tref {
-                        crate::things::TargetRef::Mobj(ti) => (level.things[ti].x, level.things[ti].y),
-                        crate::things::TargetRef::Player(pi) => {
-                            let pb = crate::player::pbody(level, body, pi);
-                            (pb.x, pb.y)
-                        }
-                    };
-                    body.angle = point_to_angle(body.x, body.y, tx, ty);
-                }
-            }
-            PspriteState::Saw1 | PspriteState::Saw2 => {
-                // `A_Saw` (`p_pspr.c:502-543`)
-                let damage = 2 * ((rng.p_random() as i32 % 10) + 1);
-                let r1 = rng.p_random() as i32;
-                let r2 = rng.p_random() as i32;
-                let angle = body.angle.wrapping_add(((r1 - r2) << 18) as u32);
-                let aim = aim_line_attack(body, level, angle, MELEERANGE + 1);
-                line_attack(body, level, rng, angle, MELEERANGE + 1, aim.slope, damage);
-                if let Some(tref) = aim.target {
-                    level.emit_sound(SfxId::Sawhit, SoundOrigin::Player);
-                    let (tx, ty) = match tref {
-                        crate::things::TargetRef::Mobj(ti) => (level.things[ti].x, level.things[ti].y),
-                        crate::things::TargetRef::Player(pi) => {
-                            let pb = crate::player::pbody(level, body, pi);
-                            (pb.x, pb.y)
-                        }
-                    };
-                    let target_ang = point_to_angle(body.x, body.y, tx, ty);
-                    let diff = target_ang.wrapping_sub(body.angle);
-                    let ang90 = crate::tables::ANG90;
-                    if diff > crate::tables::ANG180 {
-                        if diff < (ang90 / 20).wrapping_neg() {
-                            body.angle = target_ang.wrapping_add(ang90 / 21);
-                        } else {
-                            body.angle = body.angle.wrapping_sub(ang90 / 20);
-                        }
-                    } else if diff > ang90 / 20 {
-                        body.angle = target_ang.wrapping_sub(ang90 / 21);
-                    } else {
-                        body.angle = body.angle.wrapping_add(ang90 / 20);
-                    }
-                    body.just_attacked = true;
-                } else {
-                    level.emit_sound(SfxId::Sawful, SoundOrigin::Player);
-                }
-            }
-            PspriteState::Pistol2 => {
-                // `A_FirePistol` (`p_pspr.c:660`): `S_StartSound(player->mo, sfx_pistol)`
-                level.emit_sound(SfxId::Pistol, SoundOrigin::Player);
-                if body.weapons.ammo[AM_CLIP] > 0 {
-                    body.weapons.ammo[AM_CLIP] -= 1;
-                }
-                set_flash_psprite(body, FlashState::PistolFlash);
-                let slope = bullet_slope(body, level);
-                gun_shot(body, level, rng, body.weapons.refire == 0, slope);
-            }
-            PspriteState::Sgun2 => {
-                // `A_FireShotgun` (`p_pspr.c:684`): `S_StartSound(player->mo, sfx_shotgn)`
-                level.emit_sound(SfxId::Shotgn, SoundOrigin::Player);
-                if body.weapons.ammo[AM_SHELL] > 0 {
-                    body.weapons.ammo[AM_SHELL] -= 1;
-                }
-                set_flash_psprite(body, FlashState::SgunFlash1);
-                let slope = bullet_slope(body, level);
-                for _ in 0..7 {
-                    gun_shot(body, level, rng, false, slope);
-                }
-            }
-            PspriteState::DSgun2 => {
-                // `A_FireShotgun2` (`p_pspr.c:714`): `S_StartSound(player->mo, sfx_dshtgn)`
-                level.emit_sound(SfxId::Dshtgn, SoundOrigin::Player);
-                if body.weapons.ammo[AM_SHELL] >= 2 {
-                    body.weapons.ammo[AM_SHELL] -= 2;
-                }
-                set_flash_psprite(body, FlashState::DSgunFlash1);
-                let slope = bullet_slope(body, level);
-                for _ in 0..20 {
-                    let damage = 5 * ((rng.p_random() as i32 % 3) + 1);
-                    let r1 = rng.p_random() as i32;
-                    let r2 = rng.p_random() as i32;
-                    let angle = body.angle.wrapping_add(((r1 - r2) << 19) as u32);
-                    let s1 = rng.p_random() as i32;
-                    let s2 = rng.p_random() as i32;
-                    let pellet_slope = Fixed(slope.0.wrapping_add((s1 - s2) << 5));
-                    line_attack(body, level, rng, angle, MISSILERANGE, pellet_slope, damage);
-                }
-            }
-            PspriteState::DSgun4 => {
-                // Vanilla `A_CheckReload` (`doom_og/info.c:174`,
-                // `doom_og/p_pspr.c:366-370`; `chocolate-doom/p_pspr.c:357-366`,
-                // `prboom2/src/p_pspr.c:666-679`): calls `P_CheckAmmo`, which
-                // immediately lowers the weapon (via `P_SetPsprite(downstate)`)
-                // when the ready weapon lacks enough ammo. For the SSG this
-                // auto-switches mid-reload (e.g. 0 shells → chaingun) instead of
-                // waiting until `S_DSGUN9`/`S_DSGUN10`.
-                if !body.weapons.check_ammo() {
-                    set_psprite(body, buttons, level, rng, PspriteState::Down);
-                    return;
-                }
-            }
-            PspriteState::DSgun5 => {
-                level.emit_sound(SfxId::Dbopn, SoundOrigin::Player);
-            }
-            PspriteState::DSgun7 => {
-                level.emit_sound(SfxId::Dbload, SoundOrigin::Player);
-            }
-            PspriteState::DSgun9 => {
-                // Vanilla `A_CloseShotgun2` (`chocolate-doom/p_enemy.c:1812-1818`,
-                // `prboom2/src/p_enemy.c:2840-2844`): play close sound then call
-                // `A_ReFire`, allowing an attack-held refire from `S_DSGUN9` (before
-                // the `S_DSGUN10` state) instead of waiting for `S_DSGUN10`.
-                level.emit_sound(SfxId::Dbcls, SoundOrigin::Player);
-                if a_refire(body, buttons, level, rng) {
-                    return;
-                }
-            }
-            PspriteState::Chain1 | PspriteState::Chain2 => {
-                // `A_FireCGun` (`p_pspr.c`)
-                if body.weapons.ammo[AM_CLIP] > 0 {
-                    level.emit_sound(SfxId::Chgun, SoundOrigin::Player);
-                    body.weapons.ammo[AM_CLIP] -= 1;
-                    let flash = if st == PspriteState::Chain1 {
-                        FlashState::ChainFlash1
-                    } else {
-                        FlashState::ChainFlash2
-                    };
-                    set_flash_psprite(body, flash);
-                    let slope = bullet_slope(body, level);
-                    gun_shot(body, level, rng, body.weapons.refire == 0, slope);
-                }
-            }
-            PspriteState::Missile1 => {
-                // `A_GunFlash` (`p_pspr.c`)
-                set_flash_psprite(body, FlashState::MissileFlash1);
-            }
-            PspriteState::Missile2 => {
-                if body.weapons.ammo[AM_MISL] > 0 {
-                    body.weapons.ammo[AM_MISL] -= 1;
-                }
-                // Launch sound (`sfx_rlaunc`) is played by `P_SpawnPlayerMissile`
-                // on the spawned rocket mobj (`chocolate-doom/p_mobj.c:1059-1060`).
-                spawn_player_missile(body, level, rng, MissileKind::Rocket);
-            }
-            PspriteState::Plasma1 => {
-                // `A_FirePlasma` (`p_pspr.c`)
-                if body.weapons.ammo[AM_CELL] > 0 {
-                    body.weapons.ammo[AM_CELL] -= 1;
-                }
-                let flash = if (rng.p_random() & 1) == 0 {
-                    FlashState::PlasmaFlash1
-                } else {
-                    FlashState::PlasmaFlash2
-                };
-                set_flash_psprite(body, flash);
-                spawn_player_missile(body, level, rng, MissileKind::Plasma);
-            }
-            PspriteState::Bfg1 => {
-                // `A_BFGsound` (`p_pspr.c:831`): `S_StartSound(player->mo, sfx_bfg)`
-                level.emit_sound(SfxId::Bfg, SoundOrigin::Player);
-            }
-            PspriteState::Bfg2 => {
-                // `A_GunFlash` (`p_pspr.c`)
-                set_flash_psprite(body, FlashState::BfgFlash1);
-            }
-            PspriteState::Bfg3 => {
-                // `A_FireBFG` (`p_pspr.c`)
-                if body.weapons.ammo[AM_CELL] >= 40 {
-                    body.weapons.ammo[AM_CELL] -= 40;
-                }
-                spawn_player_missile(body, level, rng, MissileKind::Bfg);
-            }
-            PspriteState::Punch5
-            | PspriteState::Pistol4
-            | PspriteState::Sgun9
-            | PspriteState::DSgun10
-            | PspriteState::Chain3
-            | PspriteState::Saw3
-            | PspriteState::Missile3
-            | PspriteState::Plasma2
-            | PspriteState::Bfg4 => {
-                if a_refire(body, buttons, level, rng) {
-                    return;
-                }
-            }
-            PspriteState::GenericAtk(_) => {
-                line_attack(body, level, rng, body.angle, MISSILERANGE, Fixed::ZERO, 0);
-            }
-            _ => {}
+        let misc1 = level.tables.state_misc1[idx];
+        let misc2 = level.tables.state_misc2[idx];
+        set_psp_state(body, slot, stnum);
+        set_psp_tics(body, slot, st.tics);
+        if misc1 != 0 {
+            set_psp_sx(body, slot, Fixed(misc1.wrapping_mul(FRACUNIT)));
+            set_psp_sy(body, slot, Fixed(misc2.wrapping_mul(FRACUNIT)));
         }
-
-        if body.weapons.ps_tics != 0 {
+        if st.action != Action::None {
+            dispatch_psprite_action(body, buttons, level, rng, slot, st.action);
+            if psp_state(body, slot) == StateNum::S_NULL {
+                return;
+            }
+        }
+        let cur = psp_state(body, slot);
+        stnum = level
+            .tables
+            .states
+            .get(cur as usize)
+            .map(|s| s.nextstate)
+            .unwrap_or(StateNum::S_NULL);
+        if psp_tics(body, slot) != 0 {
             return;
         }
-        st = next_psprite_state(body.weapons.ps_state, body.weapons.ready_weapon);
+    }
+}
+
+fn dispatch_psprite_action(
+    body: &mut PlayerBody,
+    buttons: u8,
+    level: &mut Level,
+    rng: &mut DoomRng,
+    slot: PspriteSlot,
+    action: Action,
+) {
+    match action {
+        Action::A_WeaponReady => {
+            // `A_WeaponReady` (`p_pspr.c:296-300`)
+            if body.weapons.ready_weapon == WP_CHAINSAW
+                && psp_state(body, slot) == StateNum::S_SAW
+            {
+                level.emit_sound(SfxId::Sawidl, SoundOrigin::Player);
+            }
+            if body.weapons.pending_weapon != WP_NOCHANGE || body.health <= 0 {
+                let down = body.weapons.downstate[body.weapons.ready_weapon.min(8)];
+                set_psprite(body, buttons, level, rng, PspriteSlot::Weapon, down);
+                return;
+            }
+            if (buttons & BT_ATTACK) != 0 {
+                if !body.attackdown
+                    || (body.weapons.ready_weapon != WP_MISSILE
+                        && body.weapons.ready_weapon != WP_BFG)
+                {
+                    body.attackdown = true;
+                    fire_weapon(body, buttons, level, rng);
+                    return;
+                }
+            } else {
+                body.attackdown = false;
+            }
+            let full_angle = ((128i32.wrapping_mul(level.level_time)) as u32) & 8191;
+            let sx = Fixed(FRACUNIT) + body.bob.mul(fine_cosine(full_angle << 19));
+            let fine_angle = full_angle & 4095;
+            let sy = WEAPONTOP + body.bob.mul(fine_sine(fine_angle << 19));
+            set_psp_sx(body, slot, sx);
+            set_psp_sy(body, slot, sy);
+        }
+        Action::A_Lower => {
+            let sy = psp_sy(body, slot) + LOWERSPEED;
+            set_psp_sy(body, slot, sy);
+            if sy < WEAPONBOTTOM {
+                return;
+            }
+            if body.player_state == crate::player::PlayerState::Dead {
+                set_psp_sy(body, slot, WEAPONBOTTOM);
+                return;
+            }
+            if body.health <= 0 {
+                set_psprite(body, buttons, level, rng, PspriteSlot::Weapon, StateNum::S_NULL);
+                return;
+            }
+            body.weapons.ready_weapon = body.weapons.pending_weapon;
+            // `P_BringUpWeapon` (`p_pspr.c:127-146`)
+            if body.weapons.pending_weapon == WP_NOCHANGE {
+                body.weapons.pending_weapon = body.weapons.ready_weapon;
+            }
+            if body.weapons.pending_weapon == WP_CHAINSAW {
+                level.emit_sound(SfxId::Sawup, SoundOrigin::Player);
+            }
+            let upstate = body.weapons.upstate[body.weapons.pending_weapon.min(8)];
+            body.weapons.pending_weapon = WP_NOCHANGE;
+            set_psp_sy(body, PspriteSlot::Weapon, WEAPONBOTTOM);
+            set_psprite(body, buttons, level, rng, PspriteSlot::Weapon, upstate);
+        }
+        Action::A_Raise => {
+            let mut sy = psp_sy(body, slot) - RAISESPEED;
+            set_psp_sy(body, slot, sy);
+            if sy > WEAPONTOP {
+                return;
+            }
+            sy = WEAPONTOP;
+            set_psp_sy(body, slot, sy);
+            let ready = body.weapons.readystate[body.weapons.ready_weapon.min(8)];
+            set_psprite(body, buttons, level, rng, PspriteSlot::Weapon, ready);
+        }
+        Action::A_Punch => {
+            // `A_Punch` (`p_pspr.c:470-495`)
+            let mut damage = ((rng.p_random() as i32 % 10) + 1) << 1;
+            if body.strength_tics > 0 {
+                damage *= 10;
+            }
+            let r1 = rng.p_random() as i32;
+            let r2 = rng.p_random() as i32;
+            let angle = body.angle.wrapping_add(((r1 - r2) << 18) as u32);
+            let aim = aim_line_attack(body, level, angle, MELEERANGE);
+            line_attack(body, level, rng, angle, MELEERANGE, aim.slope, damage);
+            if let Some(tref) = aim.target {
+                level.emit_sound(SfxId::Punch, SoundOrigin::Player);
+                let (tx, ty) = match tref {
+                    crate::things::TargetRef::Mobj(ti) => (level.things[ti].x, level.things[ti].y),
+                    crate::things::TargetRef::Player(pi) => {
+                        let pb = crate::player::pbody(level, body, pi);
+                        (pb.x, pb.y)
+                    }
+                };
+                body.angle = point_to_angle(body.x, body.y, tx, ty);
+            }
+        }
+        Action::A_Saw => {
+            // `A_Saw` (`p_pspr.c:502-543`)
+            let damage = 2 * ((rng.p_random() as i32 % 10) + 1);
+            let r1 = rng.p_random() as i32;
+            let r2 = rng.p_random() as i32;
+            let angle = body.angle.wrapping_add(((r1 - r2) << 18) as u32);
+            let aim = aim_line_attack(body, level, angle, MELEERANGE + 1);
+            line_attack(body, level, rng, angle, MELEERANGE + 1, aim.slope, damage);
+            if let Some(tref) = aim.target {
+                level.emit_sound(SfxId::Sawhit, SoundOrigin::Player);
+                let (tx, ty) = match tref {
+                    crate::things::TargetRef::Mobj(ti) => (level.things[ti].x, level.things[ti].y),
+                    crate::things::TargetRef::Player(pi) => {
+                        let pb = crate::player::pbody(level, body, pi);
+                        (pb.x, pb.y)
+                    }
+                };
+                let target_ang = point_to_angle(body.x, body.y, tx, ty);
+                let diff = target_ang.wrapping_sub(body.angle);
+                let ang90 = crate::tables::ANG90;
+                if diff > crate::tables::ANG180 {
+                    if diff < (ang90 / 20).wrapping_neg() {
+                        body.angle = target_ang.wrapping_add(ang90 / 21);
+                    } else {
+                        body.angle = body.angle.wrapping_sub(ang90 / 20);
+                    }
+                } else if diff > ang90 / 20 {
+                    body.angle = target_ang.wrapping_sub(ang90 / 21);
+                } else {
+                    body.angle = body.angle.wrapping_add(ang90 / 20);
+                }
+                body.just_attacked = true;
+            } else {
+                level.emit_sound(SfxId::Sawful, SoundOrigin::Player);
+            }
+        }
+        Action::A_ReFire => {
+            do_a_refire(body, buttons, level, rng);
+        }
+        Action::A_CheckReload => {
+            let _ = check_ammo(body, buttons, level, rng);
+        }
+        Action::A_FirePistol => {
+            // `A_FirePistol` (`p_pspr.c:660`)
+            level.emit_sound(SfxId::Pistol, SoundOrigin::Player);
+            let ready = body.weapons.ready_weapon;
+            let ammo = body.weapons.ammo_type_for(ready);
+            if ammo < 4 && body.weapons.ammo[ammo] > 0 {
+                body.weapons.ammo[ammo] -= 1;
+            }
+            let flash = body.weapons.flashstate[ready.min(8)];
+            set_psprite(body, buttons, level, rng, PspriteSlot::Flash, flash);
+            let slope = bullet_slope(body, level);
+            gun_shot(body, level, rng, body.weapons.refire == 0, slope);
+        }
+        Action::A_FireShotgun => {
+            // `A_FireShotgun` (`p_pspr.c:684`)
+            level.emit_sound(SfxId::Shotgn, SoundOrigin::Player);
+            let ready = body.weapons.ready_weapon;
+            let ammo = body.weapons.ammo_type_for(ready);
+            if ammo < 4 && body.weapons.ammo[ammo] > 0 {
+                body.weapons.ammo[ammo] -= 1;
+            }
+            let flash = body.weapons.flashstate[ready.min(8)];
+            set_psprite(body, buttons, level, rng, PspriteSlot::Flash, flash);
+            let slope = bullet_slope(body, level);
+            for _ in 0..7 {
+                gun_shot(body, level, rng, false, slope);
+            }
+        }
+        Action::A_FireShotgun2 => {
+            // `A_FireShotgun2` (`p_pspr.c:714`)
+            level.emit_sound(SfxId::Dshtgn, SoundOrigin::Player);
+            let ready = body.weapons.ready_weapon;
+            let ammo = body.weapons.ammo_type_for(ready);
+            if ammo < 4 && body.weapons.ammo[ammo] >= 2 {
+                body.weapons.ammo[ammo] -= 2;
+            }
+            let flash = body.weapons.flashstate[ready.min(8)];
+            set_psprite(body, buttons, level, rng, PspriteSlot::Flash, flash);
+            let slope = bullet_slope(body, level);
+            for _ in 0..20 {
+                let damage = 5 * ((rng.p_random() as i32 % 3) + 1);
+                let r1 = rng.p_random() as i32;
+                let r2 = rng.p_random() as i32;
+                let angle = body.angle.wrapping_add(((r1 - r2) << 19) as u32);
+                let s1 = rng.p_random() as i32;
+                let s2 = rng.p_random() as i32;
+                let pellet_slope = Fixed(slope.0.wrapping_add((s1 - s2) << 5));
+                line_attack(body, level, rng, angle, MISSILERANGE, pellet_slope, damage);
+            }
+        }
+        Action::A_OpenShotgun2 => {
+            level.emit_sound(SfxId::Dbopn, SoundOrigin::Player);
+        }
+        Action::A_LoadShotgun2 => {
+            level.emit_sound(SfxId::Dbload, SoundOrigin::Player);
+        }
+        Action::A_CloseShotgun2 => {
+            // `A_CloseShotgun2`: play close sound then call `A_ReFire`.
+            level.emit_sound(SfxId::Dbcls, SoundOrigin::Player);
+            do_a_refire(body, buttons, level, rng);
+        }
+        Action::A_FireCGun => {
+            // `A_FireCGun` (`p_pspr.c`)
+            level.emit_sound(SfxId::Chgun, SoundOrigin::Player);
+            let ready = body.weapons.ready_weapon;
+            let ammo = body.weapons.ammo_type_for(ready);
+            if ammo >= 4 || body.weapons.ammo[ammo] == 0 {
+                return;
+            }
+            body.weapons.ammo[ammo] -= 1;
+            let flash_base = body.weapons.flashstate[ready.min(8)] as i32;
+            let cur = psp_state(body, PspriteSlot::Weapon) as i32;
+            let offset = cur - (StateNum::S_CHAIN1 as i32);
+            let flash_idx =
+                (flash_base + offset).clamp(0, crate::info::NUMSTATES as i32 - 1) as u32;
+            let flash =
+                crate::savegame_tables::state_from_index(flash_idx).unwrap_or(StateNum::S_NULL);
+            set_psprite(body, buttons, level, rng, PspriteSlot::Flash, flash);
+            let slope = bullet_slope(body, level);
+            gun_shot(body, level, rng, body.weapons.refire == 0, slope);
+        }
+        Action::A_GunFlash => {
+            let flash = body.weapons.flashstate[body.weapons.ready_weapon.min(8)];
+            set_psprite(body, buttons, level, rng, PspriteSlot::Flash, flash);
+        }
+        Action::A_FireMissile => {
+            let ready = body.weapons.ready_weapon;
+            let ammo = body.weapons.ammo_type_for(ready);
+            if ammo < 4 && body.weapons.ammo[ammo] > 0 {
+                body.weapons.ammo[ammo] -= 1;
+            }
+            spawn_player_missile(body, level, rng, MissileKind::Rocket);
+        }
+        Action::A_FirePlasma => {
+            // `A_FirePlasma` (`p_pspr.c`)
+            let ready = body.weapons.ready_weapon;
+            let ammo = body.weapons.ammo_type_for(ready);
+            if ammo < 4 && body.weapons.ammo[ammo] > 0 {
+                body.weapons.ammo[ammo] -= 1;
+            }
+            let flash_base = body.weapons.flashstate[ready.min(8)] as i32;
+            let flash_idx = (flash_base + (rng.p_random() & 1) as i32)
+                .clamp(0, crate::info::NUMSTATES as i32 - 1) as u32;
+            let flash =
+                crate::savegame_tables::state_from_index(flash_idx).unwrap_or(StateNum::S_NULL);
+            set_psprite(body, buttons, level, rng, PspriteSlot::Flash, flash);
+            spawn_player_missile(body, level, rng, MissileKind::Plasma);
+        }
+        Action::A_BFGsound => {
+            level.emit_sound(SfxId::Bfg, SoundOrigin::Player);
+        }
+        Action::A_FireBFG => {
+            let ready = body.weapons.ready_weapon;
+            let ammo = body.weapons.ammo_type_for(ready);
+            if ammo < 4 && body.weapons.ammo[ammo] >= body.weapons.bfg_cells {
+                body.weapons.ammo[ammo] -= body.weapons.bfg_cells;
+            }
+            spawn_player_missile(body, level, rng, MissileKind::Bfg);
+        }
+        Action::A_Light0 => body.extralight = 0,
+        Action::A_Light1 => body.extralight = 1,
+        Action::A_Light2 => body.extralight = 2,
+        _ => {}
     }
 }
 
@@ -1091,26 +1061,48 @@ pub fn tick_psprites(body: &mut PlayerBody, cmd: &TicCmd, level: &mut Level, rng
     } else {
         cmd.buttons
     };
-
-    if body.weapons.ps_state != PspriteState::None && body.weapons.ps_tics != -1 {
+    if body.weapons.ps_state != StateNum::S_NULL && body.weapons.ps_tics != -1 {
         body.weapons.ps_tics -= 1;
         if body.weapons.ps_tics == 0 {
-            let next = next_psprite_state(body.weapons.ps_state, body.weapons.ready_weapon);
-            set_psprite(body, buttons, level, rng, next);
+            let next = level
+                .tables
+                .states
+                .get(body.weapons.ps_state as usize)
+                .map(|s| s.nextstate)
+                .unwrap_or(StateNum::S_NULL);
+            set_psprite(body, buttons, level, rng, PspriteSlot::Weapon, next);
         }
     }
 
-    if body.weapons.flash_state != FlashState::None && body.weapons.flash_tics != -1 {
+    if body.weapons.flash_state != StateNum::S_NULL && body.weapons.flash_tics != -1 {
         body.weapons.flash_tics -= 1;
         if body.weapons.flash_tics == 0 {
-            let next = next_flash_state(body.weapons.flash_state);
-            set_flash_psprite(body, next);
+            let next = level
+                .tables
+                .states
+                .get(body.weapons.flash_state as usize)
+                .map(|s| s.nextstate)
+                .unwrap_or(StateNum::S_NULL);
+            set_psprite(body, buttons, level, rng, PspriteSlot::Flash, next);
         }
     }
 
     // Vanilla `P_MovePsprites` (`doom_og/p_pspr.c:875-876`): flash follows weapon final coords.
     body.weapons.flash_sx = body.weapons.ps_sx;
     body.weapons.flash_sy = body.weapons.ps_sy;
+}
+
+/// Canonical Vanilla wire index for a raw `states[]` psprite state, if the
+/// state is one of the canonical weapon psprite states for `ready_weapon`.
+pub fn psprite_canonical_wire(state: StateNum, ready_weapon: usize) -> Option<u32> {
+    let ps = psprite_state_from_wire(state as u32, ready_weapon)?;
+    psprite_wire_index(ps, ready_weapon)
+}
+
+/// Canonical Vanilla wire index for a raw `states[]` flash psprite state.
+pub fn flash_canonical_wire(state: StateNum) -> Option<u32> {
+    let fs = flash_state_from_wire(state as u32)?;
+    Some(flash_wire_index(fs))
 }
 
 /// Canonical Vanilla `states[]` index for a weapon psprite state (`psprites[ps_weapon]`).
@@ -1380,10 +1372,10 @@ fn spawn_player_missile(
 
     // Vanilla `P_SpawnPlayerMissile` (`chocolate-doom/p_mobj.c:1059-1060`):
     // `if (th->info->seesound) S_StartSound(th, th->info->seesound);`
-    let seesound = crate::info::MOBJINFO[mobj_type as usize].seesound;
+    let seesound = level.tables.mobjinfo[mobj_type as usize].seesound;
     level.emit_mobj_sound(idx, seesound);
 
-    let speed = Fixed(crate::info::MOBJINFO[mobj_type as usize].speed);
+    let speed = Fixed(level.tables.mobjinfo[mobj_type as usize].speed);
     {
         let mo = &mut level.things[idx];
         mo.target = Some(crate::things::TargetRef::Player(body.player_index));
@@ -1441,7 +1433,7 @@ fn explode_missile(
         if dist < 0 {
             dist = 0;
         }
-        if dist < 128 && body.player_state != crate::player::PlayerState::Dead && body.health > 0 {
+        if dist < 128 && body.mobj_alive() {
             let damage = 128 - dist;
             if !crate::cheats::player_immune_to_damage(body, damage) {
                 let _ = rng.p_random(); // `P_DamageMobj` (`p_inter.c:894`): `P_Random() < target->info->painchance`
@@ -1508,7 +1500,7 @@ pub fn spawn_blood(
         None
     };
     if let Some(st_num) = override_state {
-        let st = &crate::info::STATES[st_num as usize];
+        let st = level.tables.states[st_num as usize];
         let mo = &mut level.things[idx];
         mo.state = st_num;
         mo.tics = st.tics;
@@ -1584,7 +1576,7 @@ pub fn spawn_missile(
 
     // Vanilla `P_SpawnMissile` (`chocolate-doom/p_mobj.c:986-987`):
     // `S_StartSound(th, th->info->seesound)` on the spawned projectile mobj.
-    let seesound = crate::info::MOBJINFO[mobj_type as usize].seesound;
+    let seesound = level.tables.mobjinfo[mobj_type as usize].seesound;
     level.emit_mobj_sound(idx, seesound);
 
     level.things[idx].target = Some(source);
@@ -1597,7 +1589,7 @@ pub fn spawn_missile(
         an = an.wrapping_add(((r1 - r2) << 20) as u32);
     }
 
-    let speed_raw = crate::info::mobj_speed(mobj_type, level.fastparm || level.skill == 4);
+    let speed_raw = level.tables.mobj_speed(mobj_type, level.fastparm || level.skill == 4);
     let speed = Fixed(speed_raw);
     level.things[idx].angle = an;
     level.things[idx].momx = speed.mul(fine_cosine(an));
@@ -1829,9 +1821,9 @@ mod tests {
         assert_eq!(ws.ready_weapon, WP_PISTOL);
         assert_eq!(ws.refire, 0);
         assert_eq!(ws.ammo[AM_CLIP], 50);
-        assert_eq!(weapon_atk_state(WP_PISTOL), PspriteState::Pistol1);
-        assert_eq!(weapon_atk_state(WP_SHOTGUN), PspriteState::Sgun1);
-        assert_eq!(weapon_atk_state(WP_SUPERSHOTGUN), PspriteState::DSgun1);
-        assert_eq!(weapon_atk_state(WP_CHAINGUN), PspriteState::Chain1);
+        assert_eq!(weapon_atk_state(WP_PISTOL), StateNum::S_PISTOL1);
+        assert_eq!(weapon_atk_state(WP_SHOTGUN), StateNum::S_SGUN1);
+        assert_eq!(weapon_atk_state(WP_SUPERSHOTGUN), StateNum::S_DSGUN1);
+        assert_eq!(weapon_atk_state(WP_CHAINGUN), StateNum::S_CHAIN1);
     }
 }

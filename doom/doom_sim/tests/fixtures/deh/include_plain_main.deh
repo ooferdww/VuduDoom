@@ -1,0 +1,5 @@
+# Plain INCLUDE: child applies both Misc and Text.
+INCLUDE include_child.deh
+
+Misc 0
+Initial Health = 160

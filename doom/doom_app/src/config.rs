@@ -80,8 +80,9 @@ impl AspectRatio {
 }
 
 /// Complete Vanilla Doom 1.10 `defaults[]` configuration table (all 41 entries)
-/// plus Vudu-only display extensions (`window_mode`, `aspect_ratio`,
-/// `resolution_width`, `resolution_height`) persisted to the same `default.cfg`.
+/// plus Vudu-only display/gameplay extensions (`window_mode`, `aspect_ratio`,
+/// `resolution_width`, `resolution_height`, `uncapped_fps`, `fps_limit`,
+/// `show_fps`, `always_run`, `aniso_flats`) persisted to the same `default.cfg`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DoomConfig {
     pub mouse_sensitivity: i32,
@@ -145,6 +146,11 @@ pub struct DoomConfig {
     pub fps_limit: i32,
     /// Measured presented-FPS HUD overlay (default off).
     pub show_fps: bool,
+    /// Always run (default on). When on, holding `key_speed` walks instead of
+    /// running; when off, holding `key_speed` runs like Vanilla Doom.
+    pub always_run: bool,
+    /// Experimental horizontal-preserving anisotropic flat filtering (default off).
+    pub aniso_flats: bool,
 }
 
 impl Default for DoomConfig {
@@ -211,6 +217,8 @@ impl Default for DoomConfig {
             uncapped_fps: true,
             fps_limit: crate::timing::FPS_LIMIT_DEFAULT,
             show_fps: false,
+            always_run: true,
+            aniso_flats: false,
         }
     }
 }
@@ -360,6 +368,8 @@ impl DoomConfig {
             // keys keep the default so old configs stay compatible.
             "fps_limit" => self.fps_limit = crate::timing::clamp_fps_limit(v),
             "show_fps" => self.show_fps = v != 0,
+            "always_run" => self.always_run = v != 0,
+            "aniso_flats" => self.aniso_flats = v != 0,
             _ => {}
         }
     }
@@ -467,6 +477,16 @@ impl DoomConfig {
         }
         if self.show_fps {
             wi!("show_fps", 1);
+        }
+        // Gameplay extension omits the default (Always Run on) so untouched
+        // configs remain Vanilla-compatible.
+        if !self.always_run {
+            wi!("always_run", 0);
+        }
+        // Renderer prototype extension: default off, omitted like the other
+        // non-default presentation switches.
+        if self.aniso_flats {
+            wi!("aniso_flats", 1);
         }
 
         out
@@ -720,6 +740,8 @@ mod tests {
         assert_eq!(cfg.usegamma, 0);
         assert_eq!(cfg.show_messages, 1);
         assert!(!cfg.show_fps);
+        assert!(!cfg.aniso_flats);
+        assert!(cfg.always_run);
     }
 
     #[test]
@@ -828,6 +850,66 @@ mod tests {
         let mut missing = DoomConfig::default();
         missing.parse_str("mouse_sensitivity\t\t5\n");
         assert!(!missing.show_fps);
+    }
+
+    #[test]
+    fn aniso_flats_default_off_omitted_and_roundtrips() {
+        let cfg = DoomConfig::default();
+        assert!(!cfg.aniso_flats);
+        let default_text = cfg.to_vanilla_string();
+        assert_eq!(default_text.lines().count(), 42);
+        assert!(!default_text.contains("aniso_flats"));
+
+        let mut enabled = DoomConfig::default();
+        enabled.aniso_flats = true;
+        let text = enabled.to_vanilla_string();
+        assert_eq!(text.lines().count(), 43);
+        assert!(text.contains("aniso_flats\t\t1\n"));
+        let mut loaded = DoomConfig::default();
+        loaded.parse_str(&text);
+        assert_eq!(loaded, enabled);
+
+        let mut zero = DoomConfig::default();
+        zero.aniso_flats = true;
+        zero.parse_str("aniso_flats\t\t0\n");
+        assert!(!zero.aniso_flats);
+        let mut missing = DoomConfig::default();
+        missing.parse_str("mouse_sensitivity\t\t5\n");
+        assert!(!missing.aniso_flats);
+    }
+
+    #[test]
+    fn always_run_defaults_on_and_roundtrips_when_disabled() {
+        let cfg = DoomConfig::default();
+        assert!(cfg.always_run);
+        let default_text = cfg.to_vanilla_string();
+        assert_eq!(default_text.lines().count(), 42);
+        assert!(!default_text.contains("always_run"));
+
+        let mut disabled = DoomConfig::default();
+        disabled.always_run = false;
+        let text = disabled.to_vanilla_string();
+        assert_eq!(text.lines().count(), 43);
+        assert!(text.contains("always_run\t\t0\n"));
+        let mut loaded = DoomConfig::default();
+        loaded.parse_str(&text);
+        assert!(!loaded.always_run);
+
+        let mut zero = DoomConfig::default();
+        zero.parse_str("always_run\t\t0\n");
+        assert!(!zero.always_run);
+        let mut one = DoomConfig::default();
+        one.always_run = false;
+        one.parse_str("always_run\t\t1\n");
+        assert!(one.always_run);
+
+        // Missing or non-numeric keys keep the default on.
+        let mut nonnumeric = DoomConfig::default();
+        nonnumeric.parse_str("always_run\t\tabc\n");
+        assert!(nonnumeric.always_run);
+        let mut missing = DoomConfig::default();
+        missing.parse_str("mouse_sensitivity\t\t5\n");
+        assert!(missing.always_run);
     }
 
     #[test]

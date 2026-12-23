@@ -544,6 +544,7 @@ mod tests {
     use super::*;
     use crate::render::{test_solid_patch, FrameLayout};
     use doom_sim::compat::CompatFlags;
+    use doom_sim::game_tables::GameTables;
     use doom_sim::intermission::ExitKind;
 
     fn test_pal_u32() -> [u32; 256] {
@@ -557,7 +558,9 @@ mod tests {
     #[test]
     fn intermission_is_a_centered_4x3_screen_with_black_bars() {
         let pal = test_pal_u32();
+        let tables = GameTables::vanilla();
         let wi = Intermission::start(
+            &tables,
             GameMode::Doom1,
             1,
             1,

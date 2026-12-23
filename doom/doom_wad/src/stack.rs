@@ -1,7 +1,17 @@
 use vudu_core::video::Palette;
 
-use crate::archive::{LumpInfo, WadArchive};
+use crate::archive::{LumpInfo, WadArchive, WadKind};
 use crate::error::WadError;
+
+/// Origin classification for a lump in the stack. Used by DeH loading to
+/// apply IWAD `DEHACKED` lumps before PWAD/standalone-lump patches while
+/// preserving directory/stack order inside each phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LumpSourceKind {
+    Iwad,
+    Pwad,
+    SingleLump,
+}
 
 #[derive(Debug, Clone)]
 enum Source {
@@ -93,6 +103,38 @@ impl WadStack {
         }
     }
 
+    /// Classification of the source that owns `global_idx` (IWAD, PWAD, or a
+    /// standalone single-lump file added through `add_file_bytes`).
+    pub fn lump_source_kind(&self, global_idx: usize) -> Option<LumpSourceKind> {
+        let entry = self.directory.get(global_idx)?;
+        Some(match &self.sources[entry.source_idx] {
+            Source::Wad(w) => match w.kind() {
+                WadKind::Iwad => LumpSourceKind::Iwad,
+                WadKind::Pwad => LumpSourceKind::Pwad,
+            },
+            Source::SingleLump { .. } => LumpSourceKind::SingleLump,
+        })
+    }
+
+    /// Enumerate every occurrence of `name` (case-insensitive) in stack order,
+    /// returning `(global_lump_index, source_kind)`. Order is the same as the
+    /// WAD directory/stack insertion order (IWAD/PWAD chunks are added
+    /// sequentially by `add_wad`).
+    pub fn lumps_named(&self, name: &str) -> Vec<(usize, LumpSourceKind)> {
+        let mut found = Vec::new();
+        for global_idx in 0..self.directory.len() {
+            if self
+                .lump_name(global_idx)
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+            {
+                if let Some(kind) = self.lump_source_kind(global_idx) {
+                    found.push((global_idx, kind));
+                }
+            }
+        }
+        found
+    }
+
     /// Case-insensitive reverse search (`W_CheckNumForName`).
     pub fn find_lump(&self, name: &str) -> Option<usize> {
         (0..self.directory.len())
@@ -145,6 +187,54 @@ mod tests {
         assert_eq!(extract_file_base(r"C:\doom\playpal.dat").unwrap(), "PLAYPAL");
         assert!(extract_file_base("toolongname.lmp").is_err());
         assert!(extract_file_base(".hidden").is_err());
+    }
+
+    #[test]
+    fn lumps_named_reports_source_kinds_in_stack_order() {
+        let iwad = build_test_wad(b"IWAD", &[("DEHACKED", b"iwad0"), ("DEHACKED", b"iwad1")]);
+        let pwad = build_test_wad(b"PWAD", &[("DEHACKED", b"pwad0")]);
+
+        let mut stack = WadStack::new();
+        stack.add_file_bytes("doom.wad", iwad).unwrap();
+        stack.add_file_bytes("patch.wad", pwad).unwrap();
+        stack.add_single_lump("DEHACKED", b"lump".to_vec());
+
+        let found = stack.lumps_named("dehacked");
+        assert_eq!(found.len(), 4);
+        assert_eq!(found[0].1, LumpSourceKind::Iwad);
+        assert_eq!(found[1].1, LumpSourceKind::Iwad);
+        assert_eq!(found[2].1, LumpSourceKind::Pwad);
+        assert_eq!(found[3].1, LumpSourceKind::SingleLump);
+        assert_eq!(stack.lump_data(found[0].0), Some(b"iwad0".as_slice()));
+        assert_eq!(stack.lump_data(found[1].0), Some(b"iwad1".as_slice()));
+        assert_eq!(stack.lump_data(found[2].0), Some(b"pwad0".as_slice()));
+        assert_eq!(stack.lump_data(found[3].0), Some(b"lump".as_slice()));
+    }
+
+    fn build_test_wad(magic: &[u8; 4], lumps: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(magic);
+        out.extend_from_slice(&(lumps.len() as i32).to_le_bytes());
+        out.extend_from_slice(&0i32.to_le_bytes());
+        let mut entries = Vec::new();
+        for &(name, bytes) in lumps {
+            let offset = out.len() as i32;
+            let size = bytes.len() as i32;
+            out.extend_from_slice(bytes);
+            entries.push((offset, size, name));
+        }
+        let dir_offset = out.len() as i32;
+        out[8..12].copy_from_slice(&dir_offset.to_le_bytes());
+        for (offset, size, name) in entries {
+            out.extend_from_slice(&offset.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            let mut raw_name = [0u8; 8];
+            let nb = name.as_bytes();
+            let copy_len = nb.len().min(8);
+            raw_name[..copy_len].copy_from_slice(&nb[..copy_len]);
+            out.extend_from_slice(&raw_name);
+        }
+        out
     }
 
     #[test]

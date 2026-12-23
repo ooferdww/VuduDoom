@@ -23,3 +23,5 @@ pub mod tables;
 mod tables_data;
 pub mod things;
 pub mod weapons;
+pub mod game_tables;
+pub mod deh;

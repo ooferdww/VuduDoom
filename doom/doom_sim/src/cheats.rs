@@ -4,6 +4,7 @@
 //! This module contains only deterministic player-state mutations used by the
 //! cheat dispatcher and the runtime checks for `CF_GODMODE` / `CF_NOCLIP`.
 
+use crate::game_tables::GameTables;
 use crate::player::PlayerBody;
 use crate::weapons::WP_CHAINSAW;
 
@@ -31,11 +32,14 @@ pub const IRONTICS: i32 = 60 * 35;
 pub const INFRATICS: i32 = 120 * 35;
 
 /// Vanilla `P_GiveBody` (`doom_og/p_inter.c:229-242`), capped at `MAXHEALTH = 100`.
-pub fn give_body(body: &mut PlayerBody, num: i32) -> bool {
-    if body.health >= 100 {
+pub fn give_body(body: &mut PlayerBody, tables: &GameTables, num: i32) -> bool {
+    let max_health = tables.misc.max_health;
+    if body.health >= max_health {
         return false;
     }
-    body.health = (body.health + num).min(100);
+    body.health = (body.health + num).min(max_health);
+    // `p_inter.c:239`: `player->mo->health = player->health;`
+    body.mobj_health = body.health;
     true
 }
 
@@ -77,7 +81,7 @@ fn power_timer_value(body: &PlayerBody, power: usize) -> i32 {
 }
 
 /// Vanilla `P_GivePower` (`doom_og/p_inter.c:290-331`).
-pub fn give_power(body: &mut PlayerBody, power: usize) -> bool {
+pub fn give_power(body: &mut PlayerBody, tables: &GameTables, power: usize) -> bool {
     match power {
         PW_INVULNERABILITY => {
             body.invulnerability_tics = INVULNTICS;
@@ -97,7 +101,7 @@ pub fn give_power(body: &mut PlayerBody, power: usize) -> bool {
             true
         }
         PW_STRENGTH => {
-            let _ = give_body(body, 100);
+            let _ = give_body(body, tables, 100);
             body.strength_tics = 1;
             true
         }
@@ -114,19 +118,29 @@ pub fn give_power(body: &mut PlayerBody, power: usize) -> bool {
 
 /// `iddqd`: toggle `CF_GODMODE`; enabling restores health to 100
 /// (`doom_og/st_stuff.c:549-562`). Returns the new enabled state.
-pub fn toggle_god(body: &mut PlayerBody) -> bool {
+pub fn toggle_god(body: &mut PlayerBody, tables: &GameTables) -> bool {
     body.cheats ^= CF_GODMODE;
     let enabled = (body.cheats & CF_GODMODE) != 0;
     if enabled {
-        body.health = 100;
+        body.health = tables.misc.god_health;
+        // `st_stuff.c:554-557`: `plyr->mo->health = 100; plyr->health = 100;`
+        body.mobj_health = tables.misc.god_health;
     }
     enabled
 }
 
 /// `idfa`: `Ammo (no keys) Added` (`doom_og/st_stuff.c:564-576`).
-pub fn give_fa(body: &mut PlayerBody) {
-    body.armorpoints = 200;
-    body.armortype = 2;
+pub fn give_fa(body: &mut PlayerBody, tables: &GameTables) {
+    give_fa_values(
+        body,
+        tables.misc.idfa_armor,
+        tables.misc.idfa_armor_class,
+    );
+}
+
+fn give_fa_values(body: &mut PlayerBody, armorpoints: i32, armortype: i32) {
+    body.armorpoints = armorpoints;
+    body.armortype = armortype;
     body.weapons.owned = [true; NUMWEAPONS];
     for i in 0..NUMAMMO {
         body.weapons.ammo[i] = body.weapons.max_ammo[i];
@@ -134,8 +148,12 @@ pub fn give_fa(body: &mut PlayerBody) {
 }
 
 /// `idkfa`: `Very Happy Ammo Added` (`doom_og/st_stuff.c:578-593`).
-pub fn give_kfa(body: &mut PlayerBody) {
-    give_fa(body);
+pub fn give_kfa(body: &mut PlayerBody, tables: &GameTables) {
+    give_fa_values(
+        body,
+        tables.misc.idkfa_armor,
+        tables.misc.idkfa_armor_class,
+    );
     body.cards = [true; NUMCARDS];
 }
 
@@ -148,12 +166,12 @@ pub fn toggle_noclip(body: &mut PlayerBody) -> bool {
 /// `idbehold?` (`doom_og/st_stuff.c:636-649`):
 /// - if the power is absent, call `P_GivePower`;
 /// - otherwise force non-strength powers to `1` and toggle strength to `0`.
-pub fn toggle_power(body: &mut PlayerBody, power: usize) {
+pub fn toggle_power(body: &mut PlayerBody, tables: &GameTables, power: usize) {
     if !(0..=PW_INFRARED).contains(&power) {
         return;
     }
     if power_timer_value(body, power) == 0 {
-        let _ = give_power(body, power);
+        let _ = give_power(body, tables, power);
     } else if power != PW_STRENGTH {
         if let Some(timer) = power_timer(body, power) {
             *timer = 1;
@@ -193,6 +211,10 @@ mod tests {
     use super::*;
     use crate::fixed::{Fixed, FRACUNIT};
 
+    fn tables() -> GameTables {
+        GameTables::vanilla()
+    }
+
     fn test_body() -> PlayerBody {
         PlayerBody::spawn(
             Fixed::ZERO,
@@ -207,7 +229,7 @@ mod tests {
     fn god_toggle_flags_and_health() {
         let mut body = test_body();
         body.health = 37;
-        assert!(toggle_god(&mut body));
+        assert!(toggle_god(&mut body, &tables()));
         assert_eq!(body.cheats & CF_GODMODE, CF_GODMODE);
         assert_eq!(body.health, 100);
 
@@ -216,7 +238,7 @@ mod tests {
         assert_eq!(body.health, 100);
         assert_eq!(body.player_state, crate::player::PlayerState::Live);
 
-        assert!(!toggle_god(&mut body));
+        assert!(!toggle_god(&mut body, &tables()));
         assert_eq!(body.cheats & CF_GODMODE, 0);
         body.damage_player(25);
         assert_eq!(body.health, 75);
@@ -225,7 +247,7 @@ mod tests {
     #[test]
     fn fa_and_kfa_fill_inventory() {
         let mut body = test_body();
-        give_fa(&mut body);
+        give_fa(&mut body, &tables());
         assert_eq!(body.armorpoints, 200);
         assert_eq!(body.armortype, 2);
         assert!(body.weapons.owned.iter().all(|&o| o));
@@ -234,7 +256,7 @@ mod tests {
 
         let mut body = test_body();
         body.weapons.max_ammo = [400, 100, 600, 100];
-        give_kfa(&mut body);
+        give_kfa(&mut body, &tables());
         assert_eq!(body.weapons.ammo, [400, 100, 600, 100]);
         assert_eq!(body.cards, [true; 6]);
     }
@@ -253,27 +275,27 @@ mod tests {
     fn powerup_effects_and_toggles_match_vanilla() {
         let mut body = test_body();
         body.health = 20;
-        toggle_power(&mut body, PW_STRENGTH);
+        toggle_power(&mut body, &tables(), PW_STRENGTH);
         assert_eq!(body.health, 100);
         assert_eq!(body.strength_tics, 1);
-        toggle_power(&mut body, PW_STRENGTH);
+        toggle_power(&mut body, &tables(), PW_STRENGTH);
         assert_eq!(body.strength_tics, 0);
 
         let mut body = test_body();
-        toggle_power(&mut body, PW_INVULNERABILITY);
+        toggle_power(&mut body, &tables(), PW_INVULNERABILITY);
         assert_eq!(body.invulnerability_tics, INVULNTICS);
         body.invulnerability_tics = 25;
-        toggle_power(&mut body, PW_INVULNERABILITY);
+        toggle_power(&mut body, &tables(), PW_INVULNERABILITY);
         assert_eq!(body.invulnerability_tics, 1);
 
         let mut body = test_body();
-        toggle_power(&mut body, PW_INVISIBILITY);
+        toggle_power(&mut body, &tables(), PW_INVISIBILITY);
         assert_eq!(body.invisibility_tics, INVISTICS);
-        toggle_power(&mut body, PW_IRONFEET);
+        toggle_power(&mut body, &tables(), PW_IRONFEET);
         assert_eq!(body.ironfeet_tics, IRONTICS);
-        toggle_power(&mut body, PW_INFRARED);
+        toggle_power(&mut body, &tables(), PW_INFRARED);
         assert_eq!(body.infrared_tics, INFRATICS);
-        toggle_power(&mut body, PW_ALLMAP);
+        toggle_power(&mut body, &tables(), PW_ALLMAP);
         assert_eq!(body.allmap_tics, 1);
     }
 
@@ -288,7 +310,7 @@ mod tests {
     #[test]
     fn god_mode_blocks_damage_paths() {
         let mut body = test_body();
-        toggle_god(&mut body);
+        toggle_god(&mut body, &tables());
         assert!(player_immune_to_damage(&body, 999));
         assert!(!player_immune_to_damage(&body, 1000));
         body.damage_player_from(200, Some((Fixed(FRACUNIT), Fixed::ZERO)));

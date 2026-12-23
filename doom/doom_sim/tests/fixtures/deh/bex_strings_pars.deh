@@ -1,0 +1,14 @@
+# BEX strings and par-time regression patch.
+
+[STRINGS]
+GOTARMOR = DeH armor!
+STSTR_GOD = Degreelessness Test Mode On
+HUSTR_E1M1 = E1M1: DeH Hangar
+SAVEGAMENAME = DEHSAVE
+STSTR_FAADDED = Ammo (no keys) \
+Added by BEX
+STSTR_ITALIC = Not a real key
+
+[PARS]
+par 1 1 45
+par 1 30

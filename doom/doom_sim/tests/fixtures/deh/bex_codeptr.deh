@@ -1,0 +1,3 @@
+# BEX code-pointer regression patch.
+[CODEPTR]
+FRAME 21 = WeaponReady

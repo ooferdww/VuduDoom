@@ -1,12 +1,13 @@
 use crate::fixed::{Fixed, FRACUNIT};
+use crate::game_tables::GameTables;
 pub use crate::info::{
     mobj_type_by_doomednum, MobjType, SpriteNum, StateNum, FF_FRAMEMASK, FF_FULLBRIGHT, MF_AMBUSH,
     MF_CORPSE, MF_COUNTITEM, MF_COUNTKILL, MF_DROPOFF, MF_DROPPED, MF_FLOAT, MF_INFLOAT,
     MF_JUSTATTACKED, MF_JUSTHIT, MF_MISSILE, MF_NOBLOCKMAP, MF_NOBLOOD, MF_NOCLIP, MF_NOGRAVITY,
     MF_NOSECTOR, MF_NOTDMATCH, MF_PICKUP, MF_SHADOW, MF_SHOOTABLE, MF_SKULLFLY, MF_SLIDE, MF_SOLID,
-    MF_SPAWNCEILING, MF_SPECIAL, MF_TELEPORT, MOBJINFO, STATES,
+    MF_SPAWNCEILING, MF_SPECIAL, MF_TELEPORT,
 };
-use crate::player::PlayerBody;
+use crate::player::{MessageKey, PlayerBody};
 use crate::weapons::{
     AM_CELL, AM_CLIP, AM_MISL, AM_SHELL, WP_BFG, WP_CHAINGUN, WP_CHAINSAW,
     WP_FIST, WP_MISSILE, WP_PLASMA, WP_SHOTGUN, WP_SUPERSHOTGUN,
@@ -100,156 +101,72 @@ pub struct ThingAnimFrame {
     pub fullbright: bool,
 }
 
-const F_STATIC: &[ThingAnimFrame] = &[ThingAnimFrame { frame: 0, tics: -1, fullbright: false }];
-const F_STATIC_BRIGHT: &[ThingAnimFrame] = &[ThingAnimFrame { frame: 0, tics: -1, fullbright: true }];
-const F_KEY: &[ThingAnimFrame] = &[
-    ThingAnimFrame { frame: 0, tics: 10, fullbright: false },
-    ThingAnimFrame { frame: 1, tics: 10, fullbright: true },
-];
-const F_ARM1: &[ThingAnimFrame] = &[
-    ThingAnimFrame { frame: 0, tics: 6, fullbright: false },
-    ThingAnimFrame { frame: 1, tics: 7, fullbright: true },
-];
-const F_ARM2: &[ThingAnimFrame] = &[
-    ThingAnimFrame { frame: 0, tics: 6, fullbright: false },
-    ThingAnimFrame { frame: 1, tics: 6, fullbright: true },
-];
-const F_BARREL: &[ThingAnimFrame] = &[
-    ThingAnimFrame { frame: 0, tics: 6, fullbright: false },
-    ThingAnimFrame { frame: 1, tics: 6, fullbright: false },
-];
-const F_BONUS: &[ThingAnimFrame] = &[
-    ThingAnimFrame { frame: 0, tics: 6, fullbright: false },
-    ThingAnimFrame { frame: 1, tics: 6, fullbright: false },
-    ThingAnimFrame { frame: 2, tics: 6, fullbright: false },
-    ThingAnimFrame { frame: 3, tics: 6, fullbright: false },
-    ThingAnimFrame { frame: 2, tics: 6, fullbright: false },
-    ThingAnimFrame { frame: 1, tics: 6, fullbright: false },
-];
-const F_PINGPONG4_BRIGHT: &[ThingAnimFrame] = &[
-    ThingAnimFrame { frame: 0, tics: 6, fullbright: true },
-    ThingAnimFrame { frame: 1, tics: 6, fullbright: true },
-    ThingAnimFrame { frame: 2, tics: 6, fullbright: true },
-    ThingAnimFrame { frame: 3, tics: 6, fullbright: true },
-    ThingAnimFrame { frame: 2, tics: 6, fullbright: true },
-    ThingAnimFrame { frame: 1, tics: 6, fullbright: true },
-];
-const F_CYCLE4_6_BRIGHT: &[ThingAnimFrame] = &[
-    ThingAnimFrame { frame: 0, tics: 6, fullbright: true },
-    ThingAnimFrame { frame: 1, tics: 6, fullbright: true },
-    ThingAnimFrame { frame: 2, tics: 6, fullbright: true },
-    ThingAnimFrame { frame: 3, tics: 6, fullbright: true },
-];
-const F_CYCLE4_4_BRIGHT: &[ThingAnimFrame] = &[
-    ThingAnimFrame { frame: 0, tics: 4, fullbright: true },
-    ThingAnimFrame { frame: 1, tics: 4, fullbright: true },
-    ThingAnimFrame { frame: 2, tics: 4, fullbright: true },
-    ThingAnimFrame { frame: 3, tics: 4, fullbright: true },
-];
-const F_PVIS: &[ThingAnimFrame] = &[
-    ThingAnimFrame { frame: 0, tics: 6, fullbright: true },
-    ThingAnimFrame { frame: 1, tics: 6, fullbright: false },
-];
-const F_FCAN: &[ThingAnimFrame] = &[
-    ThingAnimFrame { frame: 0, tics: 4, fullbright: true },
-    ThingAnimFrame { frame: 1, tics: 4, fullbright: true },
-    ThingAnimFrame { frame: 2, tics: 4, fullbright: true },
-];
-const F_CEYE: &[ThingAnimFrame] = &[
-    ThingAnimFrame { frame: 0, tics: 6, fullbright: true },
-    ThingAnimFrame { frame: 1, tics: 6, fullbright: true },
-    ThingAnimFrame { frame: 2, tics: 6, fullbright: true },
-    ThingAnimFrame { frame: 1, tics: 6, fullbright: true },
-];
-const F_FSKU: &[ThingAnimFrame] = &[
-    ThingAnimFrame { frame: 0, tics: 6, fullbright: true },
-    ThingAnimFrame { frame: 1, tics: 6, fullbright: true },
-    ThingAnimFrame { frame: 2, tics: 6, fullbright: true },
-];
-const F_POL3: &[ThingAnimFrame] = &[
-    ThingAnimFrame { frame: 0, tics: 6, fullbright: true },
-    ThingAnimFrame { frame: 1, tics: 6, fullbright: true },
-];
-const F_POL6: &[ThingAnimFrame] = &[
-    ThingAnimFrame { frame: 0, tics: 6, fullbright: false },
-    ThingAnimFrame { frame: 1, tics: 8, fullbright: false },
-];
-const F_COL5: &[ThingAnimFrame] = &[
-    ThingAnimFrame { frame: 0, tics: 14, fullbright: false },
-    ThingAnimFrame { frame: 1, tics: 14, fullbright: false },
-];
-const F_GOR1: &[ThingAnimFrame] = &[
-    ThingAnimFrame { frame: 0, tics: 10, fullbright: false },
-    ThingAnimFrame { frame: 1, tics: 15, fullbright: false },
-    ThingAnimFrame { frame: 2, tics: 8, fullbright: false },
-    ThingAnimFrame { frame: 1, tics: 6, fullbright: false },
-];
-
-/// Vanilla `info.c` animation cycle for a map thing by `doomednum`.
-pub fn thing_anim_frames(doomednum: i16) -> &'static [ThingAnimFrame] {
-    match doomednum {
-        5 | 6 | 13 | 38 | 39 | 40 => F_KEY,
-        2018 => F_ARM1,
-        2019 => F_ARM2,
-        2035 => F_BARREL,
-        2014 | 2015 => F_BONUS,
-        2013 | 2026 => F_PINGPONG4_BRIGHT,
-        2022 | 2024 | 83 => F_CYCLE4_6_BRIGHT,
-        2045 => F_PVIS,
-        2023 | 2025 | 2028 | 34 | 35 => F_STATIC_BRIGHT,
-        44 | 45 | 46 | 55 | 56 | 57 | 85 | 86 => F_CYCLE4_4_BRIGHT,
-        70 => F_FCAN,
-        41 => F_CEYE,
-        42 => F_FSKU,
-        29 => F_POL3,
-        26 => F_POL6,
-        36 => F_COL5,
-        49 | 63 => F_GOR1,
-        _ => F_STATIC,
+/// Derive an animation cycle from the active state table, starting at `start`.
+/// Used by the legacy animation path so DeH `Frame` edits are observed there too.
+fn thing_anim_frames_from_state(
+    tables: &GameTables,
+    start: StateNum,
+) -> Vec<(ThingAnimFrame, crate::info::Action)> {
+    let mut frames = Vec::new();
+    let mut state = start;
+    for _ in 0..crate::info::NUMSTATES {
+        if state == StateNum::S_NULL {
+            break;
+        }
+        let Some(st) = tables.states.get(state as usize).copied() else {
+            break;
+        };
+        frames.push((
+            ThingAnimFrame {
+                frame: (st.frame & FF_FRAMEMASK) as u8,
+                tics: st.tics as i16,
+                fullbright: (st.frame & FF_FULLBRIGHT) != 0,
+            },
+            st.action,
+        ));
+        if st.tics < 0 || st.nextstate == start || st.nextstate == StateNum::S_NULL {
+            break;
+        }
+        state = st.nextstate;
     }
+    frames
 }
 
-/// Vanilla `S_BEXP`..`S_BEXP5` (`info.c:944-948`): 5-frame fullbright barrel explosion.
-pub const F_BEXP: &[ThingAnimFrame] = &[
-    ThingAnimFrame { frame: 0, tics: 5, fullbright: true },
-    ThingAnimFrame { frame: 1, tics: 5, fullbright: true },
-    ThingAnimFrame { frame: 2, tics: 5, fullbright: true },
-    ThingAnimFrame { frame: 3, tics: 10, fullbright: true },
-    ThingAnimFrame { frame: 4, tics: 10, fullbright: true },
-];
-
 /// Advance a thing's sprite animation state by one tic (`P_MobjThinker` state stepping).
-/// Returns `true` on the exact tic an exploding barrel enters `S_BEXP4` (`A_Explode`).
-pub fn step_thing_anim(m: &mut Mobj) -> bool {
+/// Returns `true` on the exact tic an exploding barrel enters its `A_Explode` state.
+pub fn step_thing_anim(m: &mut Mobj, tables: &GameTables) -> bool {
     if m.anim_tics <= 0 {
         return false;
     }
     m.anim_tics -= 1;
     if m.anim_tics == 0 {
         if m.exploding {
+            let start = tables.mobjinfo[m.mobj_type as usize].deathstate;
+            let frames = thing_anim_frames_from_state(tables, start);
             let next = (m.anim_frame as usize) + 1;
-            if next >= F_BEXP.len() {
+            if next >= frames.len() {
                 m.active = false;
                 return false;
             }
             m.anim_frame = next as u8;
-            m.anim_tics = F_BEXP[next].tics;
-            return next == 3; // `S_BEXP4`: `A_Explode`
+            m.anim_tics = frames[next].0.tics;
+            return frames[next].1 == crate::info::Action::A_Explode;
         }
-        let frames = thing_anim_frames(m.doomednum);
+        let start = tables.mobjinfo[m.mobj_type as usize].spawnstate;
+        let frames = thing_anim_frames_from_state(tables, start);
         if frames.len() > 1 {
             let next = ((m.anim_frame as usize) + 1) % frames.len();
             m.anim_frame = next as u8;
-            m.anim_tics = frames[next].tics;
+            m.anim_tics = frames[next].0.tics;
         }
     }
     false
 }
 
 /// Vanilla `mobjinfo[]` (`info.c`) lookup by `doomednum`.
-pub fn lookup_doomednum(doomednum: i16) -> Option<ThingSpec> {
-    let mt = mobj_type_by_doomednum(doomednum)?;
-    let info = &MOBJINFO[mt as usize];
+pub fn lookup_doomednum_tables(doomednum: i16, tables: &GameTables) -> Option<ThingSpec> {
+    let mt = tables.mobj_type_by_doomednum(doomednum)?;
+    let info = tables.mobjinfo[mt as usize];
     Some(ThingSpec {
         radius: Fixed(info.radius),
         height: Fixed(info.height),
@@ -259,18 +176,29 @@ pub fn lookup_doomednum(doomednum: i16) -> Option<ThingSpec> {
 
 /// Returns `true` if the Vanilla `mobjinfo[i].spawnstate` has `tics > 0` (`info.c`),
 /// which causes `P_SpawnMapThing` (`p_mobj.c:788`) to call `P_Random()` to randomize initial tics.
-pub fn has_animated_spawn_state(doomednum: i16) -> bool {
-    let Some(mt) = mobj_type_by_doomednum(doomednum) else {
+pub fn has_animated_spawn_state_tables(doomednum: i16, tables: &GameTables) -> bool {
+    let Some(mt) = tables.mobj_type_by_doomednum(doomednum) else {
         return false;
     };
-    let st = MOBJINFO[mt as usize].spawnstate;
-    STATES[st as usize].tics > 0
+    let st = tables.mobjinfo[mt as usize].spawnstate;
+    tables.states[st as usize].tics > 0
+}
+
+pub fn lookup_doomednum(doomednum: i16) -> Option<ThingSpec> {
+    let tables = GameTables::vanilla();
+    lookup_doomednum_tables(doomednum, &tables)
+}
+
+pub fn has_animated_spawn_state(doomednum: i16) -> bool {
+    let tables = GameTables::vanilla();
+    has_animated_spawn_state_tables(doomednum, &tables)
 }
 
 /// Vanilla `P_TouchSpecialThing` (`p_inter.c`) — handles keys, health, armor, ammo, powerups, weapons.
 /// Returns `true` if the item was picked up and should be removed from the map.
 pub fn touch_special_thing(mobj: &Mobj, body: &mut PlayerBody) -> bool {
-    touch_special_thing_with_skill(mobj, body, 3)
+    let tables = GameTables::vanilla();
+    touch_special_thing_with_skill_tables(mobj, body, &tables, 3)
 }
 
 /// Vanilla `P_TouchSpecialThing` (`p_inter.c:350-505`) with explicit `skill`, `netgame`, and `deathmatch`.
@@ -279,6 +207,7 @@ pub fn touch_special_thing(mobj: &Mobj, body: &mut PlayerBody) -> bool {
 pub fn touch_special_thing_net(
     mobj: &Mobj,
     body: &mut PlayerBody,
+    tables: &GameTables,
     skill: u8,
     netgame: bool,
     deathmatch: u8,
@@ -286,8 +215,10 @@ pub fn touch_special_thing_net(
     touch_special_thing_net_with_toucher(
         mobj,
         body,
+        tables,
         body.z,
         body.height,
+        body.mobj_health,
         skill,
         netgame,
         deathmatch,
@@ -300,8 +231,10 @@ pub fn touch_special_thing_net(
 pub fn touch_special_thing_net_with_toucher(
     mobj: &Mobj,
     body: &mut PlayerBody,
+    tables: &GameTables,
     toucher_z: Fixed,
     toucher_height: Fixed,
+    toucher_health: i32,
     skill: u8,
     netgame: bool,
     deathmatch: u8,
@@ -310,22 +243,25 @@ pub fn touch_special_thing_net_with_toucher(
     if delta > toucher_height || delta < Fixed(-8 * FRACUNIT) {
         return (false, None);
     }
-    if body.health <= 0 || body.player_state == crate::player::PlayerState::Dead {
+    // Vanilla `P_TouchSpecialThing` (`p_inter.c:363`): `toucher->health <= 0`.
+    if toucher_health <= 0 {
         return (false, None);
     }
 
     let dropped = (mobj.flags & MF_DROPPED) != 0;
     let double_ammo = skill == 0 || skill == 4;
 
-    // Keys in netgame stay on the map (`p_inter.c:421-467`).
+    // Keys in netgame stay on the map (`p_inter.c:421-467`). Dispatch by
+    // `mobj_type` (Vanilla `P_TouchSpecialThing` switches on `mobj->type`), so
+    // DeH `Thing ID #` changes to `doomednum` do not alter pickup behavior.
     if netgame {
-        let key_card = match mobj.doomednum {
-            5 => Some((IT_BLUECARD, "Picked up a blue keycard.")),
-            6 => Some((IT_YELLOWCARD, "Picked up a yellow keycard.")),
-            13 => Some((IT_REDCARD, "Picked up a red keycard.")),
-            40 => Some((IT_BLUESKULL, "Picked up a blue skull key.")),
-            39 => Some((IT_YELLOWSKULL, "Picked up a yellow skull key.")),
-            38 => Some((IT_REDSKULL, "Picked up a red skull key.")),
+        let key_card = match mobj.mobj_type {
+            MobjType::MT_MISC4 => Some((IT_BLUECARD, MessageKey::BlueKeycard)),
+            MobjType::MT_MISC6 => Some((IT_YELLOWCARD, MessageKey::YellowKeycard)),
+            MobjType::MT_MISC5 => Some((IT_REDCARD, MessageKey::RedKeycard)),
+            MobjType::MT_MISC9 => Some((IT_BLUESKULL, MessageKey::BlueSkullKey)),
+            MobjType::MT_MISC7 => Some((IT_YELLOWSKULL, MessageKey::YellowSkullKey)),
+            MobjType::MT_MISC8 => Some((IT_REDSKULL, MessageKey::RedSkullKey)),
             _ => None,
         };
         if let Some((card, msg)) = key_card {
@@ -340,14 +276,14 @@ pub fn touch_special_thing_net_with_toucher(
 
     // Weapons in `netgame && deathmatch != 2 && !dropped` stay on the map (`p_inter.c:176-196`).
     if netgame && deathmatch != 2 && !dropped {
-        let weapon_pickup = match mobj.doomednum {
-            2001 => Some((WP_SHOTGUN, "You got the shotgun!")),
-            82 => Some((WP_SUPERSHOTGUN, "You got the super shotgun!")),
-            2002 => Some((WP_CHAINGUN, "You got the chaingun!")),
-            2003 => Some((WP_MISSILE, "You got the rocket launcher!")),
-            2004 => Some((WP_PLASMA, "You got the plasma gun!")),
-            2006 => Some((WP_BFG, "You got the BFG9000!  Oh, yes.")),
-            2005 => Some((WP_CHAINSAW, "A chainsaw!  Find some meat!")),
+        let weapon_pickup = match mobj.mobj_type {
+            MobjType::MT_SHOTGUN => Some((WP_SHOTGUN, MessageKey::Shotgun)),
+            MobjType::MT_SUPERSHOTGUN => Some((WP_SUPERSHOTGUN, MessageKey::SuperShotgun)),
+            MobjType::MT_CHAINGUN => Some((WP_CHAINGUN, MessageKey::Chaingun)),
+            MobjType::MT_MISC27 => Some((WP_MISSILE, MessageKey::RocketLauncher)),
+            MobjType::MT_MISC28 => Some((WP_PLASMA, MessageKey::PlasmaGun)),
+            MobjType::MT_MISC25 => Some((WP_BFG, MessageKey::Bfg9000)),
+            MobjType::MT_MISC26 => Some((WP_CHAINSAW, MessageKey::Chainsaw)),
             _ => None,
         };
         if let Some((wp, msg)) = weapon_pickup {
@@ -357,7 +293,7 @@ pub fn touch_special_thing_net_with_toucher(
             body.bonuscount += 6;
             body.weapons.owned[wp] = true;
             let clips = if deathmatch != 0 { 5 } else { 2 };
-            let ammo_type = crate::weapons::WeaponState::weapon_ammo_type(wp);
+            let ammo_type = body.weapons.ammo_type_for(wp);
             if ammo_type < 4 {
                 let _ = body.weapons.give_ammo_scaled(ammo_type, clips, double_ammo);
             }
@@ -370,8 +306,10 @@ pub fn touch_special_thing_net_with_toucher(
     touch_special_thing_with_skill_toucher(
         mobj,
         body,
+        tables,
         toucher_z,
         toucher_height,
+        toucher_health,
         skill,
     )
 }
@@ -379,14 +317,35 @@ pub fn touch_special_thing_net_with_toucher(
 /// Vanilla `P_TouchSpecialThing` (`p_inter.c:350-505`) with explicit `skill` (`0=baby..4=nightmare`)
 /// for `sk_baby`/`sk_nightmare` double ammo and `MF_DROPPED` half-ammo rules.
 pub fn touch_special_thing_with_skill(mobj: &Mobj, body: &mut PlayerBody, skill: u8) -> bool {
-    touch_special_thing_with_skill_toucher(mobj, body, body.z, body.height, skill).0
+    let tables = GameTables::vanilla();
+    touch_special_thing_with_skill_tables(mobj, body, &tables, skill)
+}
+
+pub fn touch_special_thing_with_skill_tables(
+    mobj: &Mobj,
+    body: &mut PlayerBody,
+    tables: &GameTables,
+    skill: u8,
+) -> bool {
+    touch_special_thing_with_skill_toucher(
+        mobj,
+        body,
+        tables,
+        body.z,
+        body.height,
+        body.mobj_health,
+        skill,
+    )
+    .0
 }
 
 fn touch_special_thing_with_skill_toucher(
     mobj: &Mobj,
     body: &mut PlayerBody,
+    tables: &GameTables,
     toucher_z: Fixed,
     toucher_height: Fixed,
+    toucher_health: i32,
     skill: u8,
 ) -> (bool, Option<crate::sound::SfxId>) {
     let delta = mobj.z - toucher_z;
@@ -396,18 +355,19 @@ fn touch_special_thing_with_skill_toucher(
 
     // Vanilla `P_TouchSpecialThing` (`p_inter.c:361-364`):
     // Dead thing touching (can happen with a sliding player corpse).
-    if body.health <= 0 || body.player_state == crate::player::PlayerState::Dead {
+    if toucher_health <= 0 {
         return (false, None);
     }
 
     let dropped = (mobj.flags & MF_DROPPED) != 0;
     let double_ammo = skill == 0 || skill == 4;
 
+    let max_health = tables.misc.max_health;
     let give_body = |h: &mut i32, num: i32| -> bool {
-        if *h >= 100 {
+        if *h >= max_health {
             return false;
         }
-        *h = (*h + num).min(100);
+        *h = (*h + num).min(max_health);
         true
     };
     let give_armor = |ap: &mut i32, at: &mut i32, new_type: i32| -> bool {
@@ -420,108 +380,131 @@ fn touch_special_thing_with_skill_toucher(
         true
     };
 
-    let (picked, msg): (bool, Option<&'static str>) = match mobj.doomednum {
+    let (picked, msg): (bool, Option<MessageKey>) = match mobj.mobj_type {
         // Keys
-        5 => {
+        MobjType::MT_MISC4 => {
             body.cards[IT_BLUECARD] = true;
-            (true, Some("Picked up a blue keycard."))
+            (true, Some(MessageKey::BlueKeycard))
         }
-        6 => {
+        MobjType::MT_MISC6 => {
             body.cards[IT_YELLOWCARD] = true;
-            (true, Some("Picked up a yellow keycard."))
+            (true, Some(MessageKey::YellowKeycard))
         }
-        13 => {
+        MobjType::MT_MISC5 => {
             body.cards[IT_REDCARD] = true;
-            (true, Some("Picked up a red keycard."))
+            (true, Some(MessageKey::RedKeycard))
         }
-        40 => {
+        MobjType::MT_MISC9 => {
             body.cards[IT_BLUESKULL] = true;
-            (true, Some("Picked up a blue skull key."))
+            (true, Some(MessageKey::BlueSkullKey))
         }
-        39 => {
+        MobjType::MT_MISC7 => {
             body.cards[IT_YELLOWSKULL] = true;
-            (true, Some("Picked up a yellow skull key."))
+            (true, Some(MessageKey::YellowSkullKey))
         }
-        38 => {
+        MobjType::MT_MISC8 => {
             body.cards[IT_REDSKULL] = true;
-            (true, Some("Picked up a red skull key."))
+            (true, Some(MessageKey::RedSkullKey))
         }
         // Health & Armor (`p_inter.c`)
-        2011 => (give_body(&mut body.health, 10), Some("Picked up a stimpack.")),
-        2012 => {
+        MobjType::MT_MISC10 => {
+            let ok = give_body(&mut body.health, 10);
+            if ok {
+                body.mobj_health = body.health;
+            }
+            (ok, Some(MessageKey::Stimpack))
+        }
+        MobjType::MT_MISC11 => {
             let ok = give_body(&mut body.health, 25);
+            if ok {
+                body.mobj_health = body.health;
+            }
             // Vanilla `p_inter.c:482`: checks `player->health < 25` AFTER `P_GiveBody(25)`
             let m = if body.health < 25 {
-                "Picked up a medikit that you REALLY need!"
+                MessageKey::MedikitNeed
             } else {
-                "Picked up a medikit."
+                MessageKey::Medikit
             };
             (ok, Some(m))
         }
-        2014 => {
-            body.health = (body.health + 1).min(200);
-            (true, Some("Picked up a health bonus."))
+        MobjType::MT_MISC2 => {
+            body.health = (body.health + 1).min(tables.misc.max_health_bonus);
+            body.mobj_health = body.health;
+            (true, Some(MessageKey::HealthBonus))
         }
-        2015 => {
-            body.armorpoints = (body.armorpoints + 1).min(200);
+        MobjType::MT_MISC3 => {
+            body.armorpoints = (body.armorpoints + 1).min(tables.misc.max_armor);
             if body.armortype == 0 {
-                body.armortype = 1;
+                body.armortype = tables.misc.green_armor_class;
             }
-            (true, Some("Picked up an armor bonus."))
+            (true, Some(MessageKey::ArmorBonus))
         }
-        2018 => (
-            give_armor(&mut body.armorpoints, &mut body.armortype, 1),
-            Some("Picked up the armor."),
+        MobjType::MT_MISC0 => (
+            give_armor(
+                &mut body.armorpoints,
+                &mut body.armortype,
+                tables.misc.green_armor_class,
+            ),
+            Some(MessageKey::Armor),
         ),
-        2019 => (
-            give_armor(&mut body.armorpoints, &mut body.armortype, 2),
-            Some("Picked up the MegaArmor!"),
+        MobjType::MT_MISC1 => (
+            give_armor(
+                &mut body.armorpoints,
+                &mut body.armortype,
+                tables.misc.blue_armor_class,
+            ),
+            Some(MessageKey::MegaArmor),
         ),
-        2013 => {
-            body.health = (body.health + 100).min(200);
-            (true, Some("Supercharge!"))
+        MobjType::MT_MISC12 => {
+            body.health = (body.health + tables.misc.soul_health).min(tables.misc.max_soul);
+            body.mobj_health = body.health;
+            (true, Some(MessageKey::Supercharge))
         }
-        83 => {
-            body.health = 200;
-            body.armorpoints = 200;
-            body.armortype = 2;
-            (true, Some("MegaSphere!"))
+        MobjType::MT_MEGA => {
+            body.health = tables.misc.mega_health;
+            body.mobj_health = body.health;
+            let _ = give_armor(
+                &mut body.armorpoints,
+                &mut body.armortype,
+                tables.misc.blue_armor_class,
+            );
+            (true, Some(MessageKey::MegaSphere))
         }
         // Ammo
-        2007 => (
+        MobjType::MT_CLIP => (
             body.weapons
                 .give_ammo_scaled(AM_CLIP, if dropped { 0 } else { 1 }, double_ammo),
-            Some("Picked up a clip."),
+            Some(MessageKey::Clip),
         ),
-        2048 => (
+        MobjType::MT_MISC17 => (
             body.weapons.give_ammo_scaled(AM_CLIP, 5, double_ammo),
-            Some("Picked up a box of bullets."),
+            Some(MessageKey::BulletBox),
         ),
-        2010 => (
+        MobjType::MT_MISC18 => (
             body.weapons.give_ammo_scaled(AM_MISL, 1, double_ammo),
-            Some("Picked up a rocket."),
+            Some(MessageKey::Rocket),
         ),
-        2046 => (
+        MobjType::MT_MISC19 => (
             body.weapons.give_ammo_scaled(AM_MISL, 5, double_ammo),
-            Some("Picked up a box of rockets."),
+            Some(MessageKey::RocketBox),
         ),
-        2047 => (
+        MobjType::MT_MISC20 => (
             body.weapons.give_ammo_scaled(AM_CELL, 1, double_ammo),
-            Some("Picked up an energy cell."),
+            Some(MessageKey::EnergyCell),
         ),
-        17 => (
+        MobjType::MT_MISC21 => (
             body.weapons.give_ammo_scaled(AM_CELL, 5, double_ammo),
-            Some("Picked up an energy cell pack."),
+            Some(MessageKey::EnergyCellPack),
         ),
-        2008 => (
+        MobjType::MT_MISC22 => (
             body.weapons.give_ammo_scaled(AM_SHELL, 1, double_ammo),
-            Some("Picked up 4 shotgun shells."),
+            Some(MessageKey::ShotgunShells),
         ),
-        2049 => (
+        MobjType::MT_MISC23 => (
             body.weapons.give_ammo_scaled(AM_SHELL, 5, double_ammo),
-            Some("Picked up a box of shotgun shells."),
+            Some(MessageKey::ShotgunShellBox),
         ),
-        8 => {
+        MobjType::MT_MISC24 => {
             if !body.weapons.backpack {
                 for m in &mut body.weapons.max_ammo {
                     *m *= 2;
@@ -531,68 +514,71 @@ fn touch_special_thing_with_skill_toucher(
             for a in 0..4 {
                 body.weapons.give_ammo_scaled(a, 1, double_ammo);
             }
-            (true, Some("Picked up a backpack full of ammo!"))
+            (true, Some(MessageKey::Backpack))
         }
         // Powerups (`p_inter.c:302-322`, `doomdef.h`: INVULNTICS/INVISTICS/IRONTICS/INFRATICS)
-        2022 => {
+        MobjType::MT_INV => {
             body.invulnerability_tics = 30 * 35;
-            (true, Some("Invulnerability!"))
+            (true, Some(MessageKey::Invulnerability))
         }
-        2023 => {
-            let _ = give_body(&mut body.health, 100);
+        MobjType::MT_MISC13 => {
+            let ok = give_body(&mut body.health, 100);
+            if ok {
+                body.mobj_health = body.health;
+            }
             body.strength_tics = 1;
             if body.weapons.ready_weapon != WP_FIST {
                 body.weapons.pending_weapon = WP_FIST;
             }
-            (true, Some("Berserk!"))
+            (true, Some(MessageKey::Berserk))
         }
-        2024 => {
+        MobjType::MT_INS => {
             body.invisibility_tics = 60 * 35;
-            (true, Some("Partial Invisibility"))
+            (true, Some(MessageKey::Invisibility))
         }
-        2025 => {
+        MobjType::MT_MISC14 => {
             body.ironfeet_tics = 60 * 35;
-            (true, Some("Radiation Shielding Suit"))
+            (true, Some(MessageKey::RadiationSuit))
         }
-        2045 => {
+        MobjType::MT_MISC16 => {
             body.infrared_tics = 120 * 35;
-            (true, Some("Light Amplification Visor"))
+            (true, Some(MessageKey::LightAmpVisor))
         }
         // Weapons
-        2001 => (
+        MobjType::MT_SHOTGUN => (
             body.weapons.give_weapon_dropped(WP_SHOTGUN, dropped, double_ammo),
-            Some("You got the shotgun!"),
+            Some(MessageKey::Shotgun),
         ),
-        82 => (
+        MobjType::MT_SUPERSHOTGUN => (
             body.weapons.give_weapon_dropped(WP_SUPERSHOTGUN, dropped, double_ammo),
-            Some("You got the super shotgun!"),
+            Some(MessageKey::SuperShotgun),
         ),
-        2002 => (
+        MobjType::MT_CHAINGUN => (
             body.weapons.give_weapon_dropped(WP_CHAINGUN, dropped, double_ammo),
-            Some("You got the chaingun!"),
+            Some(MessageKey::Chaingun),
         ),
-        2003 => (
+        MobjType::MT_MISC27 => (
             body.weapons.give_weapon_dropped(WP_MISSILE, dropped, double_ammo),
-            Some("You got the rocket launcher!"),
+            Some(MessageKey::RocketLauncher),
         ),
-        2004 => (
+        MobjType::MT_MISC28 => (
             body.weapons.give_weapon_dropped(WP_PLASMA, dropped, double_ammo),
-            Some("You got the plasma gun!"),
+            Some(MessageKey::PlasmaGun),
         ),
-        2006 => (
+        MobjType::MT_MISC25 => (
             body.weapons.give_weapon_dropped(WP_BFG, dropped, double_ammo),
-            Some("You got the BFG9000!  Oh, yes."),
+            Some(MessageKey::Bfg9000),
         ),
-        2005 => (
+        MobjType::MT_MISC26 => (
             body.weapons.give_weapon_dropped(WP_CHAINSAW, dropped, double_ammo),
-            Some("A chainsaw!  Find some meat!"),
+            Some(MessageKey::Chainsaw),
         ),
         // Computer area map (`2026`) and any other special pickup
-        2026 => {
+        MobjType::MT_MISC15 => {
             if body.allmap_tics == 0 {
                 body.allmap_tics = 1;
             }
-            (true, Some("Computer Area Map"))
+            (true, Some(MessageKey::ComputerMap))
         }
         _ => (true, None),
     };
@@ -604,9 +590,22 @@ fn touch_special_thing_with_skill_toucher(
         if let Some(m) = msg {
             body.message = Some(m);
         }
-        let sfx = match mobj.doomednum {
-            2001 | 82 | 2002 | 2003 | 2004 | 2005 | 2006 => crate::sound::SfxId::Wpnup,
-            2013 | 83 | 2022 | 2023 | 2024 | 2025 | 2026 | 2045 => crate::sound::SfxId::Getpow,
+        let sfx = match mobj.mobj_type {
+            MobjType::MT_SHOTGUN
+            | MobjType::MT_SUPERSHOTGUN
+            | MobjType::MT_CHAINGUN
+            | MobjType::MT_MISC27
+            | MobjType::MT_MISC28
+            | MobjType::MT_MISC25
+            | MobjType::MT_MISC26 => crate::sound::SfxId::Wpnup,
+            MobjType::MT_MISC12
+            | MobjType::MT_MEGA
+            | MobjType::MT_INV
+            | MobjType::MT_MISC13
+            | MobjType::MT_INS
+            | MobjType::MT_MISC14
+            | MobjType::MT_MISC15
+            | MobjType::MT_MISC16 => crate::sound::SfxId::Getpow,
             _ => crate::sound::SfxId::Itemup,
         };
         body.bonuscount += 6; // Vanilla `BONUSADD` (`p_inter.c:498`)

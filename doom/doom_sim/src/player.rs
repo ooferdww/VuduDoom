@@ -2,6 +2,8 @@ use crate::collision::{slide_move, try_move};
 use crate::demo::TicCmd;
 use crate::doors::use_lines;
 use crate::fixed::{Fixed, FRACUNIT};
+use crate::game_tables::GameTables;
+use crate::info::{MobjType, StateNum};
 use crate::level::Level;
 use crate::mobj::run_thinkers;
 use crate::rng::DoomRng;
@@ -28,6 +30,213 @@ impl Default for NetGameConfig {
             deathmatch: 0,
             playeringame: [true, false, false, false],
             consoleplayer: 0,
+        }
+    }
+}
+
+/// Stable sim-side HUD message identifiers. `PlayerBody::message` stores these
+/// keys instead of rendered text so a DeH/BEX patch can change the visible
+/// string without changing native-save wire IDs or simulation state.
+///
+/// The order is the native-save `NATIVE_MESSAGES` whitelist order. Do not
+/// reorder or remove variants; append only if a new save message is ever
+/// introduced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u16)]
+pub enum MessageKey {
+    BlueKeycard = 0,
+    YellowKeycard,
+    RedKeycard,
+    BlueSkullKey,
+    YellowSkullKey,
+    RedSkullKey,
+    Shotgun,
+    SuperShotgun,
+    Chaingun,
+    RocketLauncher,
+    PlasmaGun,
+    Bfg9000,
+    Chainsaw,
+    Stimpack,
+    MedikitNeed,
+    Medikit,
+    HealthBonus,
+    ArmorBonus,
+    Armor,
+    MegaArmor,
+    Supercharge,
+    MegaSphere,
+    Clip,
+    BulletBox,
+    Rocket,
+    RocketBox,
+    EnergyCell,
+    EnergyCellPack,
+    ShotgunShells,
+    ShotgunShellBox,
+    Backpack,
+    Invulnerability,
+    Berserk,
+    Invisibility,
+    RadiationSuit,
+    LightAmpVisor,
+    ComputerMap,
+    BlueDoor,
+    YellowDoor,
+    RedDoor,
+    BlueObject,
+    RedObject,
+    YellowObject,
+    CheatMusic,
+    CheatNoMusic,
+    CheatGodOn,
+    CheatGodOff,
+    CheatAmmoNoKey,
+    CheatAmmoKeys,
+    CheatNoClipOn,
+    CheatNoClipOff,
+    CheatBehold,
+    CheatBeholdX,
+    CheatChoppers,
+    CheatClev,
+}
+
+impl MessageKey {
+    /// Number of natively save-whitelisted message keys.
+    pub const COUNT: u16 = 55;
+
+    pub fn from_wire(id: u16) -> Option<Self> {
+        if id >= Self::COUNT {
+            return None;
+        }
+        // SAFETY: `MessageKey` is a fieldless `repr(u16)` enum with contiguous
+        // discriminants 0..Self::COUNT, checked above.
+        Some(unsafe { std::mem::transmute::<u16, Self>(id) })
+    }
+
+    pub fn wire_id(self) -> u16 {
+        self as u16
+    }
+
+    /// BEX/DeH `[STRINGS]` lookup key (`d_englsh.h` / `d_deh.c`).
+    pub fn deh_key(self) -> &'static str {
+        match self {
+            Self::BlueKeycard => "GOTBLUECARD",
+            Self::YellowKeycard => "GOTYELWCARD",
+            Self::RedKeycard => "GOTREDCARD",
+            Self::BlueSkullKey => "GOTBLUESKUL",
+            Self::YellowSkullKey => "GOTYELWSKUL",
+            Self::RedSkullKey => "GOTREDSKULL",
+            Self::Shotgun => "GOTSHOTGUN",
+            Self::SuperShotgun => "GOTSHOTGUN2",
+            Self::Chaingun => "GOTCHAINGUN",
+            Self::RocketLauncher => "GOTLAUNCHER",
+            Self::PlasmaGun => "GOTPLASMA",
+            Self::Bfg9000 => "GOTBFG9000",
+            Self::Chainsaw => "GOTCHAINSAW",
+            Self::Stimpack => "GOTSTIM",
+            Self::MedikitNeed => "GOTMEDINEED",
+            Self::Medikit => "GOTMEDIKIT",
+            Self::HealthBonus => "GOTHTHBONUS",
+            Self::ArmorBonus => "GOTARMBONUS",
+            Self::Armor => "GOTARMOR",
+            Self::MegaArmor => "GOTMEGA",
+            Self::Supercharge => "GOTSUPER",
+            Self::MegaSphere => "GOTMSPHERE",
+            Self::Clip => "GOTCLIP",
+            Self::BulletBox => "GOTCLIPBOX",
+            Self::Rocket => "GOTROCKET",
+            Self::RocketBox => "GOTROCKBOX",
+            Self::EnergyCell => "GOTCELL",
+            Self::EnergyCellPack => "GOTCELLBOX",
+            Self::ShotgunShells => "GOTSHELLS",
+            Self::ShotgunShellBox => "GOTSHELLBOX",
+            Self::Backpack => "GOTBACKPACK",
+            Self::Invulnerability => "GOTINVUL",
+            Self::Berserk => "GOTBERSERK",
+            Self::Invisibility => "GOTINVIS",
+            Self::RadiationSuit => "GOTSUIT",
+            Self::LightAmpVisor => "GOTVISOR",
+            Self::ComputerMap => "GOTMAP",
+            Self::BlueDoor => "PD_BLUEK",
+            Self::YellowDoor => "PD_YELLOWK",
+            Self::RedDoor => "PD_REDK",
+            Self::BlueObject => "PD_BLUEO",
+            Self::RedObject => "PD_REDO",
+            Self::YellowObject => "PD_YELLOWO",
+            Self::CheatMusic => "STSTR_MUS",
+            Self::CheatNoMusic => "STSTR_NOMUS",
+            Self::CheatGodOn => "STSTR_DQDON",
+            Self::CheatGodOff => "STSTR_DQDOFF",
+            Self::CheatAmmoNoKey => "STSTR_FAADDED",
+            Self::CheatAmmoKeys => "STSTR_KFAADDED",
+            Self::CheatNoClipOn => "STSTR_NCON",
+            Self::CheatNoClipOff => "STSTR_NCOFF",
+            Self::CheatBehold => "STSTR_BEHOLD",
+            Self::CheatBeholdX => "STSTR_BEHOLDX",
+            Self::CheatChoppers => "STSTR_CHOPPERS",
+            Self::CheatClev => "STSTR_CLEV",
+        }
+    }
+
+    /// Vanilla English text for this message key.
+    pub fn default_text(self) -> &'static str {
+        match self {
+            Self::BlueKeycard => "Picked up a blue keycard.",
+            Self::YellowKeycard => "Picked up a yellow keycard.",
+            Self::RedKeycard => "Picked up a red keycard.",
+            Self::BlueSkullKey => "Picked up a blue skull key.",
+            Self::YellowSkullKey => "Picked up a yellow skull key.",
+            Self::RedSkullKey => "Picked up a red skull key.",
+            Self::Shotgun => "You got the shotgun!",
+            Self::SuperShotgun => "You got the super shotgun!",
+            Self::Chaingun => "You got the chaingun!",
+            Self::RocketLauncher => "You got the rocket launcher!",
+            Self::PlasmaGun => "You got the plasma gun!",
+            Self::Bfg9000 => "You got the BFG9000!  Oh, yes.",
+            Self::Chainsaw => "A chainsaw!  Find some meat!",
+            Self::Stimpack => "Picked up a stimpack.",
+            Self::MedikitNeed => "Picked up a medikit that you REALLY need!",
+            Self::Medikit => "Picked up a medikit.",
+            Self::HealthBonus => "Picked up a health bonus.",
+            Self::ArmorBonus => "Picked up an armor bonus.",
+            Self::Armor => "Picked up the armor.",
+            Self::MegaArmor => "Picked up the MegaArmor!",
+            Self::Supercharge => "Supercharge!",
+            Self::MegaSphere => "MegaSphere!",
+            Self::Clip => "Picked up a clip.",
+            Self::BulletBox => "Picked up a box of bullets.",
+            Self::Rocket => "Picked up a rocket.",
+            Self::RocketBox => "Picked up a box of rockets.",
+            Self::EnergyCell => "Picked up an energy cell.",
+            Self::EnergyCellPack => "Picked up an energy cell pack.",
+            Self::ShotgunShells => "Picked up 4 shotgun shells.",
+            Self::ShotgunShellBox => "Picked up a box of shotgun shells.",
+            Self::Backpack => "Picked up a backpack full of ammo!",
+            Self::Invulnerability => "Invulnerability!",
+            Self::Berserk => "Berserk!",
+            Self::Invisibility => "Partial Invisibility",
+            Self::RadiationSuit => "Radiation Shielding Suit",
+            Self::LightAmpVisor => "Light Amplification Visor",
+            Self::ComputerMap => "Computer Area Map",
+            Self::BlueDoor => "You need a blue key to open this door",
+            Self::YellowDoor => "You need a yellow key to open this door",
+            Self::RedDoor => "You need a red key to open this door",
+            Self::BlueObject => "You need a blue key to activate this object",
+            Self::RedObject => "You need a red key to activate this object",
+            Self::YellowObject => "You need a yellow key to activate this object",
+            Self::CheatMusic => "Music Change",
+            Self::CheatNoMusic => "IMPOSSIBLE SELECTION",
+            Self::CheatGodOn => "Degreelessness Mode On",
+            Self::CheatGodOff => "Degreelessness Mode Off",
+            Self::CheatAmmoNoKey => "Ammo (no keys) Added",
+            Self::CheatAmmoKeys => "Very Happy Ammo Added",
+            Self::CheatNoClipOn => "No Clipping Mode ON",
+            Self::CheatNoClipOff => "No Clipping Mode OFF",
+            Self::CheatBehold => "inVuln, Str, Inviso, Rad, Allmap, or Lite-amp",
+            Self::CheatBeholdX => "Power-up Toggled",
+            Self::CheatChoppers => "... doesn't suck - GM",
+            Self::CheatClev => "Changing Level...",
         }
     }
 }
@@ -82,7 +291,13 @@ pub struct PlayerBody {
     pub infrared_tics: i32,
     pub damagecount: i32,
     pub bonuscount: i32,
+    /// Vanilla `player_t.health`: HUD/telemetry health, clamped at 0.
+    /// Mirrors `mobj_health` on pickups, but voodoo-doll damage can lower it
+    /// independently (`doom_og/p_inter.c:870-872`).
     pub health: i32,
+    /// Vanilla `player->mo->health`: actual `MT_PLAYER` mobj health used for
+    /// `P_DamageMobj` kill checks and `MF_SHOOTABLE`/solid state.
+    pub mobj_health: i32,
     pub armorpoints: i32,
     pub armortype: i32,
     pub player_state: PlayerState,
@@ -98,12 +313,16 @@ pub struct PlayerBody {
     pub attacker_pos: Option<(Fixed, Fixed)>,
     pub attacker: Option<crate::things::TargetRef>,
     pub just_attacked: bool,
-    pub message: Option<&'static str>,
+    pub message: Option<MessageKey>,
     /// Countdown from `S_PLAY_PAIN` (4 tics) until `A_Pain` plays `sfx_plpain`
     /// (`chocolate-doom/info.c:284-285`). 0 means no pain sound pending.
     pub pain_sound_tics: i32,
     pub death_sound_tics: i32,
     pub pending_death_sfx: Option<crate::sound::SfxId>,
+    /// Vanilla `player->mo->state` (`states[]` index).
+    pub state: StateNum,
+    /// Vanilla `player->mo->tics`: remaining tics in `state` (`-1` = static).
+    pub tics: i32,
     pub item_count: u32,
     pub secret_count: u32,
     pub kill_count: u32,
@@ -138,6 +357,22 @@ pub fn switch_active(level: &mut crate::level::Level, body: &mut PlayerBody, i: 
 
 impl PlayerBody {
     pub fn spawn(x: Fixed, y: Fixed, floorz: Fixed, ceilingz: Fixed, angle: u32) -> Self {
+        let tables = GameTables::vanilla();
+        Self::spawn_with_tables(&tables, x, y, floorz, ceilingz, angle)
+    }
+
+    pub fn spawn_with_tables(
+        tables: &GameTables,
+        x: Fixed,
+        y: Fixed,
+        floorz: Fixed,
+        ceilingz: Fixed,
+        angle: u32,
+    ) -> Self {
+        // Vanilla `P_SpawnMobj` (`p_mobj.c:509-514`) initializes the player mobj
+        // from `mobjinfo[MT_PLAYER].spawnstate` without running its action.
+        let spawnstate = tables.mobjinfo[MobjType::MT_PLAYER as usize].spawnstate;
+        let spawn_tics = tables.states[spawnstate as usize].tics;
         Self {
             x,
             y,
@@ -165,7 +400,8 @@ impl PlayerBody {
             infrared_tics: 0,
             damagecount: 0,
             bonuscount: 0,
-            health: 100,
+            health: tables.misc.initial_health,
+            mobj_health: tables.misc.initial_health,
             armorpoints: 0,
             armortype: 0,
             player_state: PlayerState::Live,
@@ -182,13 +418,15 @@ impl PlayerBody {
             pain_sound_tics: 0,
             death_sound_tics: 0,
             pending_death_sfx: None,
+            state: spawnstate,
+            tics: spawn_tics,
             item_count: 0,
             secret_count: 0,
             kill_count: 0,
             player_index: 0,
             frags: [0; MAXPLAYERS],
             thing_idx: None,
-            weapons: WeaponState::new_game(),
+            weapons: WeaponState::new_game_with_tables(tables),
         }
     }
 
@@ -197,9 +435,17 @@ impl PlayerBody {
         self.damage_player_from(damage, None);
     }
 
+    /// Vanilla player-mobj `MF_SHOOTABLE`/solid state. `player_state` is not
+    /// used here because killing a voodoo-doll `target->player` leaves the main
+    /// `player->mo` mobj alive in Vanilla (`p_inter.c:699-717`).
+    #[inline]
+    pub fn mobj_alive(&self) -> bool {
+        self.mobj_health > 0
+    }
+
     /// Vanilla `P_DamageMobj` with optional external attacker coordinates for status bar face turning.
     pub fn damage_player_from(&mut self, mut damage: i32, attacker_pos: Option<(Fixed, Fixed)>) {
-        if damage <= 0 || self.player_state == PlayerState::Dead || self.health <= 0 {
+        if damage <= 0 || self.mobj_health <= 0 {
             return;
         }
         if crate::cheats::player_immune_to_damage(self, damage) {
@@ -218,8 +464,12 @@ impl PlayerBody {
             self.armorpoints -= saved;
             damage -= saved;
         }
-        let raw_health = self.health - damage;
-        self.health = raw_health.max(0);
+        // `p_inter.c:870-872`: player->health clamps at 0, while
+        // `target->health` (`mobj_health`) retains the raw value for death
+        // state/sound selection.
+        self.health = (self.health - damage).max(0);
+        let raw_health = self.mobj_health - damage;
+        self.mobj_health = raw_health;
         self.damagecount = (self.damagecount + damage).min(100);
         self.attacker_pos = attacker_pos;
         self.reactiontime = 0;
@@ -227,8 +477,24 @@ impl PlayerBody {
             self.player_state = PlayerState::Dead;
             self.height = Fixed(self.height.0 >> 2);
             self.bob = Fixed::ZERO;
-            self.weapons.ps_state = crate::weapons::PspriteState::Down;
+            self.weapons.ps_state =
+                self.weapons.downstate[self.weapons.ready_weapon.min(8)];
             self.weapons.ps_tics = 1;
+            // Vanilla `P_KillMobj` (`p_inter.c:719-725`) enters deathstate or
+            // xdeathstate. This direct-damage helper has no level/rng; the
+            // regular simulation path uses `inter::kill_mobj` so DeH tables
+            // and the death-tic random roll are applied there.
+            let tables = GameTables::vanilla();
+            let info = tables.mobjinfo[MobjType::MT_PLAYER as usize];
+            let death_state = if raw_health < -info.spawnhealth
+                && info.xdeathstate != StateNum::S_NULL
+            {
+                info.xdeathstate
+            } else {
+                info.deathstate
+            };
+            self.state = death_state;
+            self.tics = tables.states[death_state as usize].tics;
             let (death_sfx, delay_tics) = if raw_health < -100 {
                 (crate::sound::SfxId::Slop, 5) // `S_PLAY_XDIE1` (5 tics) -> `A_XScream`
             } else if raw_health < -50 {
@@ -239,9 +505,12 @@ impl PlayerBody {
             self.pending_death_sfx = Some(death_sfx);
             self.death_sound_tics = delay_tics;
             self.pain_sound_tics = 0;
-        } else if self.health > 0 {
-            // Vanilla `P_DamageMobj` (`p_inter.c:907-912`) sets `S_PLAY_PAIN`
-            // (4 tics); `A_Pain` then starts `sfx_plpain` on `player->mo`.
+        } else if self.mobj_health > 0 {
+            // Vanilla `P_DamageMobj` (`p_inter.c:894-900`) enters painstate.
+            let tables = GameTables::vanilla();
+            let painstate = tables.mobjinfo[MobjType::MT_PLAYER as usize].painstate;
+            self.state = painstate;
+            self.tics = tables.states[painstate as usize].tics;
             self.pain_sound_tics = 4;
         }
     }
@@ -267,12 +536,17 @@ impl PlayerBody {
     /// Vanilla `G_PlayerReborn` (`g_game.c:800-833`): reset player inventory/health/weapons
     /// while preserving `frags`, `kill_count`, `item_count`, `secret_count`, and `player_index`.
     pub fn reborn(&mut self) {
+        let tables = GameTables::vanilla();
+        self.reborn_with_tables(&tables);
+    }
+
+    pub fn reborn_with_tables(&mut self, tables: &GameTables) {
         let frags = self.frags;
         let kill_count = self.kill_count;
         let item_count = self.item_count;
         let secret_count = self.secret_count;
         let player_index = self.player_index;
-        *self = Self::spawn(Fixed::ZERO, Fixed::ZERO, Fixed::ZERO, Fixed::ZERO, 0);
+        *self = Self::spawn_with_tables(tables, Fixed::ZERO, Fixed::ZERO, Fixed::ZERO, Fixed::ZERO, 0);
         self.frags = frags;
         self.kill_count = kill_count;
         self.item_count = item_count;
@@ -568,17 +842,9 @@ impl PlayerBody {
                 self.viewz = max_viewz;
             }
 
-            // Vanilla `S_PLAY_DIE1` (10 tics) / `S_PLAY_XDIE1` (5 tics) -> `A_PlayerScream` / `A_XScream`
-            if let Some(sfx) = self.pending_death_sfx {
-                if self.death_sound_tics <= 1 {
-                    // Vanilla `A_PlayerScream` / `A_XScream` on `player->mo`.
-                    level.emit_sound(sfx, crate::sound::SoundOrigin::Player);
-                    self.pending_death_sfx = None;
-                    self.death_sound_tics = 0;
-                } else {
-                    self.death_sound_tics -= 1;
-                }
-            }
+            // Vanilla `S_PLAY_DIE1`/`S_PLAY_XDIE1` -> `A_PlayerScream` /
+            // `A_XScream` sounds are dispatched by the player mobj state
+            // machine in `mobj::run_thinkers` (using active DeH state tables).
 
             // Vanilla `P_DeathThink` (`p_user.c:200-224`): turn toward killer and fade damage flash.
             const ANG5: u32 = crate::tables::ANG90 / 18;
@@ -837,12 +1103,6 @@ pub fn tick_players(
         dead[i] = d;
     }
     switch_active(level, body, console);
-    if rng.trace_sim {
-        for i in 0..MAXPLAYERS {
-            let pb = pbody(level, body, i);
-            eprintln!("[PLAYERS] p{} in={} x={} y={} hp={} mom=({},{})", i, level.playeringame[i], pb.x.0 >> 16, pb.y.0 >> 16, pb.health, pb.momx.0, pb.momy.0);
-        }
-    }
     run_thinkers(level, body, &eff, rng);
     tick_buttons(level);
     tick_missiles(level, body, rng);

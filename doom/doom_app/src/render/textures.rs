@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use doom_sim::game_tables::GameTables;
 use doom_wad::stack::WadStack;
 
 /// Column-major 8-bit palettized wall texture (`columns[x * height + y]`).
@@ -132,7 +133,7 @@ pub struct TextureAtlas {
     sprites: HashMap<(usize, u8), SpriteFrame>,
 }
 
-fn normalize_name(raw: &[u8]) -> [u8; 8] {
+pub(crate) fn normalize_name(raw: &[u8]) -> [u8; 8] {
     let mut out = [0u8; 8];
     for (i, &b) in raw.iter().take(8).enumerate() {
         if b == 0 {
@@ -457,7 +458,7 @@ fn parse_texture_lump(
 }
 
 impl TextureAtlas {
-    pub fn load(stack: &WadStack) -> Self {
+    pub fn load_with_tables(stack: &WadStack, tables: &GameTables) -> Self {
         let mut pnames = Vec::new();
         if let Some(raw) = stack.lump_data_by_name("PNAMES") {
             if raw.len() >= 4 {
@@ -576,12 +577,24 @@ impl TextureAtlas {
             .map(|b| b.to_vec())
             .unwrap_or_else(|| (0..=255u8).collect());
 
+        // Resolve a vanilla sprite prefix through the active `GameTables`
+        // sprite-name table so `[SPRITES]`/`Text` renames affect psprite and
+        // FX lump lookups (which are not keyed by a `SpriteNum`).
+        let resolved_sprite = |logical: [u8; 4]| -> [u8; 4] {
+            doom_sim::info::SPRNAMES
+                .iter()
+                .position(|&name| name == logical)
+                .and_then(|idx| tables.sprnames.get(idx).copied())
+                .unwrap_or(logical)
+        };
+
         const PSPRITE_PREFIXES: [[u8; 4]; 15] = [
             *b"PUNG", *b"PISG", *b"PISF", *b"SHTG", *b"SHTF", *b"SHT2", *b"CHGG", *b"CHGF",
             *b"MISG", *b"MISF", *b"SAWG", *b"PLSG", *b"PLSF", *b"BFGG", *b"BFGF",
         ];
         let mut psprite_patches = HashMap::new();
-        for prefix in PSPRITE_PREFIXES {
+        for logical in PSPRITE_PREFIXES {
+            let prefix = resolved_sprite(logical);
             let pstr = std::str::from_utf8(&prefix).unwrap_or("");
             for frame in 0u8..10 {
                 let letter = (b'A' + frame) as char;
@@ -594,7 +607,9 @@ impl TextureAtlas {
 
         let mut fx_sprites = HashMap::new();
         // Bullet puffs (`PUFFA0..PUFFD0`), plasma (`PLSSA..B`, `PLSEA..E`), BFG (`BFS1A..B`, `BFE1A..F`),
-        // and rocket explosion (`MISLB0..MISLD0`).
+        // and rocket explosion (`MISLB0..MISLD0`). Keyed by the vanilla logical
+        // prefix used by the sim/app sprite selectors, loaded from the current
+        // renamed lump prefix.
         const FX_TABLE: &[([u8; 4], u8)] = &[
             (*b"PUFF", 4),
             (*b"MISL", 4),
@@ -605,7 +620,8 @@ impl TextureAtlas {
             (*b"TFOG", 10),
             (*b"IFOG", 5),
         ];
-        for &(prefix, frames) in FX_TABLE {
+        for &(logical, frames) in FX_TABLE {
+            let prefix = resolved_sprite(logical);
             let pstr = std::str::from_utf8(&prefix).unwrap_or("");
             for f in 0..frames {
                 let letter = (b'A' + f) as char;
@@ -614,7 +630,7 @@ impl TextureAtlas {
                     .or_else(|| stack.lump_data_by_name(&format!("{}{}5", pstr, letter)))
                     .or_else(|| stack.lump_data_by_name(&format!("{}{}1", pstr, letter)));
                 if let Some(b) = bytes {
-                    fx_sprites.insert((prefix, f), StoredPatch::new(b.to_vec()));
+                    fx_sprites.insert((logical, f), StoredPatch::new(b.to_vec()));
                 }
             }
         }
@@ -623,8 +639,14 @@ impl TextureAtlas {
         // load all 8-way sprite rotation lumps (including mirrored pairs like `TROOA2A8`
         // and Arch-Vile `[`, `\`, `]` frames). Later WADs override earlier ones.
         let mut spr_prefix_map: HashMap<[u8; 4], usize> = HashMap::new();
-        for (idx, &prefix) in doom_sim::info::SPRNAMES.iter().enumerate() {
-            spr_prefix_map.insert(prefix, idx);
+        for (idx, &prefix) in tables.sprnames.iter().enumerate() {
+            let upper = [
+                prefix[0].to_ascii_uppercase(),
+                prefix[1].to_ascii_uppercase(),
+                prefix[2].to_ascii_uppercase(),
+                prefix[3].to_ascii_uppercase(),
+            ];
+            spr_prefix_map.insert(upper, idx);
         }
         let mut sprite_lumps: Vec<StoredPatch> = Vec::new();
         let mut sprites: HashMap<(usize, u8), SpriteFrame> = HashMap::new();
@@ -810,19 +832,27 @@ impl TextureAtlas {
     }
 
     /// Vanilla `flattranslation[pic]` (`P_UpdateSpecials` in `doom_og/p_spec.c:1100-1110`).
-    pub fn get_flat_animated(&self, raw_name: &[u8; 8], level_time: i32) -> Option<&[u8; 4096]> {
+    /// Returns the resolved, normalized flat name too so render-side caches
+    /// (mip chains) key on the actual animated frame rather than the base flat.
+    pub fn get_flat_animated(
+        &self,
+        raw_name: &[u8; 8],
+        level_time: i32,
+    ) -> Option<([u8; 8], &[u8; 4096])> {
         let key = normalize_name(raw_name);
         if let Some(&idx) = self.flat_index.get(&key) {
             if let Some(anim_idx) = self.flat_anim.get(idx).copied().flatten() {
                 let anim = &self.anims[anim_idx];
                 let step = (level_time.max(0) as usize) / anim.speed;
                 let pic = anim.basepic + ((step + idx) % anim.numpics);
-                if let Some(anim_name) = self.flat_names.get(pic) {
-                    return self.flats.get(anim_name);
+                if let Some(&anim_name) = self.flat_names.get(pic) {
+                    if let Some(flat) = self.flats.get(&anim_name) {
+                        return Some((anim_name, flat));
+                    }
                 }
             }
         }
-        self.flats.get(&key)
+        self.flats.get(&key).map(|flat| (key, flat))
     }
 
     pub fn get_or_load_flat(&mut self, stack: &WadStack, raw_name: &[u8; 8]) -> Option<&[u8; 4096]> {

@@ -1,0 +1,10 @@
+# BEX sprite/sound/music name-renaming regression patch.
+
+[SPRITES]
+TROO = POSS
+
+[SOUNDS]
+pistol = shotgun
+
+[MUSIC]
+e1m1 = e1m2

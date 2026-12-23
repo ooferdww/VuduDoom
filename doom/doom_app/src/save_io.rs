@@ -7,6 +7,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 
 use doom_sim::compat::CompatFlags;
+use doom_sim::game_tables::GameTables;
 use doom_sim::intermission::GameMode;
 use doom_sim::level::Level;
 use doom_sim::player::{NetGameConfig, PlayerBody};
@@ -33,7 +34,8 @@ pub struct LoadedGame {
 ///
 /// `silent` marks extension-level refusals (bad magic/version/CRC/extension
 /// validation against the current WAD/map/compat), which are refused without a
-/// user-visible error message; core I/O/header/map errors are shown.
+/// user-visible error message; core I/O/header/map errors are shown. DeH/BEX
+/// identity mismatches (`native.session.deh`) are explicitly user-visible.
 #[derive(Debug, Clone)]
 pub struct LoadFailure {
     pub silent: bool,
@@ -50,9 +52,12 @@ impl LoadFailure {
 
     fn from_save_error(e: SaveError) -> Self {
         // Native-extension parsing/validation contexts are all prefixed
-        // `native.`; core/header/apply errors are user-visible.
+        // `native.`; core/header/apply errors are user-visible. DeH identity
+        // mismatches are the one extension error the player must see so they
+        // can load the matching patch stack.
+        let silent = e.context.starts_with("native.") && e.context != "native.session.deh";
         Self {
-            silent: e.context.starts_with("native."),
+            silent,
             message: e.to_string(),
         }
     }
@@ -326,11 +331,43 @@ fn validate_header_map(
 /// Live game state is not touched here; the caller swaps the returned
 /// `LoadedGame` into the app only after this returns `Ok`. Any error discards
 /// staging state and leaves the caller's live state and RNG untouched.
+#[cfg(test)]
 pub fn load_slot(
     stack: &WadStack,
     mode: GameMode,
     slot: u8,
     compat: CompatFlags,
+    raw_nomonsters: bool,
+    raw_fast: bool,
+    raw_respawn: bool,
+) -> Result<LoadedGame, LoadFailure> {
+    let vanilla = GameTables::vanilla();
+    load_slot_with_tables(
+        stack,
+        mode,
+        slot,
+        compat,
+        &vanilla,
+        raw_nomonsters,
+        raw_fast,
+        raw_respawn,
+    )
+}
+
+/// Transactional slot load using the active (possibly DeH/BEX-patched) game
+/// tables for the staging level and body.
+///
+/// Native v2 saves validate the stored DeH active/fingerprint identity against
+/// `game_tables`; a mismatch is refused as a visible `native.session.deh`
+/// failure. Legacy v1 saves decode as vanilla (`false`, `0`), so they load with
+/// no DeH active and are visibly refused when DeH is active. Core-only Vanilla
+/// saves carry no identity and require a matching external DeH stack.
+pub fn load_slot_with_tables(
+    stack: &WadStack,
+    mode: GameMode,
+    slot: u8,
+    compat: CompatFlags,
+    game_tables: &GameTables,
     raw_nomonsters: bool,
     raw_fast: bool,
     raw_respawn: bool,
@@ -341,18 +378,20 @@ pub fn load_slot(
             slot
         )));
     };
-    load_slot_from_path(
+    load_slot_from_path_with_tables(
         stack,
         mode,
         slot,
         &path,
         compat,
+        game_tables,
         raw_nomonsters,
         raw_fast,
         raw_respawn,
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn load_slot_from_path(
     stack: &WadStack,
@@ -360,6 +399,32 @@ fn load_slot_from_path(
     slot: u8,
     path: &std::path::Path,
     compat: CompatFlags,
+    raw_nomonsters: bool,
+    raw_fast: bool,
+    raw_respawn: bool,
+) -> Result<LoadedGame, LoadFailure> {
+    let vanilla = GameTables::vanilla();
+    load_slot_from_path_with_tables(
+        stack,
+        mode,
+        slot,
+        path,
+        compat,
+        &vanilla,
+        raw_nomonsters,
+        raw_fast,
+        raw_respawn,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_slot_from_path_with_tables(
+    stack: &WadStack,
+    mode: GameMode,
+    slot: u8,
+    path: &std::path::Path,
+    compat: CompatFlags,
+    game_tables: &GameTables,
     raw_nomonsters: bool,
     raw_fast: bool,
     raw_respawn: bool,
@@ -387,12 +452,13 @@ fn load_slot_from_path(
 
     // Fresh staging RNG/base map: live RNG is never passed or consumed.
     let mut staging_rng = DoomRng::new();
-    let mut staging_level = Level::from_map_lumps_with_netgame(
+    let mut staging_level = Level::from_map_lumps_with_netgame_tables(
         &lumps,
         header.skill,
         raw_nomonsters,
         NetGameConfig::default(),
         compat,
+        game_tables.clone(),
         &mut staging_rng,
     )
     .ok_or_else(|| {
@@ -416,8 +482,14 @@ fn load_slot_from_path(
         .map(|s| s.sector)
         .unwrap_or(0);
     let sec = &staging_level.sectors[sec_idx];
-    let mut staging_body =
-        PlayerBody::spawn(sx, sy, sec.floor_height, sec.ceiling_height, sangle);
+    let mut staging_body = PlayerBody::spawn_with_tables(
+        &staging_level.tables,
+        sx,
+        sy,
+        sec.floor_height,
+        sec.ceiling_height,
+        sangle,
+    );
     staging_body.player_index = 0;
     staging_level.set_player_block_position(staging_body.x, staging_body.y);
 
@@ -432,8 +504,9 @@ fn load_slot_from_path(
     )
     .map_err(LoadFailure::from_save_error)?;
 
-    // Post-build structural consistency pass; extension failures stay silent,
-    // concrete Vanilla-core staging failures are visible.
+    // Post-build structural consistency pass; extension failures stay silent
+    // (DeH identity mismatches were already surfaced visibly above), concrete
+    // Vanilla-core staging failures are visible.
     savegame::validate_loaded_state(
         &staging_level,
         &staging_body,
@@ -472,7 +545,7 @@ mod tests {
     use doom_sim::compat::CompatLevel;
     use doom_sim::fixed::Fixed;
     use doom_sim::player::NetGameConfig;
-    use doom_sim::weapons::PspriteState;
+    use doom_sim::info::StateNum;
     use doom_wad::map::MapLumps;
 
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -573,7 +646,8 @@ mod tests {
             .unwrap_or(0);
         let floorz = level.sectors[sec_idx].floor_height;
         let ceilingz = level.sectors[sec_idx].ceiling_height;
-        let mut body = PlayerBody::spawn(x, y, floorz, ceilingz, angle);
+        let mut body =
+            PlayerBody::spawn_with_tables(&level.tables, x, y, floorz, ceilingz, angle);
         body.player_index = 0;
         level.set_player_block_position(body.x, body.y);
         (level, body, rng)
@@ -684,7 +758,7 @@ mod tests {
         body.allmap_tics = 77;
         body.attacker_pos = Some((Fixed::from_int(12), Fixed::from_int(-34)));
         body.just_attacked = true;
-        body.weapons.ps_state = PspriteState::Pistol2;
+        body.weapons.ps_state = StateNum::S_PISTOL2;
         body.weapons.ps_tics = 4;
         let rng_before = (rng.rnd_index(), rng.prnd_index());
         let mut mapped = vec![false; level.lines.len()];
@@ -736,7 +810,7 @@ mod tests {
             Some((Fixed::from_int(12), Fixed::from_int(-34)))
         );
         assert!(loaded.body.just_attacked);
-        assert_eq!(loaded.body.weapons.ps_state, PspriteState::Pistol2);
+        assert_eq!(loaded.body.weapons.ps_state, StateNum::S_PISTOL2);
         assert_eq!(
             (loaded.rng.rnd_index(), loaded.rng.prnd_index()),
             rng_before
@@ -882,7 +956,7 @@ mod tests {
         let (level, mut body, rng) = make_state(&stack, mode, 1, 1, 2, compat);
         let combined = doom_sim::cheats::CF_GODMODE | doom_sim::cheats::CF_NOCLIP;
         body.cheats = combined;
-        body.message = Some("Degreelessness Mode On");
+        body.message = Some(doom_sim::player::MessageKey::CheatGodOn);
         body.invulnerability_tics = 123;
         body.allmap_tics = 1;
         body.armorpoints = 200;
@@ -924,6 +998,115 @@ mod tests {
         assert_eq!(loaded.body.armortype, 2);
         // Vanilla `P_UnArchivePlayers` clears message on load.
         assert_eq!(loaded.body.message, None);
+    }
+
+    #[test]
+    fn deh_identity_mismatch_is_visible_and_matching_stack_loads() {
+        let stack = load_stack("doom.wad");
+        let mode = GameMode::Doom1;
+        let compat = CompatLevel::UltimateDoom.flags();
+        let (mut level, body, rng) = make_state(&stack, mode, 1, 1, 3, compat);
+        let mut active_tables = GameTables::vanilla();
+        active_tables.deh_active = true;
+        active_tables.deh_fingerprint = 0xA1B2_C3D4_E5F6_0718;
+        level.tables = active_tables.clone();
+        let dir = TempDir::new("deh-identity");
+        let active_path = dir.path("active.dsg");
+        let mapped = vec![false; level.lines.len()];
+        save_slot_to_path(
+            &stack,
+            &level,
+            &body,
+            &rng,
+            &mapped,
+            0,
+            &active_path,
+            "ACTIVE DEH",
+            false,
+        )
+        .expect("save active DeH identity");
+
+        let loaded = load_slot_from_path_with_tables(
+            &stack,
+            mode,
+            0,
+            &active_path,
+            compat,
+            &active_tables,
+            false,
+            false,
+            false,
+        )
+        .expect("matching DeH stack loads");
+        assert!(loaded.level.tables.deh_active);
+        assert_eq!(
+            loaded.level.tables.deh_fingerprint,
+            active_tables.deh_fingerprint
+        );
+
+        let failure = load_slot_from_path(
+            &stack,
+            mode,
+            0,
+            &active_path,
+            compat,
+            false,
+            false,
+            false,
+        )
+        .err()
+        .expect("vanilla stack must mismatch active DeH save");
+        assert!(!failure.silent);
+        assert!(failure.message.contains("native.session.deh"));
+
+        let mut other_tables = active_tables.clone();
+        other_tables.deh_fingerprint ^= 1;
+        let failure = load_slot_from_path_with_tables(
+            &stack,
+            mode,
+            0,
+            &active_path,
+            compat,
+            &other_tables,
+            false,
+            false,
+            false,
+        )
+        .err()
+        .expect("different DeH stack must mismatch");
+        assert!(!failure.silent);
+        assert!(failure.message.contains("native.session.deh"));
+
+        // A no-DeH save is refused when a DeH stack is active.
+        let vanilla_path = dir.path("vanilla.dsg");
+        let (vanilla_level, body, rng) = make_state(&stack, mode, 1, 1, 3, compat);
+        save_slot_to_path(
+            &stack,
+            &vanilla_level,
+            &body,
+            &rng,
+            &mapped,
+            1,
+            &vanilla_path,
+            "NO DEH",
+            false,
+        )
+        .expect("save vanilla identity");
+        let failure = load_slot_from_path_with_tables(
+            &stack,
+            mode,
+            1,
+            &vanilla_path,
+            compat,
+            &active_tables,
+            false,
+            false,
+            false,
+        )
+        .err()
+        .expect("active DeH stack must mismatch no-DeH save");
+        assert!(!failure.silent);
+        assert!(failure.message.contains("native.session.deh"));
     }
 
     #[test]

@@ -25,7 +25,6 @@ struct SightTrace {
     strace: DivLine,
     t2x: Fixed,
     t2y: Fixed,
-    trace: bool,
 }
 
 /// Vanilla `P_DivlineSide` (`doom_og/p_sight.c:54-99`).
@@ -126,9 +125,6 @@ fn cross_subsector(level: &mut Level, num: usize, trace: &mut SightTrace) -> boo
 
         // Stop because it is not two-sided anyway.
         if (line_flags & ML_TWOSIDED) == 0 {
-            if trace.trace {
-                eprintln!("[SIGHT] line={} flags={} 1-SIDED -> false", line_idx, line_flags);
-            }
             return false;
         }
 
@@ -160,17 +156,6 @@ fn cross_subsector(level: &mut Level, num: usize, trace: &mut SightTrace) -> boo
 
         // Quick test for totally closed doors.
         if openbottom >= opentop {
-            if trace.trace {
-                eprintln!(
-                    "[SIGHT] line={} flags={} front=({},{}) back=({},{}) CLOSED -> false",
-                    line_idx,
-                    line_flags,
-                    front.floor_height.0 >> FRACBITS,
-                    front.ceiling_height.0 >> FRACBITS,
-                    back.floor_height.0 >> FRACBITS,
-                    back.ceiling_height.0 >> FRACBITS,
-                );
-            }
             return false;
         }
 
@@ -188,21 +173,6 @@ fn cross_subsector(level: &mut Level, num: usize, trace: &mut SightTrace) -> boo
             if slope < trace.topslope {
                 trace.topslope = slope;
             }
-        }
-
-        if trace.trace {
-            eprintln!(
-                "[SIGHT] line={} flags={} front=({},{}) back=({},{}) frac={} top={} bot={}",
-                line_idx,
-                line_flags,
-                front.floor_height.0 >> FRACBITS,
-                front.ceiling_height.0 >> FRACBITS,
-                back.floor_height.0 >> FRACBITS,
-                back.ceiling_height.0 >> FRACBITS,
-                frac.0,
-                trace.topslope.0,
-                trace.bottomslope.0,
-            );
         }
 
         if trace.topslope <= trace.bottomslope {
@@ -257,15 +227,6 @@ fn cross_bsp_node(level: &mut Level, bspnum: i32, trace: &mut SightTrace) -> boo
 /// Vanilla `P_CheckSight` (`doom_og/p_sight.c:300-347`).
 /// Returns `true` if a straight line from `t1`'s eyes to any part of `t2` is unobstructed.
 pub fn check_sight(level: &mut Level, t1: SightTarget, t2: SightTarget) -> bool {
-    check_sight_traced(level, t1, t2, false)
-}
-
-pub fn check_sight_traced(
-    level: &mut Level,
-    t1: SightTarget,
-    t2: SightTarget,
-    trace_sight: bool,
-) -> bool {
     // First check for trivial rejection via REJECT table.
     let numsectors = level.sectors.len();
     let pnum = t1.sector * numsectors + t2.sector;
@@ -276,20 +237,6 @@ pub fn check_sight_traced(
         .get(bytenum)
         .map(|&byte| (byte & bitnum) != 0)
         .unwrap_or(false);
-    if trace_sight {
-        eprintln!(
-            "[SIGHT] start=({},{},{},sec={}) target=({},{},{},sec={}) reject={}",
-            t1.x.0 >> FRACBITS,
-            t1.y.0 >> FRACBITS,
-            t1.z.0 >> FRACBITS,
-            t1.sector,
-            t2.x.0 >> FRACBITS,
-            t2.y.0 >> FRACBITS,
-            t2.z.0 >> FRACBITS,
-            t2.sector,
-            rejected,
-        );
-    }
     if rejected {
         return false;
     }
@@ -317,15 +264,10 @@ pub fn check_sight_traced(
         },
         t2x: t2.x,
         t2y: t2.y,
-        trace: trace_sight,
     };
 
     // The head node is the last node output.
-    let res = cross_bsp_node(level, (level.nodes.len() as i32) - 1, &mut trace);
-    if trace_sight {
-        eprintln!("[SIGHT] result={}", res);
-    }
-    res
+    cross_bsp_node(level, (level.nodes.len() as i32) - 1, &mut trace)
 }
 
 /// Resolve a `TargetRef` into a `SightTarget` for `check_sight`.

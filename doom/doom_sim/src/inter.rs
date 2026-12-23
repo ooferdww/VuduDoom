@@ -2,7 +2,7 @@
 
 use crate::compat::CompatFlags;
 use crate::fixed::{Fixed, FRACBITS, FRACUNIT};
-use crate::info::{MobjType, StateNum, MOBJINFO};
+use crate::info::{MobjType, StateNum};
 use crate::level::{point_to_angle, Level, MAPBLOCKSHIFT};
 use crate::mobj::{set_mobj_state, spawn_mobj, ONFLOORZ};
 use crate::player::{PlayerBody, PlayerState};
@@ -116,11 +116,12 @@ fn kill_mobj_inner(
                 body.player_state = PlayerState::Dead;
                 body.height = Fixed(body.height.0 >> 2);
                 body.bob = Fixed::ZERO;
-                body.weapons.ps_state = crate::weapons::PspriteState::Down;
+                body.weapons.ps_state =
+                    body.weapons.downstate[body.weapons.ready_weapon.min(8)];
                 body.weapons.ps_tics = 1;
-                let (death_sfx, delay_tics) = if body.health < -100 {
+                let (death_sfx, delay_tics) = if body.mobj_health < -100 {
                     (SfxId::Slop, 5)
-                } else if body.health < -50 {
+                } else if body.mobj_health < -50 {
                     (SfxId::Pdiehi, 10)
                 } else {
                     (SfxId::Pldeth, 10)
@@ -128,9 +129,27 @@ fn kill_mobj_inner(
                 body.pending_death_sfx = Some(death_sfx);
                 body.death_sound_tics = delay_tics;
                 body.pain_sound_tics = 0;
+                // `P_KillMobj` (`p_inter.c:719-725`): choose deathstate or
+                // xdeathstate from the active DeH mobjinfo, and run
+                // `P_SetMobjState` (including its immediate action/0-tic chain).
+                let info = level.tables.mobjinfo[MobjType::MT_PLAYER as usize];
+                let death_state = if body.mobj_health < -info.spawnhealth
+                    && info.xdeathstate != StateNum::S_NULL
+                {
+                    info.xdeathstate
+                } else {
+                    info.deathstate
+                };
+                let _ = crate::mobj::set_player_state(level, body, death_state, rng);
             }
             // `P_KillMobj` (`p_inter.c:726`): `target->tics -= P_Random() & 3;`
-            let _ = rng.p_random();
+            let r = rng.p_random();
+            if body.player_state == PlayerState::Dead {
+                body.tics -= (r & 3) as i32;
+                if body.tics < 1 {
+                    body.tics = 1;
+                }
+            }
         }
         TargetRef::Mobj(idx) => {
             if idx >= level.things.len() || !level.things[idx].active {
@@ -180,11 +199,12 @@ fn kill_mobj_inner(
                     body.frags[body.player_index] += 1;
                 }
                 body.player_state = PlayerState::Dead;
-                body.weapons.ps_state = crate::weapons::PspriteState::Down;
+                body.weapons.ps_state =
+                    body.weapons.downstate[body.weapons.ready_weapon.min(8)];
                 body.weapons.ps_tics = 1;
             }
 
-            let info = &MOBJINFO[mobj_type as usize];
+            let info = level.tables.mobjinfo[mobj_type as usize];
             if health < -info.spawnhealth && info.xdeathstate != StateNum::S_NULL {
                 set_mobj_state(level, body, idx, info.xdeathstate, rng);
             } else {
@@ -220,7 +240,7 @@ pub fn damage_mobj(
     target: TargetRef,
     inflictor: Option<TargetRef>,
     source: Option<TargetRef>,
-    mut damage: i32,
+    damage: i32,
     rng: &mut DoomRng,
 ) {
     let orig = body.player_index;
@@ -271,15 +291,17 @@ fn damage_mobj_inner(
     rng: &mut DoomRng,
 ) {
     match target {
-        TargetRef::Player(pi) => {
-            if body.player_state == PlayerState::Dead || body.health <= 0 {
+        TargetRef::Player(_) => {
+            // Vanilla `P_DamageMobj` (`p_inter.c:787-791`): check
+            // `MF_SHOOTABLE` and `target->health` (player->mo), not
+            // `player_t.health` (which can be clamped to 0 by voodoo damage).
+            if body.mobj_health <= 0 {
                 return;
             }
             if level.skill == 0 {
                 // `sk_baby`: take half damage in trainer mode
                 damage >>= 1;
             }
-
             // Thrust calculation (`p_inter.c:806-832`)
             if let Some(inf) = inflictor {
                 let is_player_chainsaw = source_is_chainsaw_player(level, body, source);
@@ -291,7 +313,7 @@ fn damage_mobj_inner(
                     let mut thrust = Fixed(damage.wrapping_mul(FRACUNIT >> 3).wrapping_mul(100) / 100);
 
                     if damage < 40
-                        && damage > body.health
+                        && damage > body.mobj_health
                         && body.z.0 - inf_z.0 > 64 * FRACUNIT
                         && (rng.p_random() & 1) != 0
                     {
@@ -308,8 +330,8 @@ fn damage_mobj_inner(
             if level.compat.contains(CompatFlags::E1M8_HELL_HACK) {
                 let ss = level.point_in_subsector(body.x, body.y);
                 if let Some(sub) = level.subsectors.get(ss) {
-                    if level.sectors[sub.sector].special == 11 && damage >= body.health {
-                        damage = body.health - 1;
+                    if level.sectors[sub.sector].special == 11 && damage >= body.mobj_health {
+                        damage = body.mobj_health - 1;
                     }
                 }
             }
@@ -333,26 +355,29 @@ fn damage_mobj_inner(
                 damage -= saved;
             }
 
-            let raw_health = body.health - damage;
-            body.health = raw_health.max(0);
+            // `p_inter.c:870-872`: player->health is clamped at 0.
+            body.health = (body.health - damage).max(0);
             body.attacker = source;
             body.damagecount = (body.damagecount + damage).min(100);
 
+            // `p_inter.c:887-892`: target->health (player->mo->health) drives
+            // the kill check and death state/sound selection.
+            let raw_health = body.mobj_health - damage;
+            body.mobj_health = raw_health;
             if raw_health <= 0 {
-                // Temporarily store raw_health so `kill_mobj` can distinguish gib/hi-death
-                body.health = raw_health;
                 body.pain_sound_tics = 0;
                 kill_mobj(level, body, source, TargetRef::Player(body.player_index), rng);
-                body.health = 0;
                 return;
             }
 
             // `P_Random() < target->info->painchance` (player painchance = 255)
-            let painchance = MOBJINFO[MobjType::MT_PLAYER as usize].painchance;
-            if (rng.p_random() as i32) < painchance {
-                // Vanilla `P_DamageMobj` (`p_inter.c:907-912`) sets `S_PLAY_PAIN`
-                // (4 tics); `S_PLAY_PAIN2` runs `A_Pain` -> `sfx_plpain` on `player->mo`.
+            let player_info = level.tables.mobjinfo[MobjType::MT_PLAYER as usize];
+            if (rng.p_random() as i32) < player_info.painchance {
+                // Vanilla `P_DamageMobj` (`p_inter.c:894-900`): enter painstate
+                // via `P_SetMobjState`; `S_PLAY_PAIN` -> `S_PLAY_PAIN2` runs
+                // `A_Pain` -> `sfx_plpain` on `player->mo`.
                 body.pain_sound_tics = 4;
+                let _ = crate::mobj::set_player_state(level, body, player_info.painstate, rng);
             }
             body.reactiontime = 0;
         }
@@ -375,7 +400,7 @@ fn damage_mobj_inner(
             }
 
             let mobj_type = level.things[idx].mobj_type;
-            let info = &MOBJINFO[mobj_type as usize];
+            let info = level.tables.mobjinfo[mobj_type as usize];
 
             // Thrust calculation (`p_inter.c:806-832`)
             if let Some(inf) = inflictor {
@@ -521,7 +546,7 @@ pub fn radius_attack(
                     // Sentinel = console player (may be stashed in `level.pbodies`).
                     let ci = level.consoleplayer;
                     let cb = *crate::player::pbody(level, body, ci);
-                    if cb.player_state != PlayerState::Dead && cb.health > 0 {
+                    if cb.mobj_alive() {
                         let dx = (cb.x.0 - spot_x.0).wrapping_abs();
                         let dy = (cb.y.0 - spot_y.0).wrapping_abs();
                         let d = ((dx.max(dy) - cb.radius.0) >> FRACBITS).max(0);

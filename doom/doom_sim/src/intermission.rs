@@ -1,6 +1,7 @@
 use crate::compat::CompatFlags;
 use crate::demo::TicCmd;
-use crate::info::{MobjType, StateNum, MOBJINFO, STATES};
+use crate::game_tables::GameTables;
+use crate::info::{MobjType, StateNum};
 use crate::player::{BT_ATTACK, BT_USE};
 
 pub const TICRATE: i32 = 35;
@@ -48,6 +49,41 @@ pub fn needs_commercial_finale(mode: GameMode, current_map: u8, exit: ExitKind) 
     )
 }
 
+/// BEX string keys for the Doom II cast call names, parallel to [`CAST_ORDER`].
+pub const CAST_NAME_KEYS: [&str; 17] = [
+    "CC_ZOMBIE",
+    "CC_SHOTGUN",
+    "CC_HEAVY",
+    "CC_IMP",
+    "CC_DEMON",
+    "CC_LOST",
+    "CC_CACO",
+    "CC_HELL",
+    "CC_BARON",
+    "CC_ARACH",
+    "CC_PAIN",
+    "CC_REVEN",
+    "CC_MANCU",
+    "CC_ARCH",
+    "CC_SPIDER",
+    "CC_CYBER",
+    "CC_HERO",
+];
+
+/// BEX string keys for the Doom 1 cast call names (DSDA `castorder_d1`).
+pub const CAST_NAME_KEYS_DOOM1: [&str; 10] = [
+    "CC_ZOMBIE",
+    "CC_SHOTGUN",
+    "CC_IMP",
+    "CC_DEMON",
+    "CC_LOST",
+    "CC_CACO",
+    "CC_BARON",
+    "CC_SPIDER",
+    "CC_CYBER",
+    "CC_HERO",
+];
+
 /// Vanilla Doom II `castorder[]` (`doom_og/f_finale.c:356-376`).
 pub const CAST_ORDER: [(&str, MobjType); 17] = [
     ("ZOMBIEMAN", MobjType::MT_POSSESSED),
@@ -68,6 +104,28 @@ pub const CAST_ORDER: [(&str, MobjType); 17] = [
     ("THE CYBERDEMON", MobjType::MT_CYBORG),
     ("OUR HERO", MobjType::MT_PLAYER),
 ];
+
+/// DSDA `castorder_d1` (`prboom2/src/f_finale.c:471-482`).
+pub const CAST_ORDER_DOOM1: [(&str, MobjType); 10] = [
+    ("ZOMBIEMAN", MobjType::MT_POSSESSED),
+    ("SHOTGUN GUY", MobjType::MT_SHOTGUY),
+    ("IMP", MobjType::MT_TROOP),
+    ("DEMON", MobjType::MT_SERGEANT),
+    ("LOST SOUL", MobjType::MT_SKULL),
+    ("CACODEMON", MobjType::MT_HEAD),
+    ("BARON OF HELL", MobjType::MT_BRUISER),
+    ("THE SPIDER MASTERMIND", MobjType::MT_SPIDER),
+    ("THE CYBERDEMON", MobjType::MT_CYBORG),
+    ("OUR HERO", MobjType::MT_PLAYER),
+];
+
+fn cast_order(mode: GameMode) -> &'static [(&'static str, MobjType)] {
+    if mode == GameMode::Commercial {
+        &CAST_ORDER
+    } else {
+        &CAST_ORDER_DOOM1
+    }
+}
 
 /// Deterministic finale state (`f_finale.c`: `F_StartFinale` / `F_Ticker`).
 #[derive(Debug, Clone, Copy)]
@@ -166,28 +224,29 @@ impl Finale {
         }
     }
 
-    fn start_cast(&mut self) {
+    fn start_cast(&mut self, tables: &GameTables) {
         self.stage = 2;
         self.cast_num = 0;
-        let mt = CAST_ORDER[0].1 as usize;
-        self.cast_state = MOBJINFO[mt].seestate;
-        self.cast_tics = STATES[self.cast_state as usize].tics;
+        let mt = cast_order(self.mode)[0].1 as usize;
+        self.cast_state = tables.mobjinfo[mt].seestate;
+        self.cast_tics = tables.states[self.cast_state as usize].tics;
         self.cast_death = false;
         self.cast_frames = 0;
         self.cast_onmelee = false;
         self.cast_attacking = false;
     }
 
-    fn cast_ticker(&mut self, cmd: &TicCmd) {
+    fn cast_ticker(&mut self, cmd: &TicCmd, tables: &GameTables) {
+        let order = cast_order(self.mode);
         // Allow player button press to kill current cast member (`F_CastResponder`).
         if !self.cast_death && cmd.buttons != 0 {
             self.cast_death = true;
-            let mt = CAST_ORDER[self.cast_num].1 as usize;
-            self.cast_state = MOBJINFO[mt].deathstate;
-            self.cast_tics = STATES[self.cast_state as usize].tics;
+            let mt = order[self.cast_num].1 as usize;
+            self.cast_state = tables.mobjinfo[mt].deathstate;
+            self.cast_tics = tables.states[self.cast_state as usize].tics;
             self.cast_frames = 0;
             self.cast_attacking = false;
-            let deathsound = MOBJINFO[mt].deathsound;
+            let deathsound = tables.mobjinfo[mt].deathsound;
             if deathsound != crate::sound::SfxId::None {
                 self.pending_sound = Some(deathsound);
             }
@@ -199,23 +258,23 @@ impl Finale {
             return;
         }
 
-        let cur_tics = STATES[self.cast_state as usize].tics;
-        let cur_next = STATES[self.cast_state as usize].nextstate;
+        let cur_tics = tables.states[self.cast_state as usize].tics;
+        let cur_next = tables.states[self.cast_state as usize].nextstate;
         if cur_tics == -1 || cur_next == StateNum::S_NULL {
             // Switch to next cast member.
-            self.cast_num = (self.cast_num + 1) % CAST_ORDER.len();
+            self.cast_num = (self.cast_num + 1) % order.len();
             self.cast_death = false;
-            let mt = CAST_ORDER[self.cast_num].1 as usize;
-            let seesound = MOBJINFO[mt].seesound;
+            let mt = order[self.cast_num].1 as usize;
+            let seesound = tables.mobjinfo[mt].seesound;
             if seesound != crate::sound::SfxId::None {
                 self.pending_sound = Some(seesound);
             }
-            self.cast_state = MOBJINFO[mt].seestate;
+            self.cast_state = tables.mobjinfo[mt].seestate;
             self.cast_frames = 0;
         } else if self.cast_state == StateNum::S_PLAY_ATK1 {
             self.cast_attacking = false;
-            let mt = CAST_ORDER[self.cast_num].1 as usize;
-            self.cast_state = MOBJINFO[mt].seestate;
+            let mt = order[self.cast_num].1 as usize;
+            self.cast_state = tables.mobjinfo[mt].seestate;
             self.cast_frames = 0;
         } else {
             let st = cur_next;
@@ -226,39 +285,39 @@ impl Finale {
             }
         }
 
-        if self.cast_frames == 12 && !self.cast_death {
+        if self.cast_frames == 12 {
             // Go into attack frame.
             self.cast_attacking = true;
-            let mt = CAST_ORDER[self.cast_num].1 as usize;
+            let mt = order[self.cast_num].1 as usize;
             if self.cast_onmelee {
-                self.cast_state = MOBJINFO[mt].meleestate;
+                self.cast_state = tables.mobjinfo[mt].meleestate;
             } else {
-                self.cast_state = MOBJINFO[mt].missilestate;
+                self.cast_state = tables.mobjinfo[mt].missilestate;
             }
             self.cast_onmelee = !self.cast_onmelee;
             if self.cast_state == StateNum::S_NULL {
                 self.cast_state = if self.cast_onmelee {
-                    MOBJINFO[mt].meleestate
+                    tables.mobjinfo[mt].meleestate
                 } else {
-                    MOBJINFO[mt].missilestate
+                    tables.mobjinfo[mt].missilestate
                 };
             }
             if self.cast_state == StateNum::S_NULL {
-                self.cast_state = MOBJINFO[mt].seestate;
+                self.cast_state = tables.mobjinfo[mt].seestate;
                 self.cast_attacking = false;
             }
         }
 
         if self.cast_attacking {
-            let mt = CAST_ORDER[self.cast_num].1 as usize;
-            if self.cast_frames == 24 || self.cast_state == MOBJINFO[mt].seestate {
+            let mt = order[self.cast_num].1 as usize;
+            if self.cast_frames == 24 || self.cast_state == tables.mobjinfo[mt].seestate {
                 self.cast_attacking = false;
                 self.cast_frames = 0;
-                self.cast_state = MOBJINFO[mt].seestate;
+                self.cast_state = tables.mobjinfo[mt].seestate;
             }
         }
 
-        self.cast_tics = STATES[self.cast_state as usize].tics;
+        self.cast_tics = tables.states[self.cast_state as usize].tics;
         if self.cast_tics == -1 {
             self.cast_tics = 15;
         }
@@ -270,25 +329,29 @@ impl Finale {
     }
 
     /// Vanilla `F_Ticker` (`f_finale.c:207-249`) for multiplayer: checks any active player's buttons.
-    pub fn tick_mp(&mut self, cmds: &[Option<TicCmd>; crate::player::MAXPLAYERS]) -> bool {
+    pub fn tick_mp(
+        &mut self,
+        cmds: &[Option<TicCmd>; crate::player::MAXPLAYERS],
+        tables: &GameTables,
+    ) -> bool {
         let mut merged = TicCmd::default();
         for c in cmds.iter().flatten() {
             merged.buttons |= c.buttons;
         }
-        self.tick(&merged)
+        self.tick(&merged, tables)
     }
 
     /// Vanilla `F_Ticker` (`f_finale.c:207-249`): returns `true` when `ga_worlddone` fires.
-    pub fn tick(&mut self, cmd: &TicCmd) -> bool {
+    pub fn tick(&mut self, cmd: &TicCmd, tables: &GameTables) -> bool {
         if self.mode == GameMode::Commercial {
             if self.stage == 2 {
-                self.cast_ticker(cmd);
+                self.cast_ticker(cmd, tables);
                 return false;
             }
             let done = self.count > 50 && cmd.buttons != 0;
             self.count += 1;
             if done && self.current_map == 30 {
-                self.start_cast();
+                self.start_cast(tables);
                 return false;
             }
             return done;
@@ -373,6 +436,7 @@ pub struct Intermission {
 impl Intermission {
     /// Vanilla `WI_Start` + `WI_initStats` (`wi_stuff.c`).
     pub fn start(
+        tables: &GameTables,
         mode: GameMode,
         episode: u8,
         current_map: u8,
@@ -389,16 +453,26 @@ impl Intermission {
     ) -> Self {
         let next_map = compute_next_map(mode, episode, current_map, exit, compat);
         let par_sec = if mode == GameMode::Commercial {
-            CPARS.get((current_map.saturating_sub(1)) as usize).copied().unwrap_or(30)
+            tables
+                .cpars
+                .get(current_map.saturating_sub(1) as usize)
+                .copied()
+                .unwrap_or(30)
         } else if episode == 4
             && compat.contains(CompatFlags::PARS_OVERFLOW_CL3)
             && (1..=9).contains(&current_map)
         {
             // Vanilla Ultimate Doom bug (`g_game.c:1119`): `pars[4][gamemap]`
             // overflows out of `pars[4][10]` into `cpars[gamemap - 1]`.
-            CPARS.get((current_map - 1) as usize).copied().unwrap_or(0)
+            tables
+                .cpars
+                .get((current_map - 1) as usize)
+                .copied()
+                .unwrap_or(0)
         } else {
-            PARS.get(episode as usize)
+            tables
+                .pars
+                .get(episode as usize)
                 .and_then(|ep| ep.get(current_map as usize))
                 .copied()
                 .unwrap_or(0)
@@ -455,6 +529,7 @@ impl Intermission {
     /// Vanilla `WI_Start` for netgame / deathmatch (`wi_stuff.c:1796-1850`).
     #[allow(clippy::too_many_arguments)]
     pub fn start_netgame(
+        tables: &GameTables,
         mode: GameMode,
         episode: u8,
         current_map: u8,
@@ -475,6 +550,7 @@ impl Intermission {
         let mi = max_items.max(1);
         let ms = max_secrets.max(1);
         let mut wi = Self::start(
+            tables,
             mode,
             episode,
             current_map,
@@ -1044,7 +1120,7 @@ mod tests {
 
         // Skip the MAP30 text screen into the cast call.
         fin.count = 51;
-        assert!(!fin.tick(&press));
+        assert!(!fin.tick(&press, &GameTables::vanilla()));
         assert_eq!(fin.stage, 2);
         assert_eq!(fin.cast_num, 0);
         // F_StartCast changes music, but starts no SFX itself.
@@ -1054,7 +1130,7 @@ mod tests {
         let idle = TicCmd::default();
         let mut attack_sound = None;
         for _ in 0..200 {
-            assert!(!fin.tick(&idle));
+            assert!(!fin.tick(&idle, &GameTables::vanilla()));
             if let Some(sfx) = fin.take_sound() {
                 attack_sound = Some(sfx);
                 break;
@@ -1063,7 +1139,7 @@ mod tests {
         assert_eq!(attack_sound, Some(SfxId::Pistol));
 
         // A button press kills the current cast member with its deathsound.
-        assert!(!fin.tick(&press));
+        assert!(!fin.tick(&press, &GameTables::vanilla()));
         assert!(fin.cast_death);
         assert_eq!(fin.take_sound(), Some(SfxId::Podth1));
 
@@ -1071,7 +1147,7 @@ mod tests {
         // his seesound.
         let mut switch_sound = None;
         for _ in 0..64 {
-            assert!(!fin.tick(&idle));
+            assert!(!fin.tick(&idle, &GameTables::vanilla()));
             if fin.cast_num == 1 {
                 switch_sound = fin.take_sound();
                 break;

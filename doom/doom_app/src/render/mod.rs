@@ -156,6 +156,27 @@ impl FrameLayout {
         }
     }
 
+    /// Full-width automap viewport above the status-bar band. The vertical
+    /// extent matches the gameplay stage (centered 4:3 content height above the
+    /// status bar), but the map spans the full presentation target width so it
+    /// is never pillarboxed to 4:3. Targets taller than 4:3 keep their top and
+    /// bottom letterbox bars outside `content`.
+    #[inline]
+    pub fn automap_rect(&self) -> ContentRect {
+        let y = self.content.y.min(self.target_height);
+        let available_h = self.target_height.saturating_sub(y);
+        let height = self
+            .statusbar_top()
+            .saturating_sub(y)
+            .min(available_h);
+        ContentRect {
+            x: 0,
+            y,
+            width: self.target_width,
+            height,
+        }
+    }
+
     /// Map a virtual `320x200` x coordinate to a native target pixel boundary
     /// anchored at the centered 4:3 content rectangle.
     #[inline]
@@ -791,22 +812,25 @@ impl ColorTables {
         true
     }
 
-    /// Like `apply_flash`, but only tints pixels inside the centered 4:3
-    /// `layout.content` rectangle. Pixels outside `content` (automap side bars
-    /// and statusbar wings) are copied through untinted. Used for automap
-    /// palette flashes while gameplay keeps full-frame flash.
-    pub fn apply_flash_content_only(
+    /// Apply the active flash tint only inside an explicit target-space
+    /// rectangle `(x0..x1, y0..y1)`. Pixels outside stay at the base palette.
+    /// Malformed/short buffers fall back to a full-frame tint like `apply_flash`.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_flash_region(
         &self,
         pal_idx: usize,
         src: &[u32],
         out: &mut [u32],
-        layout: FrameLayout,
+        width: usize,
+        height: usize,
+        x0: usize,
+        x1: usize,
+        y0: usize,
+        y1: usize,
     ) -> bool {
         let Some(luts) = self.active_flash_lut(pal_idx) else {
             return false;
         };
-        let width = layout.target_width;
-        let height = layout.target_height;
         let Some(total) = width.checked_mul(height) else {
             Self::apply_flash_lut(luts, src, out);
             return true;
@@ -817,16 +841,14 @@ impl ColorTables {
             || out.len() < total
         {
             // Preserve the original full-tint fallback for malformed/empty/
-            // short buffers (only valid layout-sized buffers use the
-            // bar-preserving content-only path below).
+            // short buffers.
             Self::apply_flash_lut(luts, src, out);
             return true;
         }
-        let content = layout.content;
-        let x0 = content.x.min(width);
-        let x1 = content.right().min(width);
-        let y0 = content.y.min(height);
-        let y1 = content.bottom().min(height);
+        let x0 = x0.min(width);
+        let x1 = x1.min(width);
+        let y0 = y0.min(height);
+        let y1 = y1.min(height);
         let [rlut, glut, blut] = luts;
         for y in 0..height {
             let row = y * width;
@@ -856,6 +878,56 @@ impl ColorTables {
             Self::apply_flash_lut(luts, &src[total..min_len], &mut out[total..min_len]);
         }
         true
+    }
+
+    /// Like `apply_flash`, but only tints pixels inside the centered 4:3
+    /// `layout.content` rectangle. Pixels outside `content` are copied through
+    /// untinted.
+    #[allow(dead_code)] // Kept for content-only flash regression coverage; automap uses `apply_flash_automap`.
+    pub fn apply_flash_content_only(
+        &self,
+        pal_idx: usize,
+        src: &[u32],
+        out: &mut [u32],
+        layout: FrameLayout,
+    ) -> bool {
+        let content = layout.content;
+        self.apply_flash_region(
+            pal_idx,
+            src,
+            out,
+            layout.target_width,
+            layout.target_height,
+            content.x,
+            content.right(),
+            content.y,
+            content.bottom(),
+        )
+    }
+
+    /// Automap palette flash: tint the full-width map and statusbar band
+    /// (`content.y..content.bottom()` across the entire target width). On
+    /// targets taller than 4:3 the top/bottom letterbox bars remain untinted;
+    /// 16:9/4:3 automap frames are tinted completely like gameplay.
+    pub fn apply_flash_automap(
+        &self,
+        pal_idx: usize,
+        src: &[u32],
+        out: &mut [u32],
+        layout: FrameLayout,
+    ) -> bool {
+        let content = layout.content;
+        self.apply_flash_region(
+            pal_idx,
+            src,
+            out,
+            layout.target_width,
+            layout.target_height,
+            0,
+            layout.target_width,
+            content.y,
+            content.bottom(),
+        )
     }
 }
 
@@ -1529,11 +1601,13 @@ impl Framebuffer {
                     let lo = top_v.max(0);
                     let hi = (top_v + length as i64).min(vh_limit);
                     if lo >= hi {
+                        pos = data_start + raw_length + 1;
                         continue;
                     }
                     let dst_y0 = (canvas.y + map.y_bounds[lo as usize]).max(clip_y0);
                     let dst_y1 = (canvas.y + map.y_bounds[hi as usize]).min(clip_y1);
                     if dst_y0 >= dst_y1 {
+                        pos = data_start + raw_length + 1;
                         continue;
                     }
                     let span_len = dst_x1 - dst_x0;
@@ -2782,8 +2856,10 @@ mod tests {
             let src = vec![pixel; w * h];
             let mut full = vec![0u32; w * h];
             let mut content_only = vec![0u32; w * h];
+            let mut automap = vec![0u32; w * h];
             assert!(tables.apply_flash(1, &src, &mut full));
             assert!(tables.apply_flash_content_only(1, &src, &mut content_only, layout));
+            assert!(tables.apply_flash_automap(1, &src, &mut automap, layout));
 
             for y in 0..h {
                 for x in 0..w {
@@ -2800,7 +2876,22 @@ mod tests {
                     assert_eq!(
                         content_only[y * w + x],
                         expected,
-                        "automap content-only flash ({x},{y}) at {w}x{h}"
+                        "content-only flash ({x},{y}) at {w}x{h}"
+                    );
+                    // Automap tints the full width of the content-height band
+                    // (including side wings); only tall-target letterbox rows
+                    // stay at the base palette.
+                    let in_automap_band =
+                        y >= layout.content.y && y < layout.content.bottom();
+                    let expected_automap = if in_automap_band {
+                        tinted_pixel
+                    } else {
+                        pixel
+                    };
+                    assert_eq!(
+                        automap[y * w + x],
+                        expected_automap,
+                        "automap flash ({x},{y}) at {w}x{h}"
                     );
                 }
             }
@@ -2808,6 +2899,7 @@ mod tests {
             // Palette 0 leaves the scratch buffer untouched and reports no work.
             let mut untouched = vec![0x0012_3456u32; w * h];
             assert!(!tables.apply_flash_content_only(0, &src, &mut untouched, layout));
+            assert!(!tables.apply_flash_automap(0, &src, &mut untouched, layout));
             assert!(untouched.iter().all(|&p| p == 0x0012_3456));
         }
     }

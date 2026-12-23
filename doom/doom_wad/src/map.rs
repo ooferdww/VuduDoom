@@ -116,20 +116,105 @@ pub struct MapLumps {
 impl MapLumps {
     /// Load all 10 standard map lumps following the map marker (e.g. `"E1M1"` or `"MAP01"`).
     pub fn load(stack: &WadStack, map_name: &str) -> Option<Self> {
+        Self::load_with_options(stack, map_name, true)
+    }
+
+    /// Load map lumps with `reject_emulate` controlling Vanilla `PadRejectArray`
+    /// header emulation when the `REJECT` lump is short (DSDA demo footer
+    /// `overrun_reject_emulate`).
+    pub fn load_with_options(
+        stack: &WadStack,
+        map_name: &str,
+        reject_emulate: bool,
+    ) -> Option<Self> {
         let marker = stack.find_lump(map_name)?;
+        let linedefs = parse_linedefs(stack.lump_data(marker + ML_LINEDEFS)?);
+        let sidedefs = parse_sidedefs(stack.lump_data(marker + ML_SIDEDEFS)?);
+        let sectors = parse_sectors(stack.lump_data(marker + ML_SECTORS)?);
+        let reject = pad_short_reject(
+            stack.lump_data(marker + ML_REJECT)?.to_vec(),
+            &linedefs,
+            &sidedefs,
+            sectors.len(),
+            reject_emulate,
+        );
         Some(Self {
             things: parse_things(stack.lump_data(marker + ML_THINGS)?),
-            linedefs: parse_linedefs(stack.lump_data(marker + ML_LINEDEFS)?),
-            sidedefs: parse_sidedefs(stack.lump_data(marker + ML_SIDEDEFS)?),
+            linedefs,
+            sidedefs,
             vertexes: parse_vertexes(stack.lump_data(marker + ML_VERTEXES)?),
             segs: parse_segs(stack.lump_data(marker + ML_SEGS)?),
             subsectors: parse_subsectors(stack.lump_data(marker + ML_SSECTORS)?),
             nodes: parse_nodes(stack.lump_data(marker + ML_NODES)?),
-            sectors: parse_sectors(stack.lump_data(marker + ML_SECTORS)?),
-            reject: stack.lump_data(marker + ML_REJECT)?.to_vec(),
+            sectors,
+            reject,
             blockmap: stack.lump_data(marker + ML_BLOCKMAP)?.to_vec(),
         })
     }
+}
+
+/// Vanilla/Chocolate-Doom `P_LoadReject` + `PadRejectArray`:
+/// a REJECT lump shorter than `(numsectors^2+7)/8` is padded with the bytes of
+/// an emulated `doom.exe` zone block header after the lump, then zeroes.
+/// `totallines` matches `P_GroupLines`'s count of sector-line entries;
+/// `rejectpad[0]` is the emulated `((totallines * 4 + 3) & ~3) + 24` zone size.
+fn pad_short_reject(
+    reject: Vec<u8>,
+    linedefs: &[MapLinedef],
+    sidedefs: &[MapSidedef],
+    num_sectors: usize,
+    emulate_header: bool,
+) -> Vec<u8> {
+    let required = (num_sectors * num_sectors + 7) / 8;
+    if reject.len() >= required {
+        return reject;
+    }
+
+    let mut totallines: usize = 0;
+    for ld in linedefs {
+        let front = (ld.sidenum[0] >= 0)
+            .then(|| sidedefs.get(ld.sidenum[0] as usize))
+            .flatten()
+            .map(|sd| sd.sector);
+        if front.is_some() {
+            totallines += 1;
+        }
+        let back = (ld.sidenum[1] >= 0)
+            .then(|| sidedefs.get(ld.sidenum[1] as usize))
+            .flatten()
+            .map(|sd| sd.sector);
+        if back.is_some() && back != front {
+            totallines += 1;
+        }
+    }
+
+    let pad0 = ((totallines * 4 + 3) & !3) + 24;
+    let rejectpad: [u32; 4] = [pad0 as u32, 0, 50, 0x1d4a11];
+    let mut padded = vec![0u8; required];
+    padded[..reject.len()].copy_from_slice(&reject);
+    if emulate_header {
+        for i in 0..(required - reject.len()).min(16) {
+            let value = rejectpad[i / 4];
+            padded[reject.len() + i] = ((value >> ((i % 4) * 8)) & 0xff) as u8;
+        }
+    }
+    padded
+}
+
+/// Normalize an 8-byte WAD texture/flat name the way Vanilla
+/// `W_CheckNumForName` normalizes its query: uppercase through the first NUL
+/// and zero-pad the remainder. Mixed-case map fields are common in custom WADs
+/// (and even IWADs) but Vanilla resolves all WAD names case-insensitively.
+pub fn normalize_name8(raw: &[u8; 8]) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    for i in 0..8 {
+        let b = raw[i];
+        if b == 0 {
+            break;
+        }
+        out[i] = b.to_ascii_uppercase();
+    }
+    out
 }
 
 #[inline]
@@ -158,9 +243,9 @@ pub fn parse_sidedefs(data: &[u8]) -> Vec<MapSidedef> {
         .map(|c| MapSidedef {
             texture_offset: i16_le(c, 0),
             row_offset: i16_le(c, 2),
-            top_texture: bytes8(c, 4),
-            bottom_texture: bytes8(c, 12),
-            mid_texture: bytes8(c, 20),
+            top_texture: normalize_name8(&bytes8(c, 4)),
+            bottom_texture: normalize_name8(&bytes8(c, 12)),
+            mid_texture: normalize_name8(&bytes8(c, 20)),
             sector: i16_le(c, 28),
         })
         .collect()
@@ -184,8 +269,8 @@ pub fn parse_sectors(data: &[u8]) -> Vec<MapSector> {
         .map(|c| MapSector {
             floor_height: i16_le(c, 0),
             ceiling_height: i16_le(c, 2),
-            floor_pic: bytes8(c, 4),
-            ceiling_pic: bytes8(c, 12),
+            floor_pic: normalize_name8(&bytes8(c, 4)),
+            ceiling_pic: normalize_name8(&bytes8(c, 12)),
             light_level: i16_le(c, 20),
             special: i16_le(c, 22),
             tag: i16_le(c, 24),

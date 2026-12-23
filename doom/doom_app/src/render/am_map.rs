@@ -12,13 +12,11 @@ use doom_wad::map::{ML_DONTDRAW, ML_MAPPED, ML_SECRET};
 use doom_wad::stack::WadStack;
 use vudu_platform::Key;
 
-use crate::cheats::{key_to_doom_byte, CheatSeq};
+use crate::cheats::{key_to_doom_byte, CheatSeq, CHEAT_AMAP_SEQ};
 
 use super::interp::{f64_to_fixed, fixed_to_f64 as fixed_to_f64_fs, RenderFrameState};
-use super::{
-    virtual_to_native_boundary, FrameLayout, Framebuffer, VIRTUAL_HEIGHT, VIRTUAL_VIEW_HEIGHT,
-    VIRTUAL_WIDTH,
-};
+use super::textures::{clip_patch_post_length, next_patch_post_top};
+use super::{FrameLayout, Framebuffer, VIRTUAL_HEIGHT, VIRTUAL_VIEW_HEIGHT, VIRTUAL_WIDTH};
 
 // Vanilla automap color table (`am_map.c:52-85`). Colors are palette indices.
 const REDS: i32 = 256 - 5 * 16;
@@ -55,17 +53,6 @@ const LEVEL_INIT_SCALE_DIV: Fixed = Fixed(45875); // (int)(0.7 * FRACUNIT)
 const FINIT_WIDTH: i32 = VIRTUAL_WIDTH as i32;
 const FINIT_HEIGHT: i32 = VIRTUAL_VIEW_HEIGHT as i32;
 
-/// Native automap window height above the status bar, derived from the
-/// centered 4:3 content height (virtual `168/200` boundary).
-#[inline]
-fn native_map_height(content_height: usize) -> i32 {
-    virtual_to_native_boundary(
-        VIRTUAL_VIEW_HEIGHT as i32,
-        content_height,
-        VIRTUAL_HEIGHT,
-    ) as i32
-}
-
 const PLAYERRADIUS: i32 = 16 * FRACUNIT;
 const MAPBLOCKUNITS: i32 = 128;
 const MAPBLOCKSIZE: Fixed = Fixed(MAPBLOCKUNITS << FRACBITS);
@@ -77,27 +64,6 @@ const KEY_LEFTARROW: u8 = 0xac;
 const KEY_UPARROW: u8 = 0xad;
 const KEY_RIGHTARROW: u8 = 0xae;
 const KEY_DOWNARROW: u8 = 0xaf;
-
-const AMSTR_FOLLOWON: &str = "Follow Mode ON";
-const AMSTR_FOLLOWOFF: &str = "Follow Mode OFF";
-const AMSTR_GRIDON: &str = "Grid ON";
-const AMSTR_GRIDOFF: &str = "Grid OFF";
-const AMSTR_MARKSCLEARED: &str = "All Marks Cleared";
-const MARKED_MESSAGES: [&str; AM_NUMMARKPOINTS] = [
-    "Marked Spot 0",
-    "Marked Spot 1",
-    "Marked Spot 2",
-    "Marked Spot 3",
-    "Marked Spot 4",
-    "Marked Spot 5",
-    "Marked Spot 6",
-    "Marked Spot 7",
-    "Marked Spot 8",
-    "Marked Spot 9",
-];
-
-// Cheat sequence `iddt` (`am_map.c:287`: scrambled bytes).
-const CHEAT_AMAP_SEQ: &[u8] = &[0xb2, 0x26, 0x26, 0x2e, 0xff];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FPoint {
@@ -302,7 +268,8 @@ pub struct Automap {
     last_episode: i32,
     cheat_amap: CheatSeq,
 
-    pending_message: Option<&'static str>,
+    pending_message: Option<String>,
+    deh: doom_sim::deh::DehState,
 
     // Key-up emulation from polling the platform's live key state.
     held_right: bool,
@@ -364,6 +331,7 @@ impl Automap {
             last_episode: -1,
             cheat_amap: CheatSeq::new(CHEAT_AMAP_SEQ),
             pending_message: None,
+            deh: doom_sim::deh::DehState::new(),
             held_right: false,
             held_left: false,
             held_up: false,
@@ -373,8 +341,15 @@ impl Automap {
         }
     }
 
+    #[allow(dead_code)]
     pub fn load(stack: &WadStack) -> Self {
+        Self::load_with_deh(stack, &doom_sim::deh::DehState::new())
+    }
+
+    pub fn load_with_deh(stack: &WadStack, deh: &doom_sim::deh::DehState) -> Self {
         let mut am = Self::new();
+        am.deh = deh.clone();
+        am.cheat_amap = CheatSeq::new(&crate::cheats::map_cheat_sequence(deh));
         for i in 0..AM_NUMMARKPOINTS {
             let name = format!("AMMNUM{}", i);
             am.marknums[i] = stack.lump_data_by_name(&name).map(|b| b.to_vec());
@@ -393,7 +368,7 @@ impl Automap {
         self.active && !self.followplayer
     }
 
-    pub fn take_message(&mut self) -> Option<&'static str> {
+    pub fn take_message(&mut self) -> Option<String> {
         self.pending_message.take()
     }
 
@@ -518,18 +493,18 @@ impl Automap {
         self.max_scale_mtof = max_scale_mtof;
     }
 
-    /// Configure the native automap window as the centered 4:3 content frame
-    /// above the status bar. The frame dimensions (`f_w`, `f_h`) drive the map
+    /// Configure the native automap window as the full-width map band above
+    /// the status bar. The frame dimensions (`f_w`, `f_h`) drive the map
     /// transform/zoom bounds; `(f_x, f_y)` is the target-space offset applied
-    /// once when drawing into the full-target framebuffer. Returns `true` when
-    /// the window dimensions changed.
+    /// once when drawing into the full-target framebuffer (zero horizontally,
+    /// `content.y` on taller-than-4:3 targets with letterbox bars). Returns
+    /// `true` when the window dimensions changed.
     fn set_window_size(&mut self, layout: FrameLayout) -> bool {
-        let f_x = layout.content.x as i32;
-        let f_y = layout.content.y as i32;
-        let f_w = layout.content.width.min(layout.target_width).max(1) as i32;
-        let f_h = native_map_height(layout.content.height)
-            .min(layout.target_height as i32)
-            .max(1);
+        let rect = layout.automap_rect();
+        let f_x = rect.x as i32;
+        let f_y = rect.y as i32;
+        let f_w = rect.width.max(1) as i32;
+        let f_h = rect.height.max(1) as i32;
         if self.f_x != f_x || self.f_y != f_y || self.f_w != f_w || self.f_h != f_h {
             self.f_x = f_x;
             self.f_y = f_y;
@@ -697,16 +672,59 @@ impl Automap {
         }
     }
 
-    fn do_follow_player(&mut self, body: &PlayerBody) {
-        if self.f_oldloc_x != body.x || self.f_oldloc_y != body.y {
-            let fb_x = self.mtof(body.x);
-            let fb_y = self.mtof(body.y);
+    /// Center the map window on a target player position using the vanilla
+    /// framebuffer-pixel quantization (`FTOM(MTOF(x))`).
+    fn set_follow_target(&mut self, x: Fixed, y: Fixed) {
+        if self.f_oldloc_x != x || self.f_oldloc_y != y {
+            let fb_x = self.mtof(x);
+            let fb_y = self.mtof(y);
             self.m_x = self.ftom(fb_x) - half(self.m_w);
             self.m_y = self.ftom(fb_y) - half(self.m_h);
             self.m_x2 = self.m_x + self.m_w;
             self.m_y2 = self.m_y + self.m_h;
-            self.f_oldloc_x = body.x;
-            self.f_oldloc_y = body.y;
+            self.f_oldloc_x = x;
+            self.f_oldloc_y = y;
+        }
+    }
+
+    fn do_follow_player(&mut self, body: &PlayerBody) {
+        self.set_follow_target(body.x, body.y);
+    }
+
+    /// Convert a fixed-point framebuffer-pixel length to map units using the
+    /// current zoom scale. Unlike `ftom`, this preserves fractional pixels so
+    /// resolution-scaled pan steps stay continuous.
+    #[inline]
+    fn ftom_px(&self, px: Fixed) -> Fixed {
+        px.mul(self.scale_ftom)
+    }
+
+    /// Resolution-scaled pan step in native framebuffer pixels for one tic:
+    /// `F_PANINC` at the 320x200 virtual baseline, scaled independently per
+    /// axis to the current map frame size (base map band is 320x168). This
+    /// keeps screen-relative pan speed constant across resolutions and aspects.
+    #[inline]
+    fn pan_step_px(&self) -> (Fixed, Fixed) {
+        let scale_axis = |native: i32, base: i32| -> Fixed {
+            let num = F_PANINC as i64 * native.max(0) as i64;
+            let fixed = ((num << FRACBITS) / base.max(1) as i64)
+                .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+            Fixed(fixed)
+        };
+        (
+            scale_axis(self.f_w, VIRTUAL_WIDTH as i32),
+            scale_axis(self.f_h, VIRTUAL_VIEW_HEIGHT as i32),
+        )
+    }
+
+    /// Map-space pan increment for one automap tic at the current window size
+    /// and zoom scale.
+    #[inline]
+    fn pan_map_delta(&self) -> MPoint {
+        let (step_x, step_y) = self.pan_step_px();
+        MPoint {
+            x: self.ftom_px(step_x),
+            y: self.ftom_px(step_y),
         }
     }
 
@@ -723,11 +741,12 @@ impl Automap {
         cheats_allowed: bool,
     ) -> bool {
         let mut rc = true;
+        let pan = self.pan_map_delta();
         match byte {
             KEY_RIGHTARROW => {
                 self.held_right = true;
                 if !self.followplayer {
-                    self.m_paninc.x = self.ftom(F_PANINC);
+                    self.m_paninc.x = pan.x;
                 } else {
                     rc = false;
                 }
@@ -735,7 +754,7 @@ impl Automap {
             KEY_LEFTARROW => {
                 self.held_left = true;
                 if !self.followplayer {
-                    self.m_paninc.x = -self.ftom(F_PANINC);
+                    self.m_paninc.x = -pan.x;
                 } else {
                     rc = false;
                 }
@@ -743,7 +762,7 @@ impl Automap {
             KEY_UPARROW => {
                 self.held_up = true;
                 if !self.followplayer {
-                    self.m_paninc.y = self.ftom(F_PANINC);
+                    self.m_paninc.y = pan.y;
                 } else {
                     rc = false;
                 }
@@ -751,7 +770,7 @@ impl Automap {
             KEY_DOWNARROW => {
                 self.held_down = true;
                 if !self.followplayer {
-                    self.m_paninc.y = -self.ftom(F_PANINC);
+                    self.m_paninc.y = -pan.y;
                 } else {
                     rc = false;
                 }
@@ -782,28 +801,31 @@ impl Automap {
             b'f' => {
                 self.followplayer = !self.followplayer;
                 self.f_oldloc_x = Fixed(MAXINT);
-                self.pending_message = Some(if self.followplayer {
-                    AMSTR_FOLLOWON
+                let key = if self.followplayer {
+                    "AMSTR_FOLLOWON"
                 } else {
-                    AMSTR_FOLLOWOFF
-                });
+                    "AMSTR_FOLLOWOFF"
+                };
+                self.pending_message = Some(self.deh.string_text(key));
             }
             b'g' => {
                 self.grid = !self.grid;
-                self.pending_message = Some(if self.grid {
-                    AMSTR_GRIDON
+                let key = if self.grid {
+                    "AMSTR_GRIDON"
                 } else {
-                    AMSTR_GRIDOFF
-                });
+                    "AMSTR_GRIDOFF"
+                };
+                self.pending_message = Some(self.deh.string_text(key));
             }
             b'm' => {
                 let num = self.markpointnum;
-                self.pending_message = Some(MARKED_MESSAGES[num]);
+                let msg = format!("{} {}", self.deh.string_text("AMSTR_MARKEDSPOT"), num);
+                self.pending_message = Some(msg);
                 self.add_mark();
             }
             b'c' => {
                 self.clear_marks();
-                self.pending_message = Some(AMSTR_MARKSCLEARED);
+                self.pending_message = Some(self.deh.string_text("AMSTR_MARKSCLEARED"));
             }
             _ => {
                 rc = false;
@@ -1471,16 +1493,106 @@ impl Automap {
         }
     }
 
+    /// Draw a mark patch directly at native target coordinates, scaled from
+    /// its source pixels to the fixed 4:3 virtual UI scale. Bypassing virtual
+    /// 320x200 coordinate rounding keeps marks locked to their native map
+    /// anchor while the camera moves; actual patch dimensions (3x5 in the
+    /// IWADs) are preserved rather than stretched to Vanilla's 5x6 bounds.
+    fn draw_mark_patch(
+        fb: &mut Framebuffer,
+        pal_u32: &[u32; 256],
+        patch: &[u8],
+        top_left_x: i32,
+        top_left_y: i32,
+        content_w: i64,
+        content_h: i64,
+    ) {
+        if content_w <= 0 || content_h <= 0 || patch.len() < 8 {
+            return;
+        }
+        let pw = i16::from_le_bytes([patch[0], patch[1]]) as i32;
+        let ph = i16::from_le_bytes([patch[2], patch[3]]) as i32;
+        if pw <= 0 || ph <= 0 {
+            return;
+        }
+        let dest_w = ((pw as i64 * content_w) / VIRTUAL_WIDTH as i64).max(1) as i32;
+        let dest_h = ((ph as i64 * content_h) / VIRTUAL_HEIGHT as i64).max(1) as i32;
+        let mut pixels: Vec<Option<u8>> = vec![None; (pw as usize).saturating_mul(ph as usize)];
+        for col in 0..pw {
+            let ofs_pos = 8usize.saturating_add(col as usize * 4);
+            if ofs_pos + 4 > patch.len() {
+                break;
+            }
+            let mut pos = u32::from_le_bytes([
+                patch[ofs_pos],
+                patch[ofs_pos + 1],
+                patch[ofs_pos + 2],
+                patch[ofs_pos + 3],
+            ]) as usize;
+            let mut prev_top = -1i32;
+            while pos < patch.len() {
+                let topdelta = patch[pos];
+                if topdelta == 0xff {
+                    break;
+                }
+                if pos + 3 >= patch.len() {
+                    break;
+                }
+                let raw_length = patch[pos + 1] as usize;
+                let data_start = pos + 3;
+                if data_start + raw_length + 1 > patch.len() {
+                    break;
+                }
+                let abs_top = next_patch_post_top(&mut prev_top, topdelta);
+                let length = clip_patch_post_length(ph, abs_top, raw_length);
+                for row in 0..length {
+                    let dst_y = abs_top as usize + row;
+                    if dst_y < ph as usize {
+                        pixels[dst_y * pw as usize + col as usize] =
+                            Some(patch[data_start + row]);
+                    }
+                }
+                pos = data_start + raw_length + 1;
+            }
+        }
+
+        for dy in 0..dest_h {
+            // Pixel-center nearest-neighbor sampling gives a stable bitmap
+            // shape whose top-left edge moves one native pixel at a time.
+            let src_y = (((2 * dy as i64 + 1) * ph as i64) / (2 * dest_h as i64))
+                .clamp(0, ph as i64 - 1) as usize;
+            let dst_y = top_left_y + dy;
+            if dst_y < 0 || dst_y >= fb.height as i32 {
+                continue;
+            }
+            let src_row = src_y * pw as usize;
+            for dx in 0..dest_w {
+                let src_x = (((2 * dx as i64 + 1) * pw as i64) / (2 * dest_w as i64))
+                    .clamp(0, pw as i64 - 1) as usize;
+                let dst_x = top_left_x + dx;
+                if dst_x < 0 || dst_x >= fb.width as i32 {
+                    continue;
+                }
+                if let Some(index) = pixels[src_row + src_x] {
+                    fb.pixels[dst_y as usize * fb.width + dst_x as usize] =
+                        pal_u32[index as usize];
+                }
+            }
+        }
+    }
+
     fn draw_marks(&self, fb: &mut Framebuffer, pal_u32: &[u32; 256]) {
         // Vanilla mark patches are 5x6 virtual pixels (`am_map.c:1315-1316`).
-        // Scale their bounds and drawing to the native 4:3 content pixels.
+        // Scale their fixed native size from the centered 4:3 UI canvas, but
+        // anchor/draw them in native map-frame coordinates so they do not
+        // quantize through the virtual 320x200 grid.
         let layout = fb.layout();
         let content_w = layout.content.width.max(1) as i64;
         let content_h = layout.content.height.max(1) as i64;
         let w = 5;
         let h = 6;
-        let mark_w = (w as i64 * content_w / VIRTUAL_WIDTH as i64) as i32;
-        let mark_h = (h as i64 * content_h / VIRTUAL_HEIGHT as i64) as i32;
+        let mark_w = ((w as i64 * content_w / VIRTUAL_WIDTH as i64) as i32).max(1);
+        let mark_h = ((h as i64 * content_h / VIRTUAL_HEIGHT as i64) as i32).max(1);
         for i in 0..AM_NUMMARKPOINTS {
             if self.markpoints[i].x != Fixed(-1) {
                 let fx = self.cxmtof(self.markpoints[i].x);
@@ -1491,17 +1603,21 @@ impl Automap {
                     && fy <= self.f_h - mark_h
                 {
                     if let Some(patch) = &self.marknums[i] {
-                        // Convert the map-frame-relative anchor to target
-                        // coordinates, then back to the virtual 2D space;
-                        // `draw_patch` scales the patch pixels to the centered
-                        // 4:3 content canvas.
-                        let sx = self.f_x + fx;
-                        let sy = self.f_y + fy;
-                        let vx = (((sx - layout.content.x as i32) as i64 * VIRTUAL_WIDTH as i64)
-                            / content_w) as i32;
-                        let vy = (((sy - layout.content.y as i32) as i64 * VIRTUAL_HEIGHT as i64)
-                            / content_h) as i32;
-                        fb.draw_patch(pal_u32, vx, vy, patch);
+                        let left_offset = if patch.len() >= 8 {
+                            i16::from_le_bytes([patch[4], patch[5]]) as i64
+                        } else {
+                            0
+                        };
+                        let top_offset = if patch.len() >= 8 {
+                            i16::from_le_bytes([patch[6], patch[7]]) as i64
+                        } else {
+                            0
+                        };
+                        let sx = self.f_x + fx
+                            - ((left_offset * content_w) / VIRTUAL_WIDTH as i64) as i32;
+                        let sy = self.f_y + fy
+                            - ((top_offset * content_h) / VIRTUAL_HEIGHT as i64) as i32;
+                        Self::draw_mark_patch(fb, pal_u32, patch, sx, sy, content_w, content_h);
                     }
                 }
             }
@@ -1545,9 +1661,24 @@ impl Automap {
             self.init_variables(body);
         }
 
+        // In follow mode, keep the map camera on the same interpolated view
+        // position used for the player arrow/things. The 35 Hz tic update is
+        // only a fallback; without this, the map steps at tic rate while
+        // markers move at render rate and visibly shake relative to it.
+        if self.followplayer {
+            if let Some(frame) = frame {
+                self.set_follow_target(
+                    f64_to_fixed(frame.view_x),
+                    f64_to_fixed(frame.view_y),
+                );
+            }
+        }
+
         self.sync_palette(pal_u32);
 
-        // Automap is a 4:3 screen: bars outside the centered content stay black.
+        // Automap fills the full-width map band above the status bar. Clear
+        // the whole target black so taller-than-4:3 letterbox rows and the
+        // statusbar band (painted later) stay black.
         fb.clear(pal_u32, 0);
         self.clear_fb(fb, self.colors.background);
         if self.grid {
@@ -1638,20 +1769,20 @@ mod tests {
 
         let _ = am.handle_active_keydown(b'f', &body, false, true);
         assert!(!am.followplayer);
-        assert_eq!(am.take_message(), Some("Follow Mode OFF"));
+        assert_eq!(am.take_message().as_deref(), Some("Follow Mode OFF"));
 
         let _ = am.handle_active_keydown(b'g', &body, false, true);
         assert!(am.grid);
-        assert_eq!(am.take_message(), Some("Grid ON"));
+        assert_eq!(am.take_message().as_deref(), Some("Grid ON"));
 
         let _ = am.handle_active_keydown(b'm', &body, false, true);
-        assert_eq!(am.take_message(), Some("Marked Spot 0"));
+        assert_eq!(am.take_message().as_deref(), Some("Marked Spot 0"));
         assert_eq!(am.markpointnum, 1);
         assert_eq!(am.markpoints[0].x, Fixed::from_int(0));
         assert_eq!(am.markpoints[0].y, Fixed::from_int(0));
 
         let _ = am.handle_active_keydown(b'c', &body, false, true);
-        assert_eq!(am.take_message(), Some("All Marks Cleared"));
+        assert_eq!(am.take_message().as_deref(), Some("All Marks Cleared"));
         assert_eq!(am.markpointnum, 0);
         assert_eq!(am.markpoints[0].x, Fixed(-1));
     }
@@ -1743,7 +1874,9 @@ mod tests {
         let mut fb = Framebuffer::new(fb_w, fb_h);
         fb.clear_u32(sentinel);
         let mut am = Automap::new();
-        am.marknums[0] = Some(crate::render::test_solid_patch(5, 6, 0, 0, 200));
+        // Real AMMNUM patches are 3x5 in the IWADs while Vanilla bounds-checks
+        // against a hardcoded 5x6; preserve the actual patch draw size.
+        am.marknums[0] = Some(crate::render::test_solid_patch(3, 5, 0, 0, 200));
         am.start(1, 1, &level, &body, fb_w, fb_h);
         am.markpoints[0] = mp(0, 0);
         am.markpointnum = 1;
@@ -1764,14 +1897,19 @@ mod tests {
             }
         }
         assert!(min_x != usize::MAX, "mark should be drawn");
-        // The marker anchors at the centered map-frame center (once), not
+        // The marker anchors at the full-width map-frame center (once), not
         // shifted by an extra content.x offset.
         let center_x = layout.content.x + layout.content.width / 2;
         assert!(
             min_x >= center_x - 8 && max_x <= center_x + 40,
-            "mark x range {min_x}..={max_x} around content center {center_x}"
+            "mark x range {min_x}..={max_x} around map center {center_x}"
         );
         assert!(min_y > 0 && max_y < layout.statusbar_top());
+        // Native-sized 3x5 virtual patch at the 1440x1080 content scale.
+        let expected_w = (3 * layout.content.width / VIRTUAL_WIDTH) as usize;
+        let expected_h = (5 * layout.content.height / VIRTUAL_HEIGHT) as usize;
+        assert_eq!(max_x - min_x + 1, expected_w);
+        assert_eq!(max_y - min_y + 1, expected_h);
     }
 
     #[test]
@@ -1802,23 +1940,26 @@ mod tests {
     }
 
     #[test]
-    fn set_window_size_tracks_centered_content_and_status_bar() {
+    fn set_window_size_tracks_full_width_map_and_status_bar() {
         let mut am = Automap::new();
         assert!(am.set_window_size(FrameLayout::new(1440, 1080)));
         assert_eq!((am.f_x, am.f_y), (0, 0));
         assert_eq!(am.f_w, 1440);
         assert_eq!(am.f_h, 907);
-        assert_eq!(am.f_h, native_map_height(1080));
+        assert_eq!(
+            am.f_h,
+            FrameLayout::new(1440, 1080).automap_rect().height as i32
+        );
         // Same dimensions keep the current pan/zoom window untouched.
         am.m_x = Fixed::from_int(123);
         assert!(!am.set_window_size(FrameLayout::new(1440, 1080)));
         assert_eq!(am.m_x, Fixed::from_int(123));
 
-        // 16:9: map area is the centered 1440-wide content, bars stay black.
+        // 16:9: map fills the full 1920px target width above the status bar.
         assert!(am.set_window_size(FrameLayout::new(1920, 1080)));
-        assert_eq!((am.f_x, am.f_y, am.f_w, am.f_h), (240, 0, 1440, 907));
+        assert_eq!((am.f_x, am.f_y, am.f_w, am.f_h), (0, 0, 1920, 907));
 
-        // 5:4: centered vertically within the letterboxed 4:3 content.
+        // 5:4: full width inside the vertically letterboxed content band.
         assert!(am.set_window_size(FrameLayout::new(1280, 1024)));
         assert_eq!((am.f_x, am.f_y, am.f_w, am.f_h), (0, 32, 1280, 806));
 
@@ -1881,7 +2022,7 @@ mod tests {
     }
 
     #[test]
-    fn automap_draw_stays_in_centered_4x3_frame() {
+    fn automap_draw_fills_full_width_map_band_and_keeps_letterbox_bars() {
         let level = test_level();
         let body = test_body();
         let mut pal = [0u32; 256];
@@ -1893,34 +2034,146 @@ mod tests {
 
         for (fb_w, fb_h) in [(1920usize, 1080usize), (1280, 1024)] {
             let layout = FrameLayout::new(fb_w, fb_h);
+            let map_rect = layout.automap_rect();
             let mut fb = Framebuffer::new(fb_w, fb_h);
             fb.clear_u32(sentinel);
             let mut am = Automap::new();
             am.start(1, 1, &level, &body, fb_w, fb_h);
             am.grid = true;
             am.draw(&mut fb, &pal, &level, &body, &mapped);
+            assert_eq!((am.f_x, am.f_y), (0, layout.content.y as i32));
+            assert_eq!(am.f_w, fb_w as i32);
+            assert_eq!(am.f_h, map_rect.height as i32);
 
             let mut map_drawn = false;
+            let mut map_drawn_in_side_bars = false;
             for y in 0..fb_h {
                 for x in 0..fb_w {
                     let px = fb.pixels[y * fb_w + x];
-                    let in_content_x =
-                        x >= layout.content.x && x < layout.content.right();
-                    if !in_content_x
-                        || y < layout.content.y
-                        || y >= layout.content.bottom()
-                    {
-                        assert_eq!(px, pal[0], "{fb_w}x{fb_h} bar ({x},{y})");
-                    } else if y < layout.statusbar_top() {
-                        map_drawn |= px != pal[0];
-                    } else {
+                    if y < layout.content.y || y >= layout.content.bottom() {
+                        assert_eq!(px, pal[0], "{fb_w}x{fb_h} letterbox ({x},{y})");
+                    } else if y >= layout.statusbar_top() {
                         // Statusbar band is left for `StatusBar::draw`.
                         assert_eq!(px, pal[0], "{fb_w}x{fb_h} statusbar ({x},{y})");
+                    } else {
+                        map_drawn |= px != pal[0];
+                        let in_content_x =
+                            x >= layout.content.x && x < layout.content.right();
+                        if !in_content_x && px != pal[0] {
+                            map_drawn_in_side_bars = true;
+                        }
                     }
                 }
             }
-            assert!(map_drawn, "{fb_w}x{fb_h} automap map frame should draw");
+            assert!(map_drawn, "{fb_w}x{fb_h} automap map band should draw");
+            if fb_w > layout.content.width {
+                assert!(
+                    map_drawn_in_side_bars,
+                    "{fb_w}x{fb_h} automap map must extend into widescreen side areas"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn follow_camera_tracks_interpolated_render_position() {
+        let level = test_level();
+        let body = test_body();
+        let mut pal = [0u32; 256];
+        for (i, slot) in pal.iter_mut().enumerate().skip(1) {
+            *slot = 0x0001_0000 | ((i as u32) << 8) | (255 - i as u32);
+        }
+        let mapped = vec![true; level.lines.len()];
+        let mut fb = Framebuffer::new(1920, 1080);
+        let mut am = Automap::new();
+        am.start(1, 1, &level, &body, 1920, 1080);
+
+        let mut frame = RenderFrameState::default();
+        frame.view_x = 64.0;
+        frame.view_y = 0.0;
+        am.draw_interpolated(&mut fb, &pal, &level, &body, &mapped, Some(&frame));
+        let center = am.m_x + half(am.m_w);
+        assert!(
+            (center - Fixed::from_int(64)).0.abs() <= FRACUNIT,
+            "follow camera must center on interpolated view x"
+        );
+        let first_m_x = am.m_x;
+
+        frame.view_x = 96.0;
+        am.draw_interpolated(&mut fb, &pal, &level, &body, &mapped, Some(&frame));
+        assert!(am.m_x > first_m_x, "follow camera must move with frame view");
+
+        // With follow mode off, render frames never move the panned camera.
+        am.followplayer = false;
+        let panned_x = am.m_x;
+        frame.view_x = 200.0;
+        am.draw_interpolated(&mut fb, &pal, &level, &body, &mapped, Some(&frame));
+        assert_eq!(am.m_x, panned_x);
+    }
+
+    #[test]
+    fn pan_speed_scales_evenly_from_320x200_baseline() {
+        let mut am = Automap::new();
+        for (w, h) in [(320i32, 168i32), (640, 403), (1440, 907), (1920, 907)] {
+            am.f_w = w;
+            am.f_h = h;
+            let (sx, sy) = am.pan_step_px();
+            let expected_x =
+                Fixed((((F_PANINC as i64 * w as i64) << FRACBITS) / VIRTUAL_WIDTH as i64) as i32);
+            let expected_y = Fixed(
+                (((F_PANINC as i64 * h as i64) << FRACBITS) / VIRTUAL_VIEW_HEIGHT as i64) as i32,
+            );
+            assert_eq!(sx, expected_x, "x step at {w}x{h}");
+            assert_eq!(sy, expected_y, "y step at {w}x{h}");
+
+            // Screen-relative speed matches the 320x168 map band (320x200
+            // virtual canvas minus the 32-row status bar) at every size.
+            let fx = (sx.0 as f64 / FRACUNIT as f64) / w as f64;
+            let fy = (sy.0 as f64 / FRACUNIT as f64) / h as f64;
+            // Fixed-point division truncates to 1/65536 px; allow that one
+            // quantization step when checking screen-relative equivalents.
+            let tol = 1.0 / (FRACUNIT as f64 * h.min(w) as f64) + 1e-12;
+            assert!((fx - 4.0 / 320.0).abs() < tol, "x fraction at {w}x{h}");
+            assert!((fy - 4.0 / 168.0).abs() < tol, "y fraction at {w}x{h}");
+        }
+
+        // Base resolution reproduces vanilla F_PANINC = 4 (both axes) and
+        // 1080p scales each axis to the same screen-relative speed.
+        let body = test_body();
+        am.active = true;
+        am.followplayer = false;
+        am.f_w = 320;
+        am.f_h = 168;
+        am.scale_mtof = Fixed::ONE;
+        am.scale_ftom = Fixed::ONE;
+        for (key, expected) in [
+            (KEY_RIGHTARROW, mp(Fixed::from_int(4).0, 0)),
+            (KEY_LEFTARROW, mp(-Fixed::from_int(4).0, 0)),
+            (KEY_UPARROW, mp(0, Fixed::from_int(4).0)),
+            (KEY_DOWNARROW, mp(0, -Fixed::from_int(4).0)),
+        ] {
+            am.m_paninc = mp(0, 0);
+            let _ = am.handle_active_keydown(key, &body, false, true);
+            assert_eq!(am.m_paninc, expected);
+        }
+        am.m_paninc = mp(0, 0);
+        am.f_w = 1920;
+        am.f_h = 907;
+        let _ = am.handle_active_keydown(KEY_RIGHTARROW, &body, false, true);
+        assert_eq!(am.m_paninc.x, Fixed::from_int(24));
+        am.m_paninc = mp(0, 0);
+        let _ = am.handle_active_keydown(KEY_UPARROW, &body, false, true);
+        // 4 * 907 / 168 = 21.595238... px, kept fractional.
+        assert_eq!(
+            am.m_paninc.y,
+            Fixed((((4i64 * 907) << FRACBITS) / 168) as i32)
+        );
+
+        // Follow mode consumes arrows without setting a pan increment.
+        am.m_paninc = mp(0, 0);
+        am.followplayer = true;
+        let _ = am.handle_active_keydown(KEY_LEFTARROW, &body, false, true);
+        assert_eq!(am.m_paninc, mp(0, 0));
     }
 
     #[test]

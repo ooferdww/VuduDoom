@@ -2,6 +2,7 @@
 //! `COLORMAP` lighting, per-column occlusion (`ceilingclip`/`floorclip`), and weapon psprites.
 //! Renders directly at the runtime native 4:3 framebuffer resolution.
 
+use std::collections::HashMap;
 use std::time::Instant;
 
 use doom_sim::fixed::Fixed;
@@ -14,7 +15,7 @@ use doom_wad::map::{
 use doom_wad::stack::WadStack;
 
 use crate::render::interp::{f64_to_fixed, rad_to_bam, RenderFrameState};
-use crate::render::textures::{wrap_texture_v, TextureAtlas, WallTexture};
+use crate::render::textures::{normalize_name, wrap_texture_v, TextureAtlas, WallTexture};
 use crate::render::{
     ColorTables, ContentRect, FrameLayout, Framebuffer, ShadeRow, BLACK_PIXEL, VIRTUAL_HEIGHT,
     VIRTUAL_VIEW_HEIGHT, VIRTUAL_WIDTH,
@@ -111,6 +112,266 @@ fn sample_flat_pixel(
     let tx = ((wx as u32) as usize) & 63;
     let ty = ((wy as u32) as usize) & 63;
     row[flat[(ty << 6) | tx] as usize]
+}
+
+/// One 64x64 flat plus a box-filtered mip pyramid (64, 32, 16, 8, 4, 2, 1
+/// texels per side), quantized back to palette indices in unshaded PLAYPAL
+/// RGB space. Level 0 is the exact source flat, so magnified / close-up flats
+/// remain pixel-sharp like Vanilla. Each level is padded to 4096 bytes so
+/// hot-path indexing can mask instead of bounds-checking a sized slice.
+struct FlatMips {
+    levels: [Box<[u8; 4096]>; 7],
+}
+
+impl FlatMips {
+    fn build(base: &[u8; 4096], pal: &[u32; 256]) -> Self {
+        let mut levels: [Box<[u8; 4096]>; 7] =
+            std::array::from_fn(|_| Box::new([0u8; 4096]));
+        levels[0].copy_from_slice(base);
+        for level in 1..=6usize {
+            let size = 64 >> level;
+            let block = 1usize << level;
+            let area = (block * block) as u32;
+            let half = area / 2;
+            for ty in 0..size {
+                for tx in 0..size {
+                    let mut sr = 0u32;
+                    let mut sg = 0u32;
+                    let mut sb = 0u32;
+                    for by in 0..block {
+                        let row_start = (ty * block + by) * 64 + tx * block;
+                        for bx in 0..block {
+                            let rgb = pal[base[row_start + bx] as usize];
+                            sr += (rgb >> 16) & 0xFF;
+                            sg += (rgb >> 8) & 0xFF;
+                            sb += rgb & 0xFF;
+                        }
+                    }
+                    let r = ((sr + half) / area) as i32;
+                    let g = ((sg + half) / area) as i32;
+                    let b = ((sb + half) / area) as i32;
+                    let mut best = 0usize;
+                    let mut best_d = i32::MAX;
+                    for (idx, &color) in pal.iter().enumerate() {
+                        let dr = (((color >> 16) & 0xFF) as i32) - r;
+                        let dg = (((color >> 8) & 0xFF) as i32) - g;
+                        let db = ((color & 0xFF) as i32) - b;
+                        let d = dr * dr + dg * dg + db * db;
+                        if d < best_d {
+                            best_d = d;
+                            best = idx;
+                            if d == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    levels[level][ty * size + tx] = best as u8;
+                }
+            }
+        }
+        Self { levels }
+    }
+}
+
+/// Maximum vertical footprint samples per flat pixel (anisotropic cap).
+const MAX_FLAT_TAPS: usize = 8;
+
+/// Per-row anisotropic flat filter setup. Floors/ceilings have a highly
+/// anisotropic screen-space footprint: the horizontal texel step is
+/// `dist / focal_x`, while the vertical (depth) step is `(dist / dy) *
+/// |ray_dir|`. An isotropic mip alone destroys horizontal detail, so the mip
+/// level prefilters the minor (horizontal) axis (with the vertical axis capped
+/// to `MAX_FLAT_TAPS` prefiltered texels), and the remaining vertical extent
+/// is integrated with evenly spaced taps along the row's depth direction.
+#[derive(Clone, Copy)]
+struct FlatFilter {
+    level: usize,
+    taps: usize,
+    first_dist: f64,
+    step: f64,
+}
+
+#[inline]
+fn flat_filter_for_row(
+    dist: f64,
+    focal_x: f64,
+    dy: f64,
+    is_ceil: bool,
+    max_dir: f64,
+) -> FlatFilter {
+    let dstep = (dist / dy) * if is_ceil { 1.0 } else { -1.0 };
+    let horiz = dist / focal_x;
+    let vert = (dist / dy) * max_dir;
+    let base = horiz.max(vert / MAX_FLAT_TAPS as f64);
+    let level = if base <= 1.0 {
+        0
+    } else {
+        (base.log2().ceil() as usize).min(6)
+    };
+    let mip = (1u32 << level) as f64;
+    let taps = ((vert / mip).ceil() as usize).clamp(1, MAX_FLAT_TAPS);
+    let first_dist = if taps > 1 {
+        let inv_n = 1.0 / taps as f64;
+        dist + (0.5 * inv_n - 0.5) * dstep
+    } else {
+        dist
+    };
+    FlatFilter {
+        level,
+        taps,
+        first_dist,
+        step: if taps > 1 { dstep } else { 0.0 },
+    }
+}
+
+/// Average a fixed number `N` of evenly spaced taps along one flat pixel's
+/// vertical footprint. `N` is a const generic so the loop fully unrolls.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn sample_flat_taps<const N: usize>(
+    tex: &[u8; 4096],
+    coord_shift: u32,
+    row_shift: u32,
+    mask: u32,
+    row: &[u32; 256],
+    vx: f64,
+    neg_vy: f64,
+    dx: f64,
+    dy: f64,
+    first_dist: f64,
+    step: f64,
+) -> u32 {
+    let mut sr = 0u32;
+    let mut sg = 0u32;
+    let mut sb = 0u32;
+    let mut wx = vx + dx * first_dist;
+    let mut wy = neg_vy - dy * first_dist;
+    let step_x = dx * step;
+    let step_y = -dy * step;
+    for _ in 0..N {
+        let tx = ((floor_to_i32(wx) as u32) >> coord_shift) & mask;
+        let ty = ((floor_to_i32(wy) as u32) >> coord_shift) & mask;
+        let idx = (((ty << row_shift) | tx) as usize) & 4095;
+        let color = row[tex[idx] as usize];
+        sr += (color >> 16) & 0xFF;
+        sg += (color >> 8) & 0xFF;
+        sb += color & 0xFF;
+        wx += step_x;
+        wy += step_y;
+    }
+    let inv = ((65536 + (N as u32) / 2) / N as u32).max(1);
+    let r = ((sr * inv + 32768) >> 16) & 0xFF;
+    let g = ((sg * inv + 32768) >> 16) & 0xFF;
+    let b = ((sb * inv + 32768) >> 16) & 0xFF;
+    (r << 16) | (g << 8) | b
+}
+
+/// Bilinear sample of one flat mip level in shaded RGB. `coord_shift` is the
+/// mip block size as a power of two, so a world texel coordinate `f` maps to
+/// `f / 2^coord_shift - 0.5` in mip-texel-center space (level 0 keeps the
+/// half-texel alignment of the nearest path).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn sample_flat_bilinear(
+    tex: &[u8; 4096],
+    coord_shift: u32,
+    row_shift: u32,
+    mask: u32,
+    row: &[u32; 256],
+    fx: f64,
+    fy: f64,
+) -> u32 {
+    let inv_block = 1.0 / ((1u32 << coord_shift) as f64);
+    let u = fx * inv_block - 0.5;
+    let v = fy * inv_block - 0.5;
+    let ix = floor_to_i32(u);
+    let iy = floor_to_i32(v);
+    let frac_x = (u - ix as f64).clamp(0.0, 1.0);
+    let frac_y = (v - iy as f64).clamp(0.0, 1.0);
+    let wx = (frac_x * 256.0) as u32;
+    let wy = (frac_y * 256.0) as u32;
+    let wx0 = 256 - wx;
+    let wy0 = 256 - wy;
+
+    let tx0 = ((ix as u32) >> coord_shift) & mask;
+    let ty0 = ((iy as u32) >> coord_shift) & mask;
+    let tx1 = (tx0 + 1) & mask;
+    let ty1 = (ty0 + 1) & mask;
+    let row0 = (ty0 << row_shift) as usize;
+    let row1 = (ty1 << row_shift) as usize;
+    let c00 = row[tex[row0 | tx0 as usize] as usize];
+    let c01 = row[tex[row0 | tx1 as usize] as usize];
+    let c10 = row[tex[row1 | tx0 as usize] as usize];
+    let c11 = row[tex[row1 | tx1 as usize] as usize];
+
+    // Blend packed R/B pairs and G separately. Each weighted sum stays below
+    // 65536 per channel (weights sum to 256), so packed channels never carry.
+    let rb00 = c00 & 0x00FF00FF;
+    let rb01 = c01 & 0x00FF00FF;
+    let rb10 = c10 & 0x00FF00FF;
+    let rb11 = c11 & 0x00FF00FF;
+    let top_rb = ((rb00 * wx0 + rb01 * wx) >> 8) & 0x00FF00FF;
+    let bot_rb = ((rb10 * wx0 + rb11 * wx) >> 8) & 0x00FF00FF;
+    let rb = ((top_rb * wy0 + bot_rb * wy) >> 8) & 0x00FF00FF;
+
+    let g00 = (c00 >> 8) & 0xFF;
+    let g01 = (c01 >> 8) & 0xFF;
+    let g10 = (c10 >> 8) & 0xFF;
+    let g11 = (c11 >> 8) & 0xFF;
+    let top_g = (g00 * wx0 + g01 * wx) >> 8;
+    let bot_g = (g10 * wx0 + g11 * wx) >> 8;
+    let g = ((top_g * wy0 + bot_g * wy) >> 8) & 0xFF;
+
+    (rb & 0x00FF0000) | (g << 8) | (rb & 0xFF)
+}
+
+/// Anisotropic flat sample: bilinear magnification when the footprint fits in
+/// one mip texel, otherwise average the row's vertical footprint taps.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn sample_flat_pixel_filtered(
+    tex: &[u8; 4096],
+    coord_shift: u32,
+    row_shift: u32,
+    mask: u32,
+    row: &[u32; 256],
+    vx: f64,
+    neg_vy: f64,
+    dx: f64,
+    dy: f64,
+    filter: &FlatFilter,
+) -> u32 {
+    if filter.taps == 1 {
+        let fx = vx + dx * filter.first_dist;
+        let fy = neg_vy - dy * filter.first_dist;
+        return sample_flat_bilinear(tex, coord_shift, row_shift, mask, row, fx, fy);
+    }
+    macro_rules! sample {
+        ($n:literal) => {
+            sample_flat_taps::<$n>(
+                tex,
+                coord_shift,
+                row_shift,
+                mask,
+                row,
+                vx,
+                neg_vy,
+                dx,
+                dy,
+                filter.first_dist,
+                filter.step,
+            )
+        };
+    }
+    match filter.taps {
+        2 => sample!(2),
+        3 => sample!(3),
+        4 => sample!(4),
+        5 => sample!(5),
+        6 => sample!(6),
+        7 => sample!(7),
+        _ => sample!(8),
+    }
 }
 
 /// Perspective parameters for one 3D viewport. `focal_x_native`/`focal_y` are
@@ -1153,6 +1414,8 @@ pub struct ViewportRenderer {
     fuzz_colheight: i32,
     /// Render-side `ML_MAPPED` equivalent: lines that have been visibly rendered.
     mapped_lines: Vec<bool>,
+    /// Lazily built per-flat mip pyramids for the optional anisotropic filter.
+    flat_mips: HashMap<[u8; 8], FlatMips>,
 }
 
 impl ViewportRenderer {
@@ -1179,6 +1442,7 @@ impl ViewportRenderer {
             fuzzpos: 0,
             fuzz_colheight: 0,
             mapped_lines: Vec::new(),
+            flat_mips: HashMap::new(),
         }
     }
 
@@ -1512,7 +1776,7 @@ impl RenderMap {
                 ceil_pic: s.ceiling_pic,
                 floor_flat: atlas.get_or_load_flat(stack, &s.floor_pic).copied(),
                 ceil_flat: atlas.get_or_load_flat(stack, &s.ceiling_pic).copied(),
-                ceil_is_sky: s.ceiling_pic.starts_with(b"F_SKY1"),
+                ceil_is_sky: doom_sim::level::is_sky_flat(&s.ceiling_pic),
             })
             .collect();
 
@@ -1641,6 +1905,8 @@ struct RenderCtx<'a> {
     fuzzpos: &'a mut usize,
     fuzz_colheight: &'a mut i32,
     mapped_lines: &'a mut Vec<bool>,
+    flat_mips: &'a mut HashMap<[u8; 8], FlatMips>,
+    aniso_flats: bool,
     stats: Option<&'a mut ViewportStats>,
 }
 
@@ -2018,6 +2284,7 @@ impl<'a> RenderCtx<'a> {
         let sin_a = self.sin_a;
         let extralight = self.extralight;
         let fixed_colormap = self.fixed_colormap;
+        let aniso_flats = self.aniso_flats;
         let tables = self.tables;
         let atlas = self.atlas;
         let rmap = self.rmap;
@@ -2062,20 +2329,22 @@ impl<'a> RenderCtx<'a> {
             let light_level = visplanes[i].light_level;
             let pic = visplanes[i].pic;
             let sec_idx = visplanes[i].sector_idx;
-            let flat = if is_sky {
+            let flat_entry: Option<([u8; 8], &[u8; 4096])> = if is_sky {
                 None
             } else {
                 atlas
                     .get_flat_animated(&pic, level.level_time)
                     .or_else(|| {
                         let svis = rmap.sectors.get(sec_idx)?;
-                        if is_ceil {
+                        let base = if is_ceil {
                             svis.ceil_flat.as_ref()
                         } else {
                             svis.floor_flat.as_ref()
-                        }
+                        }?;
+                        Some((normalize_name(&pic), base))
                     })
             };
+            let flat = flat_entry.map(|(_, f)| f);
             let plane_dz = if is_ceil {
                 height_f - vz
             } else {
@@ -2084,6 +2353,19 @@ impl<'a> RenderCtx<'a> {
             if !is_sky && plane_dz <= 0.01 {
                 continue;
             }
+            let flat_mips_ref = if aniso_flats {
+                if let Some((key, base)) = flat_entry {
+                    let cache = &mut *self.flat_mips;
+                    if !cache.contains_key(&key) {
+                        cache.insert(key, FlatMips::build(base, &tables.pal_u32));
+                    }
+                    cache.get(&key)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
 
             ps.prepare_rows(render_width, view_h);
             let mut y_lo = view_h as i32;
@@ -2214,6 +2496,15 @@ impl<'a> RenderCtx<'a> {
                     ps.prepare_directions(render_width, half_w, focal_x, cos_a, sin_a);
                     dirs_ready = true;
                 }
+                let max_dir = if aniso_flats {
+                    ps.dir_x[scan_min..=scan_max]
+                        .iter()
+                        .zip(&ps.dir_y[scan_min..=scan_max])
+                        .map(|(&dx, &dy)| (dx * dx + dy * dy).sqrt())
+                        .fold(1.0_f64, f64::max)
+                } else {
+                    1.0
+                };
                 let zlight = PreparedZLight::new(fixed_colormap, extralight, light_level);
                 let plane_scale = plane_dz * focal_y;
                 for y in y_lo..y_hi {
@@ -2227,6 +2518,8 @@ impl<'a> RenderCtx<'a> {
                         continue;
                     }
                     let dist = plane_scale / dy;
+                    let filter =
+                        aniso_flats.then(|| flat_filter_for_row(dist, focal_x, dy, is_ceil, max_dir));
                     let shade = zlight.shade(dist);
                     let row_ref = tables.row(shade);
                     let y_dst = view_y + y as usize;
@@ -2241,7 +2534,79 @@ impl<'a> RenderCtx<'a> {
                             return;
                         }
                         let row = &mut pixels[row_base..row_base + fb_width];
-                        if let Some(f) = flat {
+                        if let (Some(mips), Some(filter)) = (flat_mips_ref, filter.as_ref()) {
+                            let level = filter.level;
+                            let coord_shift = level as u32;
+                            let row_shift = 6 - level as u32;
+                            let mask = (64u32 >> level) - 1;
+                            let tex: &[u8; 4096] = &mips.levels[level];
+                            if detail_shift == 0 {
+                                let end_clip = (xe + 1).min(fb_width.saturating_sub(view_x));
+                                if xs >= end_clip {
+                                    return;
+                                }
+                                let dst = &mut row[(view_x + xs)..(view_x + end_clip)];
+                                let dx_run = &dir_x[xs..end_clip];
+                                let dy_run = &dir_y[xs..end_clip];
+                                let vx_run = vx;
+                                let neg_vy = -vy;
+                                let row_run = row_ref;
+                                let mut dst_chunks = dst.chunks_exact_mut(4);
+                                let mut dx_chunks = dx_run.chunks_exact(4);
+                                let mut dy_chunks = dy_run.chunks_exact(4);
+                                for ((dst4, dx4), dy4) in (&mut dst_chunks)
+                                    .zip(&mut dx_chunks)
+                                    .zip(&mut dy_chunks)
+                                {
+                                    let p0 = sample_flat_pixel_filtered(
+                                        tex, coord_shift, row_shift, mask, row_run, vx_run,
+                                        neg_vy, dx4[0], dy4[0], filter,
+                                    );
+                                    let p1 = sample_flat_pixel_filtered(
+                                        tex, coord_shift, row_shift, mask, row_run, vx_run,
+                                        neg_vy, dx4[1], dy4[1], filter,
+                                    );
+                                    let p2 = sample_flat_pixel_filtered(
+                                        tex, coord_shift, row_shift, mask, row_run, vx_run,
+                                        neg_vy, dx4[2], dy4[2], filter,
+                                    );
+                                    let p3 = sample_flat_pixel_filtered(
+                                        tex, coord_shift, row_shift, mask, row_run, vx_run,
+                                        neg_vy, dx4[3], dy4[3], filter,
+                                    );
+                                    dst4[0] = p0;
+                                    dst4[1] = p1;
+                                    dst4[2] = p2;
+                                    dst4[3] = p3;
+                                }
+                                let dst_tail = dst_chunks.into_remainder();
+                                let dx_tail = dx_chunks.remainder();
+                                let dy_tail = dy_chunks.remainder();
+                                for ((dst_px, &dx), &dy) in
+                                    dst_tail.iter_mut().zip(dx_tail).zip(dy_tail)
+                                {
+                                    *dst_px = sample_flat_pixel_filtered(
+                                        tex, coord_shift, row_shift, mask, row_run, vx_run,
+                                        neg_vy, dx, dy, filter,
+                                    );
+                                }
+                            } else {
+                                for x in xs..=xe {
+                                    let dst_x = view_x + (x << detail_shift);
+                                    if dst_x >= fb_width {
+                                        break;
+                                    }
+                                    let px = sample_flat_pixel_filtered(
+                                        tex, coord_shift, row_shift, mask, row_ref, vx, -vy,
+                                        dir_x[x], dir_y[x], filter,
+                                    );
+                                    row[dst_x] = px;
+                                    if dst_x + 1 < fb_width {
+                                        row[dst_x + 1] = px;
+                                    }
+                                }
+                            }
+                        } else if let Some(f) = flat {
                             if detail_shift == 0 {
                                 let end_clip = (xe + 1).min(fb_width.saturating_sub(view_x));
                                 if xs >= end_clip {
@@ -2364,7 +2729,7 @@ impl<'a> RenderCtx<'a> {
         let light_level = front_sec.light_level;
 
         let floorplane = if front_floor_f < self.vz {
-            let floor_is_sky = floor_pic.starts_with(b"F_SKY1");
+            let floor_is_sky = doom_sim::level::is_sky_flat(&floor_pic);
             Some(self.find_plane(
                 front_floor_f,
                 floor_pic,
@@ -4081,7 +4446,7 @@ fn draw_player_sprites(
     let ps_sx = frame.ps_sx;
     let ps_sy = frame.ps_sy;
 
-    if let Some(frame) = body.weapons.weapon_frame(level.level_time) {
+    if let Some(frame) = body.weapons.weapon_frame(&level.tables, level.level_time) {
         draw_psprite(
             fb,
             tables,
@@ -4099,7 +4464,7 @@ fn draw_player_sprites(
             fuzz_colheight,
         );
     }
-    if let Some(frame) = body.weapons.flash_frame() {
+    if let Some(frame) = body.weapons.flash_frame(&level.tables) {
         draw_psprite(
             fb,
             tables,
@@ -4132,6 +4497,7 @@ pub fn render_viewport(
     atlas: &TextureAtlas,
     screenblocks: u8,
     detail_level: u8,
+    aniso_flats: bool,
     mut stats: Option<&mut ViewportStats>,
 ) {
     let layout = fb.layout();
@@ -4241,6 +4607,8 @@ pub fn render_viewport(
         fuzzpos: &mut renderer.fuzzpos,
         fuzz_colheight: &mut renderer.fuzz_colheight,
         mapped_lines: &mut renderer.mapped_lines,
+        flat_mips: &mut renderer.flat_mips,
+        aniso_flats,
         stats,
     };
 

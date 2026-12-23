@@ -1,9 +1,9 @@
 //! Vanilla Doom `p_mobj.c` mobj lifecycle, movement, state machine, and Nightmare respawn.
 
-use crate::collision::{check_position_mobj, try_move_mobj};
+use crate::collision::{check_position_mobj, slide_move_mobj, try_move_mobj};
 use crate::compat::CompatFlags;
 use crate::fixed::{Fixed, FRACUNIT};
-use crate::info::{state_tics, Action, MobjType, StateNum, MOBJINFO, STATES};
+use crate::info::{Action, MobjType, StateNum};
 use crate::level::{approx_distance, Level, ThinkerRef};
 use crate::player::{PlayerBody, FRICTION, MAXMOVE, STOPSPEED};
 use crate::rng::DoomRng;
@@ -35,10 +35,10 @@ pub fn spawn_mobj(
     mobj_type: MobjType,
     rng: &mut DoomRng,
 ) -> usize {
-    let info = &MOBJINFO[mobj_type as usize];
-    let st = &STATES[info.spawnstate as usize];
+    let info = level.tables.mobjinfo[mobj_type as usize];
+    let st = level.tables.states[info.spawnstate as usize];
     let fast_monsters = level.fastparm || level.skill == 4;
-    let tics = state_tics(info.spawnstate, fast_monsters);
+    let tics = level.tables.state_tics(info.spawnstate, fast_monsters);
     let reactiontime = if level.skill == 4 {
         0
     } else {
@@ -175,8 +175,8 @@ pub fn respawn_specials(level: &mut Level, rng: &mut DoomRng) {
     let fog_idx = spawn_mobj(level, x, y, floorz, MobjType::MT_IFOG, rng);
     level.emit_mobj_sound(fog_idx, crate::sound::SfxId::Itmbk);
 
-    if let Some(mobj_type) = crate::info::mobj_type_by_doomednum(entry.spawnpoint.kind) {
-        let info = &MOBJINFO[mobj_type as usize];
+    if let Some(mobj_type) = level.tables.mobj_type_by_doomednum(entry.spawnpoint.kind) {
+        let info = level.tables.mobjinfo[mobj_type as usize];
         let z = if (info.flags & crate::info::MF_SPAWNCEILING) != 0 {
             ONCEILINGZ
         } else {
@@ -207,8 +207,8 @@ pub fn set_mobj_state(
             return false;
         }
 
-        let st = &STATES[state as usize];
-        let tics = state_tics(state, level.fastparm || level.skill == 4);
+        let st = level.tables.states[state as usize];
+        let tics = level.tables.state_tics(state, level.fastparm || level.skill == 4);
         {
             let mo = &mut level.things[idx];
             mo.state = state;
@@ -234,6 +234,84 @@ pub fn set_mobj_state(
     true
 }
 
+/// Vanilla `P_SetMobjState` (`doom_og/p_mobj.c:54-84`) for the player's own
+/// `mobj_t` (`player->mo`), which Vudu stores in `PlayerBody` rather than in
+/// `Level::things`. Cycles 0-tic states and runs state actions using the active
+/// DeH tables.
+pub fn set_player_state(
+    level: &mut Level,
+    body: &mut PlayerBody,
+    mut state: StateNum,
+    rng: &mut DoomRng,
+) -> bool {
+    loop {
+        if state == StateNum::S_NULL {
+            body.state = StateNum::S_NULL;
+            body.tics = -1;
+            return false;
+        }
+        let Some(st) = level.tables.states.get(state as usize).copied() else {
+            body.state = StateNum::S_NULL;
+            body.tics = -1;
+            return false;
+        };
+        body.state = state;
+        body.tics = st.tics;
+        if st.action != Action::None {
+            dispatch_player_action(level, body, st.action, rng);
+        }
+        state = st.nextstate;
+        if body.tics != 0 {
+            break;
+        }
+    }
+    true
+}
+
+/// Player-mobj action dispatch (subset of `p_enemy.c` / `p_pspr.c` actions
+/// that can be assigned to player states; state actions on `player->mo` take
+/// the mobj pointer, not `player_t`).
+fn dispatch_player_action(
+    level: &mut Level,
+    body: &mut PlayerBody,
+    action: Action,
+    _rng: &mut DoomRng,
+) {
+    use crate::intermission::ExitKind;
+    match action {
+        Action::A_BrainDie => level.exit_requested = Some(ExitKind::Normal),
+        Action::A_Pain => {
+            let sfx = level.tables.mobjinfo[MobjType::MT_PLAYER as usize].painsound;
+            level.emit_sound(sfx, crate::sound::SoundOrigin::Player);
+            body.pain_sound_tics = 0;
+        }
+        Action::A_XScream => {
+            let sfx = body
+                .pending_death_sfx
+                .take()
+                .unwrap_or(crate::sound::SfxId::Slop);
+            level.emit_sound(sfx, crate::sound::SoundOrigin::Player);
+            body.death_sound_tics = 0;
+        }
+        Action::A_PlayerScream => {
+            let sfx = body.pending_death_sfx.take().unwrap_or_else(|| {
+                if level.is_commercial && body.mobj_health < -50 {
+                    crate::sound::SfxId::Pdiehi
+                } else {
+                    crate::sound::SfxId::Pldeth
+                }
+            });
+            level.emit_sound(sfx, crate::sound::SoundOrigin::Player);
+            body.death_sound_tics = 0;
+        }
+        Action::A_Fall => {
+            // Vanilla clears `MF_SOLID`; Vudu's player collision/death path
+            // already treats `PlayerState::Dead` as non-solid.
+        }
+        _ => {}
+    }
+}
+
 /// Action dispatcher called from `set_mobj_state` (`doom_og/p_mobj.c:72`).
 fn dispatch_action(
     level: &mut Level,
@@ -243,7 +321,6 @@ fn dispatch_action(
     rng: &mut DoomRng,
 ) {
     use crate::enemy;
-
     match action {
         Action::A_Look => enemy::a_look(level, body, idx, rng),
         Action::A_Chase => enemy::a_chase(level, body, idx, rng),
@@ -324,7 +401,7 @@ pub fn explode_missile_mobj(
     level.things[idx].momz = Fixed::ZERO;
 
     let mobj_type = level.things[idx].mobj_type;
-    let info = &MOBJINFO[mobj_type as usize];
+    let info = level.tables.mobjinfo[mobj_type as usize];
     let deathstate = info.deathstate;
     let deathsound = info.deathsound;
 
@@ -347,16 +424,35 @@ pub fn explode_missile_mobj(
 }
 
 /// Vanilla `P_XYMovement` (`doom_og/p_mobj.c:114-241`) for non-player mobjs.
-pub fn xy_movement(level: &mut Level, body: &mut PlayerBody, idx: usize, rng: &mut DoomRng) {
+pub fn xy_movement(
+    level: &mut Level,
+    body: &mut PlayerBody,
+    idx: usize,
+    rng: &mut DoomRng,
+    cmds: &[crate::demo::TicCmd; crate::player::MAXPLAYERS],
+) {
     let (momx, momy, flags) = {
         let mo = &level.things[idx];
         (mo.momx, mo.momy, mo.flags)
+    };
+    // Earlier Player 1/2/3/4 starts remain live `MT_PLAYER` mobjs with
+    // `mobj->player` set in Vanilla. They use player movement semantics
+    // (`P_XYMovement` slide-on-block and `player->cmd` friction check).
+    let voodoo_owner = if level.things[idx].is_voodoo_doll {
+        let kind = level.things[idx].spawnpoint.kind;
+        Some(if (1..=4).contains(&kind) {
+            (kind - 1) as usize
+        } else {
+            level.consoleplayer
+        })
+    } else {
+        None
     };
 
     if momx.0 == 0 && momy.0 == 0 {
         if (flags & MF_SKULLFLY) != 0 {
             // The skull slammed into something (1-tic delayed clear on wall hit).
-            let spawnstate = MOBJINFO[level.things[idx].mobj_type as usize].spawnstate;
+            let spawnstate = level.tables.mobjinfo[level.things[idx].mobj_type as usize].spawnstate;
             {
                 let mo = &mut level.things[idx];
                 mo.flags &= !MF_SKULLFLY;
@@ -397,7 +493,10 @@ pub fn xy_movement(level: &mut Level, body: &mut PlayerBody, idx: usize, rng: &m
             if !level.things[idx].active {
                 return;
             }
-            if (level.things[idx].flags & MF_MISSILE) != 0 {
+            if voodoo_owner.is_some() {
+                // Vanilla `P_XYMovement`: `if (mo->player) P_SlideMove(mo)`.
+                slide_move_mobj(level, body, idx, rng);
+            } else if (level.things[idx].flags & MF_MISSILE) != 0 {
                 // Hack to prevent missiles exploding against the sky.
                 // Vanilla reads the global `ceilingline` here (`doom_og/p_map.c:63,230,400`,
                 // `doom_og/p_mobj.c:176`), which a re-entrant `P_CheckPosition`
@@ -453,7 +552,19 @@ pub fn xy_movement(level: &mut Level, body: &mut PlayerBody, idx: usize, rng: &m
     }
 
     let (cur_momx, cur_momy) = (mo.momx, mo.momy);
-    if cur_momx > -STOPSPEED && cur_momx < STOPSPEED && cur_momy > -STOPSPEED && cur_momy < STOPSPEED {
+    let cmd_stopped = match voodoo_owner {
+        None => true,
+        Some(pi) => {
+            let c = &cmds[pi.min(crate::player::MAXPLAYERS - 1)];
+            c.forward_move == 0 && c.side_move == 0
+        }
+    };
+    if cur_momx > -STOPSPEED
+        && cur_momx < STOPSPEED
+        && cur_momy > -STOPSPEED
+        && cur_momy < STOPSPEED
+        && cmd_stopped
+    {
         level.things[idx].momx = Fixed::ZERO;
         level.things[idx].momy = Fixed::ZERO;
     } else {
@@ -593,7 +704,7 @@ pub fn nightmare_respawn(level: &mut Level, body: &mut PlayerBody, idx: usize, r
     level.emit_mobj_sound(fog2_idx, SfxId::Telept);
 
     // Spawn the new monster
-    let info = &MOBJINFO[mobj_type as usize];
+    let info = level.tables.mobjinfo[mobj_type as usize];
     let z = if (info.flags & MF_SPAWNCEILING) != 0 {
         ONCEILINGZ
     } else {
@@ -640,15 +751,18 @@ pub fn run_thinkers(
                             level.emit_sound(sfx, crate::sound::SoundOrigin::Player);
                         }
                     }
-                    // Vanilla player mobj thinker: `S_PLAY_PAIN` (4 tics) ->
-                    // `S_PLAY_PAIN2` (`A_Pain` -> `S_StartSound(player->mo, sfx_plpain)`).
-                    if body.pain_sound_tics > 0 {
-                        body.pain_sound_tics -= 1;
-                        if body.pain_sound_tics == 0 {
-                            level.emit_sound(
-                                crate::sound::SfxId::Plpain,
-                                crate::sound::SoundOrigin::Player,
-                            );
+                    // Vanilla `P_MobjThinker` (`p_mobj.c:441-449`): state
+                    // cycling and action dispatch run after XY/Z movement.
+                    if body.tics != -1 {
+                        body.tics -= 1;
+                        if body.tics == 0 {
+                            let next = level
+                                .tables
+                                .states
+                                .get(body.state as usize)
+                                .map(|s| s.nextstate)
+                                .unwrap_or(StateNum::S_NULL);
+                            let _ = set_player_state(level, body, next, rng);
                         }
                     }
                 }
@@ -659,7 +773,7 @@ pub fn run_thinkers(
             }
             ThinkerRef::Mobj(idx) => {
                 if idx < level.things.len() && level.things[idx].active {
-                    mobj_thinker(level, body, idx, leveltime, rng);
+                    mobj_thinker(level, body, idx, leveltime, rng, cmds);
                 }
             }
             ThinkerRef::Door(idx) => {
@@ -684,7 +798,7 @@ pub fn run_thinkers(
 
     // Lazy removal of inactive thinkers while preserving exact FIFO order.
     level.thinker_order.retain(|t| match *t {
-        ThinkerRef::Player(pi) => true,
+        ThinkerRef::Player(_pi) => true,
         ThinkerRef::Mobj(idx) => idx < level.things.len() && level.things[idx].active,
         ThinkerRef::Door(idx) => idx < level.doors.len() && level.doors[idx].active,
         ThinkerRef::Floor(idx) => idx < level.floors.len() && level.floors[idx].active,
@@ -701,6 +815,7 @@ pub fn mobj_thinker(
     idx: usize,
     leveltime: u32,
     rng: &mut DoomRng,
+    cmds: &[crate::demo::TicCmd; crate::player::MAXPLAYERS],
 ) {
     if idx >= level.things.len() || !level.things[idx].active {
         return;
@@ -710,7 +825,7 @@ pub fn mobj_thinker(
         || level.things[idx].momy.0 != 0
         || (level.things[idx].flags & MF_SKULLFLY) != 0
     {
-        xy_movement(level, body, idx, rng);
+        xy_movement(level, body, idx, rng, cmds);
         if !level.things[idx].active {
             return;
         }
@@ -727,7 +842,7 @@ pub fn mobj_thinker(
     if level.things[idx].tics != -1 {
         level.things[idx].tics -= 1;
         if level.things[idx].tics == 0 {
-            let next = STATES[level.things[idx].state as usize].nextstate;
+            let next = level.tables.states[level.things[idx].state as usize].nextstate;
             if !set_mobj_state(level, body, idx, next, rng) {
                 return;
             }

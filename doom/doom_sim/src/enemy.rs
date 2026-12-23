@@ -9,7 +9,7 @@ use crate::collision::{
 use crate::compat::CompatFlags;
 use crate::doors::{ev_do_door_by_tag, DoorType};
 use crate::fixed::{Fixed, FRACUNIT};
-use crate::info::{MobjType, StateNum, MOBJINFO, STATES};
+use crate::info::{MobjType, StateNum};
 use crate::inter::{damage_mobj, radius_attack};
 use crate::level::{approx_distance, Level, MAPBLOCKSHIFT};
 use crate::mobj::{remove_mobj, set_mobj_state, spawn_mobj};
@@ -83,7 +83,7 @@ fn target_pos(level: &Level, body: &PlayerBody, t: TargetRef) -> (Fixed, Fixed, 
 fn target_radius(level: &Level, body: &PlayerBody, t: TargetRef) -> Fixed {
     match t {
         TargetRef::Player(pi) => crate::player::pbody(level, body, pi).radius,
-        TargetRef::Mobj(i) => Fixed(MOBJINFO[level.things[i].mobj_type as usize].radius),
+        TargetRef::Mobj(i) => Fixed(level.tables.mobjinfo[level.things[i].mobj_type as usize].radius),
     }
 }
 
@@ -98,7 +98,8 @@ fn target_height(level: &Level, body: &PlayerBody, t: TargetRef) -> Fixed {
 #[inline]
 fn target_health(level: &Level, body: &PlayerBody, t: TargetRef) -> i32 {
     match t {
-        TargetRef::Player(pi) => crate::player::pbody(level, body, pi).health,
+        // Vanilla checks `actor->target->health` (player->mo->health).
+        TargetRef::Player(pi) => crate::player::pbody(level, body, pi).mobj_health,
         TargetRef::Mobj(i) => level.things[i].health,
     }
 }
@@ -106,7 +107,9 @@ fn target_health(level: &Level, body: &PlayerBody, t: TargetRef) -> i32 {
 #[inline]
 fn target_is_shootable(level: &Level, body: &PlayerBody, t: TargetRef) -> bool {
     match t {
-        TargetRef::Player(pi) => crate::player::pbody(level, body, pi).health > 0,
+        // Vanilla `A_Chase`/`A_Look` test `target->flags & MF_SHOOTABLE`, which
+        // follows the main player mobj health (`player->mo->health`).
+        TargetRef::Player(pi) => crate::player::pbody(level, body, pi).mobj_health > 0,
         TargetRef::Mobj(i) => {
             i < level.things.len()
                 && level.things[i].active
@@ -261,7 +264,7 @@ pub fn check_missile_range(
     let (tx, ty, _) = target_pos(level, body, target);
     let mut dist = approx_distance(ax - tx, ay - ty).0 - 64 * FRACUNIT;
 
-    if MOBJINFO[mobj_type as usize].meleestate == StateNum::S_NULL {
+    if level.tables.mobjinfo[mobj_type as usize].meleestate == StateNum::S_NULL {
         dist -= 128 * FRACUNIT;
     }
 
@@ -313,7 +316,7 @@ pub fn p_move(
             mo.movedir,
             mo.x,
             mo.y,
-            MOBJINFO[mo.mobj_type as usize].speed,
+            level.tables.mobjinfo[mo.mobj_type as usize].speed,
         )
     };
 
@@ -502,16 +505,6 @@ pub fn look_for_players(
     actor_idx: usize,
     allaround: bool,
 ) -> bool {
-    look_for_players_traced(level, body, actor_idx, allaround, false)
-}
-
-fn look_for_players_traced(
-    level: &mut Level,
-    body: &PlayerBody,
-    actor_idx: usize,
-    allaround: bool,
-    trace_sim: bool,
-) -> bool {
     let stop = level.things[actor_idx].lastlook.wrapping_sub(1) & 3;
     let mut c = 0;
 
@@ -526,21 +519,8 @@ fn look_for_players_traced(
             }
             let pb = *crate::player::pbody(level, body, pi);
 
-            let trace_this = trace_sim
-                && (level.things[actor_idx].x.0 >> crate::fixed::FRACBITS) == -1392
-                && (level.things[actor_idx].y.0 >> crate::fixed::FRACBITS) == 704;
-            let sighted = if trace_this {
-                if let (Some(s1), Some(s2)) = (
-                    crate::sight::sight_target_for(level, body, TargetRef::Mobj(actor_idx)),
-                    crate::sight::sight_target_for(level, body, TargetRef::Player(pi)),
-                ) {
-                    crate::sight::check_sight_traced(level, s1, s2, true)
-                } else {
-                    false
-                }
-            } else {
-                check_sight_refs(level, body, TargetRef::Mobj(actor_idx), TargetRef::Player(pi))
-            };
+            let sighted =
+                check_sight_refs(level, body, TargetRef::Mobj(actor_idx), TargetRef::Player(pi));
 
             if pb.health > 0 && sighted {
                 let mut can_see = true;
@@ -593,30 +573,12 @@ pub fn a_look(level: &mut Level, body: &mut PlayerBody, actor_idx: usize, rng: &
         }
     }
 
-    if !see_you && !look_for_players_traced(level, body, actor_idx, false, rng.trace_sim) {
+    if !see_you && !look_for_players(level, body, actor_idx, false) {
         return;
     }
 
-    if rng.trace_sim {
-        let mo = &level.things[actor_idx];
-        eprintln!(
-            "[ALOOK] wake idx={} type={:?} sec={} soundtarget={:?} ambush={} see_you={} angle={} lastlook={} player=({},{},{})",
-            actor_idx,
-            mo.mobj_type,
-            sec_idx,
-            soundtarget,
-            (mo.flags & MF_AMBUSH) != 0,
-            see_you,
-            mo.angle,
-            mo.lastlook,
-            body.x.0 >> crate::fixed::FRACBITS,
-            body.y.0 >> crate::fixed::FRACBITS,
-            body.z.0 >> crate::fixed::FRACBITS,
-        );
-    }
-
     let mobj_type = level.things[actor_idx].mobj_type;
-    let info = &MOBJINFO[mobj_type as usize];
+    let info = level.tables.mobjinfo[mobj_type as usize];
     if info.seesound != SfxId::None {
         let sound = match info.seesound {
             SfxId::Posit1 | SfxId::Posit2 | SfxId::Posit3 => match rng.p_random() % 3 {
@@ -678,7 +640,7 @@ pub fn a_chase(level: &mut Level, body: &mut PlayerBody, actor_idx: usize, rng: 
     let valid_target = level.things[actor_idx]
         .target
         .is_some_and(|t| target_is_shootable(level, body, t));
-    let info = &MOBJINFO[level.things[actor_idx].mobj_type as usize];
+    let info = level.tables.mobjinfo[level.things[actor_idx].mobj_type as usize];
 
     if !valid_target {
         if look_for_players(level, body, actor_idx, true) {
@@ -698,38 +660,7 @@ pub fn a_chase(level: &mut Level, body: &mut PlayerBody, actor_idx: usize, rng: 
     }
 
     // Check for melee attack
-    if rng.trace_sim {
-        let mo = &level.things[actor_idx];
-        if (mo.x.0 >> 16) == 605 && (mo.y.0 >> 16) == 1634 {
-            if let Some(target) = mo.target {
-                if let (Some(s1), Some(s2)) = (
-                    crate::sight::sight_target_for(level, body, TargetRef::Mobj(actor_idx)),
-                    crate::sight::sight_target_for(level, body, target),
-                ) {
-                    let _ = crate::sight::check_sight_traced(level, s1, s2, true);
-                }
-            }
-        }
-    }
     if info.meleestate != StateNum::S_NULL && check_melee_range(level, body, actor_idx) {
-        if rng.trace_sim {
-            let mo = &level.things[actor_idx];
-            let (tx, ty, tz) = mo
-                .target
-                .map(|t| target_pos(level, body, t))
-                .unwrap_or((Fixed(0), Fixed(0), Fixed(0)));
-            eprintln!(
-                "[MELEE] idx={} type={:?} pos=({},{},{}) target=({},{},{})",
-                actor_idx,
-                mo.mobj_type,
-                mo.x.0 >> 16,
-                mo.y.0 >> 16,
-                mo.z.0 >> 16,
-                tx.0 >> 16,
-                ty.0 >> 16,
-                tz.0 >> 16
-            );
-        }
         if info.attacksound != SfxId::None {
             emit_mobj_sound(level, actor_idx, info.attacksound);
         }
@@ -738,25 +669,6 @@ pub fn a_chase(level: &mut Level, body: &mut PlayerBody, actor_idx: usize, rng: 
     }
 
     // Check for missile attack
-    if rng.trace_sim {
-        let mo = &level.things[actor_idx];
-        let sight = mo
-            .target
-            .is_some_and(|t| check_sight_refs(level, body, TargetRef::Mobj(actor_idx), t));
-        let mo = &level.things[actor_idx];
-        eprintln!(
-            "[ACHASE] idx={} type={:?} pos=({},{},{}) mc={} rt={} dir={} sight={}",
-            actor_idx,
-            mo.mobj_type,
-            mo.x.0 >> 16,
-            mo.y.0 >> 16,
-            mo.z.0 >> 16,
-            mo.movecount,
-            mo.reactiontime,
-            mo.movedir,
-            sight
-        );
-    }
     if info.missilestate != StateNum::S_NULL {
         let can_missile = if level.skill < 4 && !level.fastparm && level.things[actor_idx].movecount != 0 {
             false
@@ -950,7 +862,7 @@ pub fn a_cpos_refire(
         }
     };
     if stop {
-        let seestate = MOBJINFO[level.things[actor_idx].mobj_type as usize].seestate;
+        let seestate = level.tables.mobjinfo[level.things[actor_idx].mobj_type as usize].seestate;
         set_mobj_state(level, body, actor_idx, seestate, rng);
     }
 }
@@ -976,7 +888,7 @@ pub fn a_spid_refire(
         }
     };
     if stop {
-        let seestate = MOBJINFO[level.things[actor_idx].mobj_type as usize].seestate;
+        let seestate = level.tables.mobjinfo[level.things[actor_idx].mobj_type as usize].seestate;
         set_mobj_state(level, body, actor_idx, seestate, rng);
     }
 }
@@ -1238,7 +1150,7 @@ pub fn a_tracer(level: &mut Level, body: &PlayerBody, actor_idx: usize, rng: &mu
         }
     }
 
-    let speed = Fixed(MOBJINFO[level.things[actor_idx].mobj_type as usize].speed);
+    let speed = Fixed(level.tables.mobjinfo[level.things[actor_idx].mobj_type as usize].speed);
     level.things[actor_idx].angle = an;
     level.things[actor_idx].momx = speed.mul(fine_cosine(an));
     level.things[actor_idx].momy = speed.mul(fine_sine(an));
@@ -1326,7 +1238,7 @@ pub fn a_fat_attack1(
         rng,
     );
     let an = level.things[mo_idx].angle.wrapping_add(FATSPREAD);
-    let speed = Fixed(MOBJINFO[MobjType::MT_FATSHOT as usize].speed);
+    let speed = Fixed(level.tables.mobjinfo[MobjType::MT_FATSHOT as usize].speed);
     level.things[mo_idx].angle = an;
     level.things[mo_idx].momx = speed.mul(fine_cosine(an));
     level.things[mo_idx].momy = speed.mul(fine_sine(an));
@@ -1364,7 +1276,7 @@ pub fn a_fat_attack2(
     let an = level.things[mo_idx]
         .angle
         .wrapping_sub(FATSPREAD.wrapping_mul(2));
-    let speed = Fixed(MOBJINFO[MobjType::MT_FATSHOT as usize].speed);
+    let speed = Fixed(level.tables.mobjinfo[MobjType::MT_FATSHOT as usize].speed);
     level.things[mo_idx].angle = an;
     level.things[mo_idx].momx = speed.mul(fine_cosine(an));
     level.things[mo_idx].momy = speed.mul(fine_sine(an));
@@ -1381,7 +1293,7 @@ pub fn a_fat_attack3(
     let Some(target) = level.things[actor_idx].target else {
         return;
     };
-    let speed = Fixed(MOBJINFO[MobjType::MT_FATSHOT as usize].speed);
+    let speed = Fixed(level.tables.mobjinfo[MobjType::MT_FATSHOT as usize].speed);
 
     let mo1 = spawn_missile(
         level,
@@ -1422,7 +1334,7 @@ pub fn a_skull_attack(
     };
     level.things[actor_idx].flags |= MF_SKULLFLY;
 
-    let atk_sfx = MOBJINFO[level.things[actor_idx].mobj_type as usize].attacksound;
+    let atk_sfx = level.tables.mobjinfo[level.things[actor_idx].mobj_type as usize].attacksound;
     emit_mobj_sound(level, actor_idx, atk_sfx);
     a_face_target(level, body, actor_idx, rng);
 
@@ -1467,8 +1379,8 @@ pub fn a_pain_shoot_skull(
         return;
     }
 
-    let actor_radius = MOBJINFO[level.things[actor_idx].mobj_type as usize].radius;
-    let skull_radius = MOBJINFO[MobjType::MT_SKULL as usize].radius;
+    let actor_radius = level.tables.mobjinfo[level.things[actor_idx].mobj_type as usize].radius;
+    let skull_radius = level.tables.mobjinfo[MobjType::MT_SKULL as usize].radius;
     let prestep = Fixed(4 * FRACUNIT + 3 * (actor_radius + skull_radius) / 2);
 
     let (ax, ay, az, target) = {
@@ -1539,7 +1451,7 @@ pub fn a_vile_chase(
     if movedir != DI_NODIR && movedir < 8 {
         let (ax, ay, speed) = {
             let mo = &level.things[actor_idx];
-            (mo.x, mo.y, MOBJINFO[mo.mobj_type as usize].speed)
+            (mo.x, mo.y, level.tables.mobjinfo[mo.mobj_type as usize].speed)
         };
         let viletryx = Fixed(ax.0.wrapping_add(speed.wrapping_mul(XSPEED[movedir as usize])));
         let viletryy = Fixed(ay.0.wrapping_add(speed.wrapping_mul(YSPEED[movedir as usize])));
@@ -1549,7 +1461,7 @@ pub fn a_vile_chase(
         let yl = (viletryy.0 - level.blockmap.orgy.0 - MAXRADIUS * 2) >> MAPBLOCKSHIFT;
         let yh = (viletryy.0 - level.blockmap.orgy.0 + MAXRADIUS * 2) >> MAPBLOCKSHIFT;
 
-        let vile_radius = MOBJINFO[MobjType::MT_VILE as usize].radius;
+        let vile_radius = level.tables.mobjinfo[MobjType::MT_VILE as usize].radius;
 
         for bx in xl..=xh {
             for by in yl..=yh {
@@ -1570,7 +1482,7 @@ pub fn a_vile_chase(
                     if (tflags & MF_CORPSE) == 0 || ttics != -1 {
                         continue;
                     }
-                    let tinfo = &MOBJINFO[ttype as usize];
+                    let tinfo = level.tables.mobjinfo[ttype as usize];
                     if tinfo.raisestate == StateNum::S_NULL {
                         continue;
                     }
@@ -1601,7 +1513,7 @@ pub fn a_vile_chase(
                     set_mobj_state(level, body, actor_idx, StateNum::S_VILE_HEAL1, rng);
                     emit_mobj_sound(level, ti, SfxId::Slop);
 
-                    let info = &MOBJINFO[level.things[ti].mobj_type as usize];
+                    let info = level.tables.mobjinfo[level.things[ti].mobj_type as usize];
                     set_mobj_state(level, body, ti, info.raisestate, rng);
                     level.things[ti].height = Fixed(level.things[ti].height.0 << 2);
                     level.things[ti].flags = info.flags;
@@ -1719,7 +1631,7 @@ pub fn a_vile_attack(
             }
         }
         TargetRef::Mobj(ti) => {
-            let mass = MOBJINFO[level.things[ti].mobj_type as usize].mass.max(1);
+            let mass = level.tables.mobjinfo[level.things[ti].mobj_type as usize].mass.max(1);
             level.things[ti].momz = Fixed((1000 * FRACUNIT) / mass);
         }
     }
@@ -1751,7 +1663,7 @@ pub fn a_vile_attack(
 /// Vanilla `A_Scream` (`doom_og/p_enemy.c:1535-1569`).
 pub fn a_scream(level: &mut Level, actor_idx: usize, rng: &mut DoomRng) {
     let mobj_type = level.things[actor_idx].mobj_type;
-    let info = &MOBJINFO[mobj_type as usize];
+    let info = level.tables.mobjinfo[mobj_type as usize];
     let sound = match info.deathsound {
         SfxId::None => return,
         SfxId::Podth1 | SfxId::Podth2 | SfxId::Podth3 => match rng.p_random() % 3 {
@@ -1780,7 +1692,7 @@ pub fn a_xscream(level: &mut Level, actor_idx: usize) {
 
 /// Vanilla `A_Pain` (`doom_og/p_enemy.c:1577-1581`).
 pub fn a_pain(level: &mut Level, actor_idx: usize) {
-    let sfx = MOBJINFO[level.things[actor_idx].mobj_type as usize].painsound;
+    let sfx = level.tables.mobjinfo[level.things[actor_idx].mobj_type as usize].painsound;
     emit_mobj_sound(level, actor_idx, sfx);
 }
 
@@ -2020,7 +1932,7 @@ pub fn a_brain_spit(
     level.things[new_idx].target = Some(TargetRef::Mobj(targ_idx));
 
     let momy = level.things[new_idx].momy.0;
-    let state_tics = STATES[level.things[new_idx].state as usize].tics.max(1);
+    let state_tics = level.tables.states[level.things[new_idx].state as usize].tics.max(1);
     let dy = level.things[targ_idx].y.0 - level.things[actor_idx].y.0;
     level.things[new_idx].reactiontime = if momy != 0 {
         (dy / momy) / state_tics
@@ -2092,7 +2004,7 @@ pub fn a_spawn_fly(
 
     let new_idx = spawn_mobj(level, tx, ty, tz, mtype, rng);
     if look_for_players(level, body, new_idx, true) {
-        let seestate = MOBJINFO[mtype as usize].seestate;
+        let seestate = level.tables.mobjinfo[mtype as usize].seestate;
         set_mobj_state(level, body, new_idx, seestate, rng);
     }
 

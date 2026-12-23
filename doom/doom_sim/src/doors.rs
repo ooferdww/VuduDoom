@@ -294,7 +294,7 @@ pub fn ev_vertical_door(
     level: &mut Level,
     line_idx: usize,
     cards: &[bool; 6],
-    message: &mut Option<&'static str>,
+    message: &mut Option<crate::player::MessageKey>,
 ) {
     let Some(ld) = level.lines.get(line_idx).copied() else {
         return;
@@ -302,17 +302,17 @@ pub fn ev_vertical_door(
 
     match ld.special {
         26 | 32 if !cards[IT_BLUECARD] && !cards[IT_BLUESKULL] => {
-            *message = Some("You need a blue key to open this door");
+            *message = Some(crate::player::MessageKey::BlueDoor);
             level.emit_sound(crate::sound::SfxId::Oof, crate::sound::SoundOrigin::Global);
             return;
         }
         27 | 34 if !cards[IT_YELLOWCARD] && !cards[IT_YELLOWSKULL] => {
-            *message = Some("You need a yellow key to open this door");
+            *message = Some(crate::player::MessageKey::YellowDoor);
             level.emit_sound(crate::sound::SfxId::Oof, crate::sound::SoundOrigin::Global);
             return;
         }
         28 | 33 if !cards[IT_REDCARD] && !cards[IT_REDSKULL] => {
-            *message = Some("You need a red key to open this door");
+            *message = Some(crate::player::MessageKey::RedDoor);
             level.emit_sound(crate::sound::SfxId::Oof, crate::sound::SoundOrigin::Global);
             return;
         }
@@ -438,21 +438,21 @@ pub fn ev_do_locked_door(
     line_idx: usize,
     door_type: DoorType,
     cards: &[bool; 6],
-    message: &mut Option<&'static str>,
+    message: &mut Option<crate::player::MessageKey>,
 ) -> bool {
     match level.lines[line_idx].special {
         99 | 133 if !cards[IT_BLUECARD] && !cards[IT_BLUESKULL] => {
-            *message = Some("You need a blue key to activate this object");
+            *message = Some(crate::player::MessageKey::BlueObject);
             level.emit_sound(crate::sound::SfxId::Oof, crate::sound::SoundOrigin::Global);
             return false;
         }
         134 | 135 if !cards[IT_REDCARD] && !cards[IT_REDSKULL] => {
-            *message = Some("You need a red key to activate this object");
+            *message = Some(crate::player::MessageKey::RedObject);
             level.emit_sound(crate::sound::SfxId::Oof, crate::sound::SoundOrigin::Global);
             return false;
         }
         136 | 137 if !cards[IT_YELLOWCARD] && !cards[IT_YELLOWSKULL] => {
-            *message = Some("You need a yellow key to activate this object");
+            *message = Some(crate::player::MessageKey::YellowObject);
             level.emit_sound(crate::sound::SfxId::Oof, crate::sound::SoundOrigin::Global);
             return false;
         }
@@ -593,7 +593,7 @@ pub fn use_special_line(
     line_idx: usize,
     side: usize,
     cards: &[bool; 6],
-    message: &mut Option<&'static str>,
+    message: &mut Option<crate::player::MessageKey>,
 ) -> bool {
     if side != 0 {
         return false;

@@ -17,6 +17,14 @@ pub const SHORTTIC_QUANTUM: i32 = 256;
 /// negative (`-32768..=-256`); `0x00..=0x7F` decode to `0..=32512`.
 pub const SHORTTIC_MIN_TURN: i32 = i16::MIN as i32; // -32768
 pub const SHORTTIC_MAX_TURN: i32 = 32512; // 127 << 8
+
+/// Vanilla `G_BuildTiccmd` run/walk selection with the Vudu Always Run
+/// gameplay option. With Always Run off, holding the Speed key runs (Vanilla);
+/// with Always Run on, holding the Speed key walks (inverted).
+#[inline]
+pub const fn effective_run(always_run: bool, speed_key_held: bool) -> bool {
+    always_run ^ speed_key_held
+}
 pub const UNIT_MIN_TURN: i32 = i16::MIN as i32;
 pub const UNIT_MAX_TURN: i32 = i16::MAX as i32;
 
@@ -128,6 +136,16 @@ mod tests {
     fn is_legal_shorttic(value: i16) -> bool {
         let v = i32::from(value);
         v % 256 == 0 && (SHORTTIC_MIN_TURN..=SHORTTIC_MAX_TURN).contains(&v)
+    }
+
+    #[test]
+    fn always_run_inverts_vanilla_speed_key() {
+        // Always Run off: Vanilla behavior, Speed key held runs.
+        assert!(!effective_run(false, false));
+        assert!(effective_run(false, true));
+        // Always Run on: default runs, holding Speed key walks.
+        assert!(effective_run(true, false));
+        assert!(!effective_run(true, true));
     }
 
     #[test]
