@@ -3,8 +3,9 @@
 
 use doom_wad::map::{ML_TWOSIDED, NF_SUBSECTOR};
 
+use crate::compat::CompatFlags;
 use crate::fixed::{Fixed, FRACBITS};
-use crate::level::{DivLine, Level};
+use crate::level::{DivLine, Level, BOXBOTTOM, BOXLEFT, BOXRIGHT, BOXTOP};
 use crate::player::PlayerBody;
 use crate::things::TargetRef;
 
@@ -25,6 +26,7 @@ struct SightTrace {
     strace: DivLine,
     t2x: Fixed,
     t2y: Fixed,
+    bbox: [Fixed; 4],
 }
 
 /// Vanilla `P_DivlineSide` (`doom_og/p_sight.c:54-99`).
@@ -100,6 +102,17 @@ fn cross_subsector(level: &mut Level, num: usize, trace: &mut SightTrace) -> boo
             continue;
         }
         line.valid_count = level.valid_count;
+
+        // Boom `P_CrossSubsector` (`P_SIGHT.C:93-100`): quick line bbox
+        // rejection against the sight trajectory bbox.
+        if level.compat.contains(CompatFlags::BOOM_AI)
+            && (line.bbox[BOXLEFT] > trace.bbox[BOXRIGHT]
+                || line.bbox[BOXRIGHT] < trace.bbox[BOXLEFT]
+                || line.bbox[BOXBOTTOM] > trace.bbox[BOXTOP]
+                || line.bbox[BOXTOP] < trace.bbox[BOXBOTTOM])
+        {
+            continue;
+        }
 
         let v1 = line.v1;
         let v2 = line.v2;
@@ -224,7 +237,40 @@ fn cross_bsp_node(level: &mut Level, bspnum: i32, trace: &mut SightTrace) -> boo
     cross_bsp_node(level, bsp.children[(side ^ 1) as usize] as i32, trace)
 }
 
-/// Vanilla `P_CheckSight` (`doom_og/p_sight.c:300-347`).
+/// Boom `P_CheckSight` (`P_SIGHT.C:233-246`) heightsec blocking check.
+/// `hs1`/`hs2` are the fake floor/ceiling heights for `t1`'s and `t2`'s
+/// sectors when `heightsec != -1`. Keeps Boom's exact asymmetric height terms
+/// (`t2.z + t1.height` in the `hs1` ceiling test, `t1.z + t2.height` in `hs2`).
+fn boom_heightsec_blocked(
+    t1: SightTarget,
+    t2: SightTarget,
+    hs1: Option<(Fixed, Fixed)>,
+    hs2: Option<(Fixed, Fixed)>,
+) -> bool {
+    let t1_top = t1.z.0.wrapping_add(t1.height.0);
+    let t2_top = t2.z.0.wrapping_add(t2.height.0);
+    let t2_z_plus_t1_h = t2.z.0.wrapping_add(t1.height.0);
+    let t1_z_plus_t2_h = t1.z.0.wrapping_add(t2.height.0);
+
+    if let Some((floor, ceiling)) = hs1 {
+        if (t1_top <= floor.0 && t2.z.0 >= floor.0)
+            || (t1.z.0 >= ceiling.0 && t2_z_plus_t1_h <= ceiling.0)
+        {
+            return true;
+        }
+    }
+    if let Some((floor, ceiling)) = hs2 {
+        if (t2_top <= floor.0 && t1.z.0 >= floor.0)
+            || (t2.z.0 >= ceiling.0 && t1_z_plus_t2_h <= ceiling.0)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Vanilla `P_CheckSight` (`doom_og/p_sight.c:300-347`), plus Boom's
+/// heightsec/bbox path under `BOOM_AI`.
 /// Returns `true` if a straight line from `t1`'s eyes to any part of `t2` is unobstructed.
 pub fn check_sight(level: &mut Level, t1: SightTarget, t2: SightTarget) -> bool {
     // First check for trivial rejection via REJECT table.
@@ -241,6 +287,35 @@ pub fn check_sight(level: &mut Level, t1: SightTarget, t2: SightTarget) -> bool 
         return false;
     }
 
+    // Boom `P_CheckSight` (`P_SIGHT.C:233-246`): fake floors/ceilings
+    // (`heightsec`) block monster view. Preserve Boom's exact endpoint height
+    // expressions, including the source's asymmetric height terms.
+    if level.compat.contains(CompatFlags::BOOM_AI) {
+        let hs1 = level
+            .sectors
+            .get(t1.sector)
+            .and_then(|s| s.heightsec)
+            .and_then(|hs| {
+                level
+                    .sectors
+                    .get(hs)
+                    .map(|h| (h.floor_height, h.ceiling_height))
+            });
+        let hs2 = level
+            .sectors
+            .get(t2.sector)
+            .and_then(|s| s.heightsec)
+            .and_then(|hs| {
+                level
+                    .sectors
+                    .get(hs)
+                    .map(|h| (h.floor_height, h.ceiling_height))
+            });
+        if boom_heightsec_blocked(t1, t2, hs1, hs2) {
+            return false;
+        }
+    }
+
     // An unobstructed LOS is possible. Look from eyes of t1 to any part of t2.
     level.valid_count = level.valid_count.wrapping_add(1);
 
@@ -251,6 +326,22 @@ pub fn check_sight(level: &mut Level, t1: SightTarget, t2: SightTarget) -> bool 
     );
     let topslope = Fixed(t2.z.0.wrapping_add(t2.height.0).wrapping_sub(sightzstart.0));
     let bottomslope = Fixed(t2.z.0.wrapping_sub(sightzstart.0));
+
+    let mut bbox = [Fixed::ZERO; 4];
+    if t1.x > t2.x {
+        bbox[BOXRIGHT] = t1.x;
+        bbox[BOXLEFT] = t2.x;
+    } else {
+        bbox[BOXRIGHT] = t2.x;
+        bbox[BOXLEFT] = t1.x;
+    }
+    if t1.y > t2.y {
+        bbox[BOXTOP] = t1.y;
+        bbox[BOXBOTTOM] = t2.y;
+    } else {
+        bbox[BOXTOP] = t2.y;
+        bbox[BOXBOTTOM] = t1.y;
+    }
 
     let mut trace = SightTrace {
         sightzstart,
@@ -264,6 +355,7 @@ pub fn check_sight(level: &mut Level, t1: SightTarget, t2: SightTarget) -> bool 
         },
         t2x: t2.x,
         t2y: t2.y,
+        bbox,
     };
 
     // The head node is the last node output.
@@ -320,4 +412,93 @@ pub fn check_sight_refs(
         return false;
     };
     check_sight(level, s1, s2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target(z: i32, height: i32) -> SightTarget {
+        SightTarget {
+            x: Fixed::from_int(0),
+            y: Fixed::from_int(0),
+            z: Fixed::from_int(z),
+            height: Fixed::from_int(height),
+            sector: 0,
+        }
+    }
+
+    #[test]
+    fn boom_heightsec_blocks_floor_and_ceiling_cases() {
+        // s1 fake floor: t1 bottom <= floor and t2 z >= floor.
+        let hs1 = Some((Fixed::from_int(32), Fixed::from_int(200)));
+        assert!(boom_heightsec_blocked(
+            target(0, 32),
+            target(32, 56),
+            hs1,
+            None
+        ));
+        assert!(!boom_heightsec_blocked(
+            target(0, 32),
+            target(31, 56),
+            hs1,
+            None
+        ));
+
+        // s1 fake ceiling: t1.z >= ceil and t2.z + t1.height <= ceil
+        // (Boom uses t1->height in this term).
+        let hs1 = Some((Fixed::from_int(0), Fixed::from_int(100)));
+        assert!(boom_heightsec_blocked(
+            target(100, 40),
+            target(60, 10),
+            hs1,
+            None
+        ));
+        // t2.z(61) + t1.height(40) = 101 > 100: not blocked.
+        assert!(!boom_heightsec_blocked(
+            target(100, 40),
+            target(61, 10),
+            hs1,
+            None
+        ));
+
+        // s2 fake floor: t2 bottom <= floor and t1 z >= floor.
+        let hs2 = Some((Fixed::from_int(50), Fixed::from_int(200)));
+        assert!(boom_heightsec_blocked(
+            target(50, 56),
+            target(10, 40),
+            None,
+            hs2
+        ));
+        assert!(!boom_heightsec_blocked(
+            target(49, 56),
+            target(10, 40),
+            None,
+            hs2
+        ));
+
+        // s2 fake ceiling: t2.z >= ceil and t1.z + t2.height <= ceil
+        // (Boom uses t2->height in this term).
+        let hs2 = Some((Fixed::from_int(0), Fixed::from_int(90)));
+        assert!(boom_heightsec_blocked(
+            target(60, 10),
+            target(90, 30),
+            None,
+            hs2
+        ));
+        assert!(!boom_heightsec_blocked(
+            target(61, 10),
+            target(90, 30),
+            None,
+            hs2
+        ));
+
+        // No heightsec: never blocks.
+        assert!(!boom_heightsec_blocked(
+            target(0, 56),
+            target(0, 56),
+            None,
+            None
+        ));
+    }
 }

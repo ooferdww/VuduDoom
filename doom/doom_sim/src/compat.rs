@@ -32,8 +32,9 @@ impl CompatLevel {
             Self::Doom2 => DOOM2_BASE,
             Self::UltimateDoom => ULTIMATE_DOOM_BASE,
             Self::FinalDoom => FINAL_DOOM_BASE,
-            // Boom/MBF/MBF21 placeholder bits are deferred to Phase 3.
-            Self::Boom | Self::Mbf | Self::Mbf21 => DOOM2_BASE,
+            Self::Boom => BOOM_LEVEL_BASE,
+            // MBF/MBF21 placeholder bits are deferred to their own phase.
+            Self::Mbf | Self::Mbf21 => DOOM2_BASE,
             // Vudu experimental starts from the current Ultimate Doom baseline.
             Self::Vudu => ULTIMATE_DOOM_BASE,
         }
@@ -60,6 +61,30 @@ impl CompatFlags {
 
     // cl2 (Doom 2) behaviors
     pub const DOOM2_SPECIFIC: Self = Self(1 << 5);
+
+    // cl9 (Boom v2.02) capability gates (append-only; never in vanilla bases).
+    /// Master gate: cl9 Boom feature set is active.
+    pub const BOOM_BASE: Self = Self(1 << 6);
+    /// Per-class Boom RNG, options rngseed/demo_insurance.
+    pub const BOOM_RNG: Self = Self(1 << 7);
+    /// Friction/ice/dropoff/ML_PASSUSE/touching lists/blockmap.
+    pub const BOOM_MOVE: Self = Self(1 << 8);
+    /// Boom line/sector specials, generalized lines/sectors.
+    pub const BOOM_SPECIALS: Self = Self(1 << 9);
+    /// Scrolling specials/thinkers (48/85/214-218/245-255).
+    pub const BOOM_SCROLLERS: Self = Self(1 << 10);
+    /// Pushers (224-226, MT_PUSH/MT_PULL, PUSH_MASK).
+    pub const BOOM_PUSHERS: Self = Self(1 << 11);
+    /// Silent/extended teleport matrix.
+    pub const BOOM_TELEPORT: Self = Self(1 << 12);
+    /// Boom sight rewrite, monsters_remember, AI compatibility switches.
+    pub const BOOM_AI: Self = Self(1 << 13);
+    /// Recoil, bobbing, weapon switching, pickups/queues.
+    pub const BOOM_ITEMS_WEAPONS: Self = Self(1 << 14);
+    /// Sidedef overloading, thing filters, 5001/5002, data tables.
+    pub const BOOM_LOADING: Self = Self(1 << 15);
+    /// Boom demo/savegame formats.
+    pub const BOOM_DEMO_SAVE: Self = Self(1 << 16);
 
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
@@ -104,3 +129,22 @@ pub const DOOM2_BASE: CompatFlags = ULTIMATE_DOOM_BASE
 /// Final Doom (cl4) base: Ultimate Doom base + `TELEPORTER_BUG_UNFIXED`.
 pub const FINAL_DOOM_BASE: CompatFlags = ULTIMATE_DOOM_BASE
     .union(CompatFlags::TELEPORTER_BUG_UNFIXED);
+
+/// Boom v2.02 with Doom 1.9/Ultimate-style shared fixes and all Boom gates.
+///
+/// `BOOM_BASE` is the master capability bit; the vanilla inheritance bits keep
+/// pre-Boom code paths in the closest vanilla behavior until each Boom phase
+/// replaces them behind its feature gate. `DOOM2_SPECIFIC` is deliberately not
+/// inherited (Boom uses the fixed Lost Soul floor-bounce ordering).
+pub const BOOM_LEVEL_BASE: CompatFlags = ULTIMATE_DOOM_BASE
+    .union(CompatFlags::BOOM_BASE)
+    .union(CompatFlags::BOOM_RNG)
+    .union(CompatFlags::BOOM_MOVE)
+    .union(CompatFlags::BOOM_SPECIALS)
+    .union(CompatFlags::BOOM_SCROLLERS)
+    .union(CompatFlags::BOOM_PUSHERS)
+    .union(CompatFlags::BOOM_TELEPORT)
+    .union(CompatFlags::BOOM_AI)
+    .union(CompatFlags::BOOM_ITEMS_WEAPONS)
+    .union(CompatFlags::BOOM_LOADING)
+    .union(CompatFlags::BOOM_DEMO_SAVE);

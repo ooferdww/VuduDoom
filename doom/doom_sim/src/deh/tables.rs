@@ -9,7 +9,7 @@ use crate::info::{
     MF_FLOAT, MF_INFLOAT, MF_JUSTATTACKED, MF_JUSTHIT, MF_MISSILE, MF_NOBLOCKMAP,
     MF_NOBLOOD, MF_NOCLIP, MF_NOGRAVITY, MF_NOSECTOR, MF_NOTDMATCH, MF_PICKUP,
     MF_SHADOW, MF_SHOOTABLE, MF_SKULLFLY, MF_SLIDE, MF_SOLID, MF_SPAWNCEILING,
-    MF_SPECIAL, MF_TELEPORT,
+    MF_SPECIAL, MF_TELEPORT, MF_TRANSLUCENT,
 };
 use crate::sound::SfxId;
 
@@ -460,7 +460,8 @@ pub(crate) struct DehFlagDef {
 
 /// DSDA `deh_mobjflags[]` in table order. Flags Vudu's vanilla core cannot
 /// represent are retained here as `supported: false` so the parser can
-/// diagnose them instead of silently accepting unsupported Boom/MBF bits.
+/// diagnose them instead of silently accepting unsupported Boom/MBF bits;
+/// cl9 enables `MF_TRANSLUCENT` through `DehParserOptions::boom_mobj_flags`.
 pub(crate) const DEH_MOBJ_FLAGS: &[DehFlagDef] = &[
     DehFlagDef { name: "SPECIAL", value: MF_SPECIAL, supported: true },
     DehFlagDef { name: "SOLID", value: MF_SOLID, supported: true },
@@ -495,7 +496,7 @@ pub(crate) const DEH_MOBJ_FLAGS: &[DehFlagDef] = &[
     DehFlagDef { name: "UNUSED2", value: 0, supported: false },
     DehFlagDef { name: "UNUSED3", value: 0, supported: false },
     DehFlagDef { name: "UNUSED4", value: 0, supported: false },
-    DehFlagDef { name: "TRANSLUCENT", value: 0, supported: false },
+    DehFlagDef { name: "TRANSLUCENT", value: MF_TRANSLUCENT, supported: false },
     DehFlagDef { name: "TOUCHY", value: 0, supported: false },
     DehFlagDef { name: "BOUNCES", value: 0, supported: false },
     DehFlagDef { name: "FRIEND", value: 0, supported: false },

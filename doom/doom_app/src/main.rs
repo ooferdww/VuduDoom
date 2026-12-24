@@ -16,8 +16,12 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use doom_sim::boom::{
+    shuffled_rngseed, BoomDemo, BoomDemoHeader, BoomDemoRecorder, BoomOptions, BoomState,
+    FastParmsState, BOOM_DEFAULT_RNGSEED, BOOM_DEMO_HEADER_SIZE, BOOM_MIN_MAX_DEMO_SIZE,
+};
 use doom_sim::compat::{CompatFlags, CompatLevel};
 use doom_sim::demo::{
     DemoHeader, DemoOverrunConfig, DemoRecorder, TicCmd, VanillaDemo, DEFAULT_MAX_DEMO_SIZE,
@@ -75,10 +79,246 @@ fn parse_ref_csv(csv_text: &str) -> Vec<RefRow> {
         ) else {
             continue;
         };
+        // DSDA telemetry column 12 is `rng.rndindex` (the simulation RNG index
+        // that Vanilla Vudu tracks as `DoomRng.prnd_index`).
         let prndindex = cols.get(12).and_then(|s| s.parse::<u8>().ok());
         rows.push(RefRow { gametic, x, y, z, angle, momx, momy, prndindex });
     }
     rows
+}
+
+/// Playback demo wrapper: vanilla cl2/cl3/cl4 demos keep the exact
+/// `VanillaDemo` path; cl9 accepts only Boom v2.02 version-202 demos.
+#[derive(Debug, Clone)]
+enum PlaybackDemo {
+    Vanilla(VanillaDemo),
+    Boom(BoomDemo),
+}
+
+impl PlaybackDemo {
+    fn parse(data: &[u8], compat: CompatFlags) -> Result<Self, String> {
+        if compat.contains(CompatFlags::BOOM_DEMO_SAVE) {
+            BoomDemo::parse(data)
+                .map(Self::Boom)
+                .map_err(|e| e.to_string())
+        } else {
+            VanillaDemo::parse(data)
+                .map(Self::Vanilla)
+                .ok_or_else(|| "failed to parse vanilla demo".to_string())
+        }
+    }
+
+    fn skill(&self) -> u8 {
+        match self {
+            Self::Vanilla(d) => d.header.skill,
+            Self::Boom(d) => d.header.skill,
+        }
+    }
+
+    fn episode(&self) -> u8 {
+        match self {
+            Self::Vanilla(d) => d.header.episode,
+            Self::Boom(d) => d.header.episode,
+        }
+    }
+
+    fn map(&self) -> u8 {
+        match self {
+            Self::Vanilla(d) => d.header.map,
+            Self::Boom(d) => d.header.map,
+        }
+    }
+
+    fn deathmatch(&self) -> u8 {
+        match self {
+            Self::Vanilla(d) => d.header.deathmatch,
+            Self::Boom(d) => d.header.deathmatch,
+        }
+    }
+
+    fn console_player(&self) -> u8 {
+        match self {
+            Self::Vanilla(d) => d.header.console_player,
+            Self::Boom(d) => d.header.console_player,
+        }
+    }
+
+    fn respawn(&self) -> bool {
+        match self {
+            Self::Vanilla(d) => d.header.respawn,
+            Self::Boom(d) => d.header.options.respawnparm,
+        }
+    }
+
+    fn fast(&self) -> bool {
+        match self {
+            Self::Vanilla(d) => d.header.fast,
+            Self::Boom(d) => d.header.options.fastparm,
+        }
+    }
+
+    fn nomonsters(&self) -> bool {
+        match self {
+            Self::Vanilla(d) => d.header.nomonsters,
+            Self::Boom(d) => d.header.options.nomonsters,
+        }
+    }
+
+    fn overrun(&self) -> DemoOverrunConfig {
+        match self {
+            Self::Vanilla(d) => d.overrun,
+            Self::Boom(d) => d.overrun,
+        }
+    }
+
+    fn net_config(&self) -> NetGameConfig {
+        match self {
+            Self::Vanilla(d) => d.header.net_config(),
+            Self::Boom(d) => d.header.net_config(),
+        }
+    }
+
+    fn raw_tics_len(&self) -> usize {
+        match self {
+            Self::Vanilla(d) => d.tics.len(),
+            Self::Boom(d) => d.tics.len(),
+        }
+    }
+
+    fn raw_tic(&self, idx: usize) -> Option<TicCmd> {
+        match self {
+            Self::Vanilla(d) => d.tics.get(idx).copied(),
+            Self::Boom(d) => d.tics.get(idx).copied(),
+        }
+    }
+
+    fn num_game_tics(&self) -> usize {
+        match self {
+            Self::Vanilla(d) => d.num_game_tics(),
+            Self::Boom(d) => d.num_game_tics(),
+        }
+    }
+
+    fn cmds_for_tic(
+        &self,
+        tic_idx: usize,
+    ) -> Option<[Option<TicCmd>; doom_sim::player::MAXPLAYERS]> {
+        match self {
+            Self::Vanilla(d) => d.cmds_for_tic(tic_idx),
+            Self::Boom(d) => d.cmds_for_tic(tic_idx),
+        }
+    }
+
+    fn boom_header(&self) -> Option<&BoomDemoHeader> {
+        match self {
+            Self::Vanilla(_) => None,
+            Self::Boom(d) => Some(&d.header),
+        }
+    }
+}
+
+enum AppDemoRecorder {
+    Vanilla(DemoRecorder),
+    Boom(BoomDemoRecorder),
+}
+
+impl AppDemoRecorder {
+    fn write_tic(&mut self, cmd: &mut TicCmd) -> bool {
+        match self {
+            Self::Vanilla(r) => r.write_tic(cmd),
+            Self::Boom(r) => r.write_tic(cmd),
+        }
+    }
+}
+
+/// Boom `G_DoPlayDemo` -> `G_ReadOptions` -> `G_InitNew` -> `G_DoLoadLevel`:
+/// install the demo header options/compatibility, clear the 50 RNG streams
+/// from the stored seed once, and record the initial `levelstarttic`.
+fn boom_state_from_demo(demo: &PlaybackDemo, gametic: i32) -> BoomState {
+    let mut state = demo
+        .boom_header()
+        .map(BoomState::from_header)
+        .unwrap_or_default();
+    state.begin_level(gametic);
+    state
+}
+
+/// DSDA telemetry column 12 (`rng.rndindex`) and `[TRACE] prnd_before` report
+/// the simulation RNG index. Vanilla tracks it in `DoomRng.prnd_index`; cl9
+/// tracks Boom's `rng.rndindex`.
+fn telemetry_rnd_index(level: &Level, rng: &DoomRng) -> u8 {
+    if level.compat.contains(CompatFlags::BOOM_RNG) {
+        level.boom.rng.rnd_index()
+    } else {
+        rng.prnd_index()
+    }
+}
+
+/// Boom `G_ReloadDefaults` + `G_InitNew` for a local new game / startup.
+/// `rngseed_global` mirrors Boom's persistent global `rngseed`: the wall-clock
+/// shuffle accumulates onto the previous value (initially 1993).
+fn boom_state_new_game(
+    rngseed_global: &mut u32,
+    host_millis: u64,
+    gametic: i32,
+    respawnparm: bool,
+    fastparm: bool,
+    nomonsters: bool,
+    cfg: &config::DoomConfig,
+    demo_insurance: bool,
+    previous: Option<&BoomState>,
+) -> BoomState {
+    *rngseed_global = shuffled_rngseed(*rngseed_global, host_millis, gametic);
+    let mut options = BoomOptions::default();
+    // `G_ReloadDefaults` (`G_GAME.C:1570-1618`): config-backed options reset
+    // on every local new game, while variable friction/pushers are forced on.
+    options.monsters_remember = cfg.monsters_remember;
+    options.variable_friction = true;
+    options.weapon_recoil = cfg.weapon_recoil;
+    options.allow_pushers = true;
+    options.player_bobbing = cfg.player_bobbing;
+    options.respawnparm = respawnparm;
+    options.fastparm = fastparm;
+    options.nomonsters = nomonsters;
+    options.demo_insurance = demo_insurance;
+    options.rngseed = *rngseed_global;
+    let mut state = BoomState::new(options);
+    state.compatibility = cfg.orig_doom_compatibility;
+    // Boom `G_ReloadDefaults` resets gameplay options/compatibility/RNG but
+    // leaves these runtime globals untouched across a local new game. On the
+    // very first startup they come from the config defaults (`D_MAIN.C:1533`).
+    if let Some(prev) = previous {
+        state.general_translucency = prev.general_translucency;
+        state.pitched_sounds = prev.pitched_sounds;
+        state.autodetect_hom = prev.autodetect_hom;
+        state.idmusnum = prev.idmusnum;
+        state.max_player_corpse = prev.max_player_corpse;
+    } else {
+        state.general_translucency = cfg.translucency;
+        state.pitched_sounds = cfg.pitched_sounds;
+        state.autodetect_hom = false;
+        state.idmusnum = -1;
+        state.max_player_corpse = cfg.max_player_corpse;
+    }
+    state.begin_level(gametic);
+    state
+}
+
+/// `G_DoLoadLevel` / SP reborn level reload: options and all 50 RNG streams
+/// persist across levels; only `levelstarttic = gametic` changes.
+fn boom_state_level_transition(old_level: &Level, gametic: i32) -> BoomState {
+    let mut state = old_level.boom;
+    state.begin_level(gametic);
+    state
+}
+
+/// Host wall-clock input for Boom's local new-game `rngseed` shuffle
+/// (`tv_sec * 1000 + tv_usec / 1000`). Kept above the simulation boundary.
+fn host_millis_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn find_player_start(lumps: &MapLumps, thing_type: i16) -> (Fixed, Fixed, u32) {
@@ -106,6 +346,25 @@ fn format_map_name(mode: GameMode, episode: u8, map: u8) -> String {
     }
 }
 
+/// Boom `P_InitSwitchList` `gamemode` episode threshold: 1 shareware,
+/// 2 registered/retail DOOM, 3 commercial. Detected from the loaded IWAD map
+/// presence (same signal used by the menu's episode clamp).
+pub(crate) fn boom_switch_episode(stack: &WadStack, mode: GameMode) -> i16 {
+    match mode {
+        GameMode::Commercial => 3,
+        GameMode::Doom1 => {
+            if stack.find_lump("E2M1").is_some()
+                || stack.find_lump("E3M1").is_some()
+                || stack.find_lump("E4M1").is_some()
+            {
+                2
+            } else {
+                1
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_level_and_player(
     stack: &WadStack,
@@ -123,11 +382,13 @@ fn load_level_and_player(
     overrun: DemoOverrunConfig,
     game_tables: &GameTables,
     rng: &mut DoomRng,
+    boom: BoomState,
 ) -> (MapLumps, Level, PlayerBody) {
     load_level_and_player_net(
         stack, mode, episode, map, map_name, skill, nomonsters, fast, respawn,
         prev_usedown, prev_attackdown, compat, overrun, game_tables, rng,
         NetGameConfig::default(),
+        boom,
     )
 }
 
@@ -149,19 +410,24 @@ fn load_level_and_player_net(
     game_tables: &GameTables,
     rng: &mut DoomRng,
     net: NetGameConfig,
+    boom: BoomState,
 ) -> (MapLumps, Level, PlayerBody) {
-    let lumps = MapLumps::load_with_options(stack, map_name, overrun.reject_emulate)
+    // REJECT overrun emulation is gated on DSDA `demo_compatibility` (false in
+    // cl9); Boom still zero-pads short REJECT lumps like `RejectOverrun`.
+    let reject_emulate = overrun.reject_emulate && !compat.contains(CompatFlags::BOOM_LOADING);
+    let lumps = MapLumps::load_with_options(stack, map_name, reject_emulate)
         .unwrap_or_else(|| {
             eprintln!("Failed to load map lumps for {}", map_name);
             process::exit(1);
         });
-    let mut level = Level::from_map_lumps_with_netgame_tables(
+    let mut level = Level::from_map_lumps_with_netgame_tables_boom(
         &lumps,
         skill,
         nomonsters,
         net,
         compat,
         game_tables.clone(),
+        boom,
         rng,
     )
     .unwrap_or_else(|| {
@@ -172,11 +438,31 @@ fn load_level_and_player_net(
     level.episode = episode;
     level.map = map;
     level.is_commercial = mode == GameMode::Commercial;
-    // `fast`/`respawn` are raw CLI/demo flags. The Level fields are Vanilla's
-    // effective flags: Nightmare infers both without setting the raw header bytes.
-    level.fastparm = fast || skill == 4;
+    if compat.contains(CompatFlags::BOOM_BASE) {
+        level.boom.is_shareware =
+            cheats::BoomGameMode::detect(stack, mode).is_shareware();
+    }
+    if compat.contains(CompatFlags::BOOM_AI) {
+        doom_sim::boom::spawn_brain_targets(&mut level);
+    }
+    // `fast`/`respawn` are raw CLI/demo flags. For Vanilla compat levels the
+    // Level fields are the effective flags (Nightmare infers both without
+    // setting the raw header bytes). Boom keeps `fastparm` raw because its AI
+    // checks combine it with `gameskill`, while `G_SetFastParms` owns the
+    // table mutations; `respawnmonsters` stays effective as in `G_InitNew`.
+    if compat.contains(CompatFlags::BOOM_BASE) {
+        level.fastparm = fast;
+    } else {
+        level.fastparm = fast || skill == 4;
+    }
     level.respawnmonsters = respawn || skill == 4;
     level.load_texture_heights(stack);
+    if compat.contains(CompatFlags::BOOM_BASE) {
+        level.load_boom_switches(stack, boom_switch_episode(stack, mode));
+    }
+    if compat.contains(CompatFlags::BOOM_LOADING) {
+        level.load_boom_side_specials(stack);
+    }
     let console_idx = net.consoleplayer.min(3);
     let mut body = if net.deathmatch != 0 {
         level.pbodies[console_idx].take().unwrap_or_else(|| {
@@ -208,7 +494,9 @@ fn load_level_and_player_net(
         )
     };
     body.player_index = console_idx;
-    level.set_player_block_position(body.x, body.y);
+    // `player_link` performs `set_player_block_position` for console players
+    // and also initializes Boom touching-sector nodes in cl9.
+    level.player_link(&body);
     body.usedown = prev_usedown;
     body.attackdown = prev_attackdown;
     (lumps, level, body)
@@ -249,7 +537,7 @@ fn assign_player_start_health(level: &mut Level, body: &PlayerBody) {
 fn usage() -> ! {
     eprintln!("Usage:");
     eprintln!("  doom_app <wad_path> -cl <complevel> [-deh <path>]... [-nodeh] [-nocheats] [-warp <map> | -ep <ep> | -episode <ep> -warp <map> | -warp <ep> <map>] [-skill <1-5>] [-nomonsters] [-fast] [-respawn] [-loadgame <0-5>] [-record <name> [-maxdemo <KB>]] [-file <pwad...>] [-config <path>]");
-    eprintln!("    -record is single-player only; documented recording/playback complevels are -cl 2, 3, 4 (DSDA -complevel N).");
+    eprintln!("    -record is single-player only; supported demo recording/playback complevels are -cl 2, 3, 4, and 9 (DSDA -complevel N; -cl 9 uses Boom v2.02 demos).");
     eprintln!("    -record writes <name>.lmp in the current directory; .lmp files store no compat/DeH metadata, so playback requires the same -cl and DeH stack/order.");
     eprintln!("    -deh <path> loads a .deh/.bex file (repeatable); load order: IWAD DEHACKED lumps, PWAD DEHACKED lumps, -deh files.");
     eprintln!("    -nodeh skips WAD DEHACKED lumps (explicit -deh files still load); -nocheats ignores DeH Cheat 0 blocks.");
@@ -282,6 +570,35 @@ fn parse_two_digit_pos(s: &str) -> Option<u8> {
     if val == 0 { None } else { Some(val) }
 }
 
+/// C `atoi` prefix parse for Boom command-line values (`-timer`, `-frags`):
+/// optional leading whitespace and sign, then decimal digits; no digits -> 0.
+fn parse_atoi_c(s: &str) -> i32 {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+        i += 1;
+    }
+    let mut neg = false;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        neg = bytes[i] == b'-';
+        i += 1;
+    }
+    let mut value: i32 = 0;
+    let mut any = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        any = true;
+        value = value.wrapping_mul(10).wrapping_add((bytes[i] - b'0') as i32);
+        i += 1;
+    }
+    if !any {
+        0
+    } else if neg {
+        value.wrapping_neg()
+    } else {
+        value
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct StartParams {
     autostart: bool,
@@ -290,7 +607,12 @@ struct StartParams {
     skill: u8,
     deathmatch: u8,
     level_timer_mins: Option<i32>,
+    boom_avg: bool,
+    boom_timer_secs: Option<i32>,
+    boom_frags: Option<i32>,
     loadgame: Option<u8>,
+    /// `M_CheckParm("-deh")` for Boom's `not_deh` cheat mask.
+    deh_parm: bool,
 }
 
 impl Default for StartParams {
@@ -302,7 +624,11 @@ impl Default for StartParams {
             skill: 2, // `sk_medium` (Hurt Me Plenty)
             deathmatch: 0,
             level_timer_mins: None,
+            boom_avg: false,
+            boom_timer_secs: None,
+            boom_frags: None,
             loadgame: None,
+            deh_parm: false,
         }
     }
 }
@@ -871,12 +1197,12 @@ fn run_screen_wipe(
 fn run_interactive_map(
     stack: &WadStack,
     iwad_path: &str,
-    deh: &deh_io::DehLoadResult,
+    deh: &mut deh_io::DehLoadResult,
     start: StartParams,
     cli_nomonsters: bool,
     cli_fast: bool,
     cli_respawn: bool,
-    playdemo: Option<VanillaDemo>,
+    playdemo: Option<PlaybackDemo>,
     record: Option<RecordParams>,
     skiptic: usize,
     cfg: &mut config::DoomConfig,
@@ -894,7 +1220,14 @@ fn run_interactive_map(
     debug_assert!(record.is_none() || playdemo.is_none());
     if let Some(rec) = record.as_ref() {
         debug_assert!(!rec.name.is_empty());
-        debug_assert!(rec.max_size >= DEMO_HEADER_SIZE + 1);
+        debug_assert!(
+            rec.max_size
+                >= if compat.contains(CompatFlags::BOOM_DEMO_SAVE) {
+                    BOOM_DEMO_HEADER_SIZE + 1
+                } else {
+                    DEMO_HEADER_SIZE + 1
+                }
+        );
     }
     let mode = if stack.find_lump("MAP01").is_some() {
         GameMode::Commercial
@@ -923,34 +1256,76 @@ fn run_interactive_map(
 
     let mut episode = playdemo
         .as_ref()
-        .map(|d| d.header.episode.max(1))
+        .map(|d| d.episode().max(1))
         .unwrap_or(start.episode);
     let mut current_map = playdemo
         .as_ref()
-        .map(|d| d.header.map.max(1))
+        .map(|d| d.map().max(1))
         .unwrap_or(start.map);
     let mut current_skill: u8 = playdemo
         .as_ref()
-        .map(|d| d.header.skill)
+        .map(|d| d.skill())
         .unwrap_or(start.skill);
     let mut nomonsters = playdemo
         .as_ref()
-        .map(|d| d.header.nomonsters)
+        .map(|d| d.nomonsters())
         .unwrap_or(cli_nomonsters);
     let mut fast = playdemo
         .as_ref()
-        .map(|d| d.header.fast)
+        .map(|d| d.fast())
         .unwrap_or(cli_fast);
     let mut respawn = playdemo
         .as_ref()
-        .map(|d| d.header.respawn)
+        .map(|d| d.respawn())
         .unwrap_or(cli_respawn);
     let mut map_name = format_map_name(mode, episode, current_map);
     let demo_overrun = playdemo
         .as_ref()
-        .map(|d| d.overrun)
+        .map(|d| d.overrun())
         .unwrap_or_default();
     let mut rng = DoomRng::new();
+    // Boom's persistent global `rngseed` (starts at 1993; wall-clock shuffled
+    // by `G_ReloadDefaults` on startup and each local new game).
+    let mut boom_rngseed: u32 = BOOM_DEFAULT_RNGSEED;
+    // Boom `G_SetFastParms` persistent `static fast` + mutated game tables.
+    let mut fast_parms = FastParmsState::default();
+    if compat.contains(CompatFlags::BOOM_BASE) {
+        // Startup `G_InitNew` runs before loading the initial map.
+        fast_parms.set(&mut deh.tables, fast || current_skill == 4);
+    }
+    let initial_boom = if compat.contains(CompatFlags::BOOM_BASE) {
+        if let Some(demo) = playdemo.as_ref() {
+            let mut state = boom_state_from_demo(demo, 0);
+            // Startup config globals (`D_MAIN.C:1533-1535`) are not carried
+            // in demo headers; they stay active during playback.
+            state.general_translucency = cfg.translucency;
+            state.pitched_sounds = cfg.pitched_sounds;
+            state.max_player_corpse = cfg.max_player_corpse;
+            boom_rngseed = state.options.rngseed;
+            state
+        } else if start.loadgame.is_some() {
+            BoomState::default()
+        } else {
+            // `D_MAIN.C:1633`: `-record` sets `demo_insurance` to `!= 0`
+            // before the initial `G_InitNew` (so the default 2 insures
+            // recordings); `G_ReloadDefaults` elsewhere uses `== 1`.
+            let initial_insurance =
+                if record.is_some() { cfg.demo_insurance != 0 } else { cfg.demo_insurance == 1 };
+            boom_state_new_game(
+                &mut boom_rngseed,
+                host_millis_now(),
+                0,
+                cli_respawn,
+                cli_fast,
+                cli_nomonsters,
+                cfg,
+                initial_insurance,
+                None,
+            )
+        }
+    } else {
+        BoomState::default()
+    };
     let (lumps, mut level, mut body) = load_level_and_player(
         stack,
         mode,
@@ -967,6 +1342,7 @@ fn run_interactive_map(
         demo_overrun,
         &deh.tables,
         &mut rng,
+        initial_boom,
     );
     if start.deathmatch != 0 {
         level.netgame = true;
@@ -975,6 +1351,14 @@ fn run_interactive_map(
         if let Some(mins) = start.level_timer_mins {
             level.level_timer_tics = Some(mins * 60 * 35);
         }
+    }
+    if compat.contains(CompatFlags::BOOM_SPECIALS) {
+        doom_sim::boom::boom_spawn_level_limits(
+            &mut level,
+            start.boom_avg,
+            start.boom_timer_secs,
+            start.boom_frags,
+        );
     }
 
     let title = if demo_playback {
@@ -1029,6 +1413,10 @@ fn run_interactive_map(
     hud.start(map_mission, episode, current_map, &deh.state);
     let mut menu = render::menu::Menu::load_with_deh(stack, mode, &deh.state);
     menu.sync_from_config(cfg, display_area);
+    menu.configure_boom_menu(
+        compat.contains(CompatFlags::BOOM_BASE),
+        start.skill,
+    );
     pal.set_gamma(menu.usegamma);
     let view_border = render::viewport::ViewBorder::load(stack, backdrop_flat);
     let pause_patch = stack.lump_data_by_name("M_PAUSE").map(|b| b.to_vec());
@@ -1037,7 +1425,11 @@ fn run_interactive_map(
     let mut wipe = render::wipe::ScreenWipe::new();
     let mut turn_carry = input::TurnCarry::new();
     let mut mouse_fwd_accum: f64 = 0.0;
-    let mut atlas = render::textures::TextureAtlas::load_with_tables(stack, &level.tables);
+    let mut atlas = render::textures::TextureAtlas::load_with_tables_compat(
+        stack,
+        &level.tables,
+        compat,
+    );
     let mut rmap = render::viewport::RenderMap::build(
         &lumps,
         stack,
@@ -1046,7 +1438,12 @@ fn run_interactive_map(
         episode,
         current_map,
     );
-    let mut tables = render::ColorTables::build(&pal, atlas.colormap_lump(), menu.usegamma);
+    let mut tables = render::ColorTables::build_with_extra_colormaps(
+        &pal,
+        atlas.colormap_lump(),
+        atlas.boom_extra_colormaps(),
+        menu.usegamma,
+    );
     let mut fb = render::Framebuffer::new(fb_width, fb_height);
     let mut vp_renderer = render::viewport::ViewportRenderer::new();
     vp_renderer.reset_mapped(&mut level);
@@ -1091,7 +1488,7 @@ fn run_interactive_map(
 
     let mut gamestate = if demo_playback || start.autostart {
         if !(demo_playback && skiptic > 0) {
-            sound.start_level(stack, mode, episode, current_map);
+            sound.start_level_with_idmus(stack, mode, episode, current_map, level.boom.idmusnum);
         }
         GameState::Level
     } else {
@@ -1113,6 +1510,12 @@ fn run_interactive_map(
     let mut paused = false;
     let mut app_tic = 0i32;
     let mut cheat_system = cheats::CheatSystem::from_deh(&deh.state);
+    let mut boom_cheat_system = if compat.contains(CompatFlags::BOOM_BASE) {
+        Some(cheats::BoomCheatSystem::from_deh(&deh.state))
+    } else {
+        None
+    };
+    let boom_game_mode = cheats::BoomGameMode::detect(stack, mode);
     let mut deferred_warp: Option<(u8, u8, u8)> = None;
 
     // Renderer-owned interpolation snapshots (read-only mirror of sim state).
@@ -1131,15 +1534,46 @@ fn run_interactive_map(
             demo_playback = false;
             singledemo = false;
             paused = false;
-            // `G_DoNewGame` clears these flags.
-            nomonsters = false;
-            fast = false;
-            respawn = false;
+            if compat.contains(CompatFlags::BOOM_BASE) {
+                // Boom `G_ReloadDefaults` restores raw flags from the command line.
+                nomonsters = cli_nomonsters;
+                fast = cli_fast;
+                respawn = cli_respawn;
+            } else {
+                // Vanilla `G_DoNewGame` clears these flags.
+                nomonsters = false;
+                fast = false;
+                respawn = false;
+            }
             current_skill = new_skill;
             episode = new_episode;
             current_map = new_map;
             map_name = format_map_name(mode, episode, current_map);
+            if compat.contains(CompatFlags::BOOM_BASE) {
+                // `G_InitNew` -> `G_SetFastParms(fastparm || skill == sk_nightmare)`.
+                fast_parms.set(&mut deh.tables, fast || current_skill == 4);
+            }
             rng = DoomRng::new();
+            let prev_boom = if compat.contains(CompatFlags::BOOM_BASE) {
+                Some(level.boom)
+            } else {
+                None
+            };
+            let boom_state = if compat.contains(CompatFlags::BOOM_BASE) {
+                boom_state_new_game(
+                    &mut boom_rngseed,
+                    host_millis_now(),
+                    app_tic,
+                    respawn,
+                    fast,
+                    nomonsters,
+                    cfg,
+                    cfg.demo_insurance == 1,
+                    prev_boom.as_ref(),
+                )
+            } else {
+                BoomState::default()
+            };
             let (new_lumps, new_level, new_body) = load_level_and_player(
                 stack,
                 mode,
@@ -1156,6 +1590,7 @@ fn run_interactive_map(
                 demo_overrun,
                 &deh.tables,
                 &mut rng,
+                boom_state,
             );
             rmap = render::viewport::RenderMap::build(
                 &new_lumps,
@@ -1166,12 +1601,20 @@ fn run_interactive_map(
                 current_map,
             );
             level = new_level;
+            if compat.contains(CompatFlags::BOOM_SPECIALS) {
+                doom_sim::boom::boom_spawn_level_limits(
+                    &mut level,
+                    start.boom_avg,
+                    start.boom_timer_secs,
+                    start.boom_frags,
+                );
+            }
             body = new_body;
             sbar.start(&body);
             hud.start(map_mission, episode, current_map, &deh.state);
             vp_renderer.reset_mapped(&mut level);
             automap.stop();
-            sound.start_level(stack, mode, episode, current_map);
+            sound.start_level_with_idmus(stack, mode, episode, current_map, level.boom.idmusnum);
             intermission = None;
             finale = None;
             level_time = 0;
@@ -1208,10 +1651,27 @@ fn run_interactive_map(
             );
             let restored_level_time = loaded.level.level_time;
             let restored_game_time = loaded.level.game_time;
+            let loaded_fast_target =
+                loaded.level.fastparm || loaded.header.skill == 4;
 
             // --- Commit (infallible) ---
             rmap = new_rmap;
             level = loaded.level;
+            if compat.contains(CompatFlags::BOOM_BASE) {
+                // Boom `G_DoLoadGame` -> `G_InitNew` -> `G_SetFastParms`.
+                // Keep the persistent fast-parm state and private table copy
+                // in sync with the loaded game's effective fastparm.
+                fast_parms.set(&mut deh.tables, loaded_fast_target);
+                level.tables = deh.tables.clone();
+            }
+            if compat.contains(CompatFlags::BOOM_SPECIALS) {
+                doom_sim::boom::boom_spawn_level_limits(
+                    &mut level,
+                    start.boom_avg,
+                    start.boom_timer_secs,
+                    start.boom_frags,
+                );
+            }
             body = loaded.body;
             rng = loaded.rng;
             episode = new_episode;
@@ -1244,7 +1704,7 @@ fn run_interactive_map(
             hud.start(map_mission, episode, current_map, &deh.state);
             vp_renderer.reset_mapped(&mut level);
             automap.stop();
-            sound.start_level(stack, mode, episode, current_map);
+            sound.start_level_with_idmus(stack, mode, episode, current_map, level.boom.idmusnum);
             turn_carry.clear();
             mouse_fwd_accum = 0.0;
         }};
@@ -1254,7 +1714,7 @@ fn run_interactive_map(
     // Failures (and silent extension refusals) leave the title/startup state
     // intact. Core/I/O failures show an error message.
     if let Some(slot) = start.loadgame {
-        match save_io::load_slot_with_tables(
+        match save_io::load_slot_with_tables_fast(
             stack,
             mode,
             slot,
@@ -1263,6 +1723,7 @@ fn run_interactive_map(
             nomonsters,
             fast,
             respawn,
+            fast_parms.fast,
         ) {
             Ok(loaded) => {
                 commit_loaded_game!(loaded);
@@ -1296,18 +1757,39 @@ fn run_interactive_map(
     // state and raw flags; it stays immutable across all later transitions.
     let (record_name, mut recorder) = match record {
         Some(rec) => {
-            let header = build_demo_header(
-                current_skill,
-                episode,
-                current_map,
-                level.deathmatch,
-                respawn,
-                fast,
-                nomonsters,
-                level.consoleplayer,
-                level.playeringame,
-            );
-            let recorder = match DemoRecorder::new(header, rec.max_size) {
+            let recorder = if compat.contains(CompatFlags::BOOM_DEMO_SAVE) {
+                // Boom `G_RecordDemo` enforces a minimum `0x20000` buffer.
+                let max_size = rec.max_size.max(BOOM_MIN_MAX_DEMO_SIZE);
+                let mut options = level.boom.options;
+                options.respawnparm = respawn;
+                options.fastparm = fast;
+                options.nomonsters = nomonsters;
+                let header = BoomDemoHeader {
+                    compatibility: level.boom.compatibility,
+                    skill: current_skill,
+                    episode,
+                    map: current_map,
+                    deathmatch: level.deathmatch,
+                    console_player: level.consoleplayer as u8,
+                    options,
+                    player_in_game: level.playeringame,
+                };
+                BoomDemoRecorder::new(header, max_size).map(AppDemoRecorder::Boom)
+            } else {
+                let header = build_demo_header(
+                    current_skill,
+                    episode,
+                    current_map,
+                    level.deathmatch,
+                    respawn,
+                    fast,
+                    nomonsters,
+                    level.consoleplayer,
+                    level.playeringame,
+                );
+                DemoRecorder::new(header, rec.max_size).map(AppDemoRecorder::Vanilla)
+            };
+            let recorder = match recorder {
                 Some(r) => Some(r),
                 None => {
                     eprintln!(
@@ -1332,7 +1814,11 @@ fn run_interactive_map(
     macro_rules! finalize_recording {
         () => {{
             if let (Some(mut rec), Some(name)) = (recorder.take(), record_name.as_deref()) {
-                match demo_io::finalize_recording(&mut rec, name) {
+                let result = match &mut rec {
+                    AppDemoRecorder::Vanilla(r) => demo_io::finalize_recording(r, name),
+                    AppDemoRecorder::Boom(r) => demo_io::finalize_boom_recording(r, name),
+                };
+                match result {
                     Ok(path) => println!("Demo {} recorded", path.display()),
                     Err(message) => eprintln!("{}", message),
                 }
@@ -1431,12 +1917,14 @@ fn run_interactive_map(
             );
         }
 
-        // Route discrete key-down events to the Vanilla menu (`M_Responder`).
+        // Route discrete key-down events through the menu/responder chain.
         let mut quit_requested = false;
         let key_events = window.take_key_events();
         let had_key_event = !key_events.is_empty();
+        let is_boom = compat.contains(CompatFlags::BOOM_BASE);
         for key in key_events {
-            if gamestate == GameState::DemoScreen
+            if !is_boom
+                && gamestate == GameState::DemoScreen
                 && !menu.is_active()
                 && matches!(key, Key::Enter | Key::Space)
             {
@@ -1447,6 +1935,106 @@ fn run_interactive_map(
             let netgame = level.netgame || level.deathmatch != 0;
             let can_play = usergame && !demo_playback;
             let mut automap_handled = false;
+            let mut boom_key_consumed = false;
+            let mut menu_cmd: Option<render::menu::MenuCommand> = None;
+            let mut menu_consumed = false;
+            let mut boom_responder_consumed = false;
+            if is_boom {
+                // Boom `D_ProcessEvents` (`D_MAIN.C:155-161`): `M_Responder`
+                // gets first refusal; only an unconsumed event reaches
+                // `G_Responder`.
+                let (cmd, consumed) = menu.handle_key_with_consumed(
+                    key,
+                    can_play,
+                    gamestate == GameState::Level,
+                    netgame,
+                    app_tic,
+                    automap.is_active(),
+                );
+                menu_cmd = cmd;
+                menu_consumed = consumed;
+                if !consumed {
+                    if gameaction == GameAction::Nothing
+                        && !singledemo
+                        && (demo_playback || gamestate == GameState::DemoScreen)
+                    {
+                        // Boom `G_Responder`: any key pops the control panel
+                        // during demo playback or on the title screen.
+                        menu.start_control_panel();
+                        boom_responder_consumed = true;
+                    } else if gamestate == GameState::Level {
+                        // `HU_Responder` has no chat input to consume here;
+                        // `ST_Responder` runs `M_FindCheats` before
+                        // `AM_Responder` (`G_GAME.C:630-638`).
+                        if let Some(byte) = cheats::key_to_doom_byte(key) {
+                            let boom_ctx = cheats::BoomCheatContext {
+                                mode: boom_game_mode,
+                                skill: current_skill,
+                                deathmatch: level.deathmatch != 0,
+                                netgame,
+                                menu_active: menu.is_active(),
+                                demo: demo_playback || recording_session,
+                                automap_active: automap.is_active(),
+                                deh_parm: start.deh_parm,
+                            };
+                            let resp = {
+                                let mut world = cheats::BoomCheatWorld {
+                                    body: &mut body,
+                                    level: &mut level,
+                                    rng: &mut rng,
+                                    deh: &deh.state,
+                                };
+                                match boom_cheat_system.as_mut() {
+                                    Some(sys) => sys.handle_key(byte, &boom_ctx, &mut world),
+                                    None => cheats::BoomCheatResponse::default(),
+                                }
+                            };
+                            if resp.eaten {
+                                boom_key_consumed = true;
+                                if let Some(id) = resp.effects.change_music {
+                                    sound.change_music(stack, id, true);
+                                }
+                                if let Some(warp) = resp.effects.warp {
+                                    deferred_warp =
+                                        Some((warp.skill, warp.episode, warp.map));
+                                }
+                                if let Some(msg) = resp.effects.hud_message {
+                                    hud.push_owned_message(msg, false);
+                                }
+                                if resp.effects.automap_ddt {
+                                    automap.cycle_cheating();
+                                }
+                                if let Some(on) = resp.effects.fast_parms {
+                                    fast = on;
+                                    level.fastparm = on;
+                                    // Boom `G_SetFastParms`: mutate the
+                                    // persistent tables and live level clone.
+                                    fast_parms.set(&mut deh.tables, on);
+                                    level.tables = deh.tables.clone();
+                                }
+                            }
+                        }
+                        if !boom_key_consumed {
+                            // Boom `iddt` lives in the cheat table, so the
+                            // automap itself must not also consume it.
+                            automap_handled = automap.handle_keydown(
+                                key,
+                                episode,
+                                current_map,
+                                &level,
+                                &body,
+                                level.deathmatch != 0,
+                                false,
+                                fb.width,
+                                fb.height,
+                            );
+                            if let Some(msg) = automap.take_message() {
+                                hud.push_message(&msg, false);
+                            }
+                        }
+                    }
+                }
+            } else {
             if !was_menu_active && gamestate == GameState::Level {
                 // Vanilla M_Responder handles Escape/F-keys (and `-`/`=` screen size only
                 // when the automap is not active); otherwise G_Responder routes to AM_Responder.
@@ -1482,31 +2070,37 @@ fn run_interactive_map(
                     // demos / network / menu-excluded modes by their masks. While
                     // recording, cheats/idclev are disabled because their state
                     // changes are not encoded in the tic stream.
-                    let cheat_input_allowed =
-                        cheat_sequence_input_allowed(usergame, demo_playback, recording_session);
-                    if cheat_input_allowed {
-                        if let Some(byte) = cheats::key_to_doom_byte(key) {
-                            if let Some(outcome) =
-                                cheat_system.handle_key(byte, &cheat_ctx, &mut body, &level.tables)
-                            {
-                                match outcome {
-                                    cheats::CheatOutcome::ChangeMusic { id } => {
-                                        sound.change_music(stack, id, true);
-                                    }
-                                    cheats::CheatOutcome::Warp {
-                                        skill,
-                                        episode: ep,
-                                        map,
-                                    } => {
-                                        deferred_warp = Some((skill, ep, map));
-                                    }
-                                    cheats::CheatOutcome::DynamicMessage(msg) => {
-                                        hud.push_owned_message(msg, false);
+                        let cheat_input_allowed = cheat_sequence_input_allowed(
+                            usergame,
+                            demo_playback,
+                            recording_session,
+                        );
+                        if cheat_input_allowed {
+                            if let Some(byte) = cheats::key_to_doom_byte(key) {
+                                if let Some(outcome) = cheat_system.handle_key(
+                                    byte,
+                                    &cheat_ctx,
+                                    &mut body,
+                                    &level.tables,
+                                ) {
+                                    match outcome {
+                                        cheats::CheatOutcome::ChangeMusic { id } => {
+                                            sound.change_music(stack, id, true);
+                                        }
+                                        cheats::CheatOutcome::Warp {
+                                            skill,
+                                            episode: ep,
+                                            map,
+                                        } => {
+                                            deferred_warp = Some((skill, ep, map));
+                                        }
+                                        cheats::CheatOutcome::DynamicMessage(msg) => {
+                                            hud.push_owned_message(msg, false);
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
                     let iddt_allowed = iddt_input_allowed(recording_session, &cheat_ctx);
                     automap_handled = automap.handle_keydown(
                         key,
@@ -1524,14 +2118,17 @@ fn run_interactive_map(
                     }
                 }
             }
-            if !automap_handled {
-                if let Some(cmd) = menu.handle_key(
-                    key,
-                    can_play,
-                    gamestate == GameState::Level,
-                    netgame,
-                    app_tic,
-                ) {
+                if !automap_handled && !boom_key_consumed {
+                    menu_cmd = menu.handle_key(
+                        key,
+                        can_play,
+                        gamestate == GameState::Level,
+                        netgame,
+                        app_tic,
+                    );
+                }
+            }
+            if let Some(cmd) = menu_cmd {
                     if recording_blocks_menu_command(&cmd, recording_session) {
                         menu.show_message(
                             "you can't do that while recording a demo!\n\npress a key."
@@ -1545,16 +2142,46 @@ fn run_interactive_map(
                         demo_playback = false;
                         singledemo = false;
                         paused = false;
-                        // Vanilla `G_DoNewGame` clears raw gameplay flags before
-                        // `G_InitNew`; they do not fall back to CLI values.
-                        nomonsters = false;
-                        fast = false;
-                        respawn = false;
+                        if compat.contains(CompatFlags::BOOM_BASE) {
+                            // Boom `G_ReloadDefaults` restores raw CLI flags.
+                            nomonsters = cli_nomonsters;
+                            fast = cli_fast;
+                            respawn = cli_respawn;
+                        } else {
+                            // Vanilla `G_DoNewGame` clears raw gameplay flags before
+                            // `G_InitNew`; they do not fall back to CLI values.
+                            nomonsters = false;
+                            fast = false;
+                            respawn = false;
+                        }
                         current_skill = skill;
                         episode = ep;
                         current_map = map;
                         map_name = format_map_name(mode, episode, current_map);
+                        if compat.contains(CompatFlags::BOOM_BASE) {
+                            fast_parms.set(&mut deh.tables, fast || current_skill == 4);
+                        }
                         rng = DoomRng::new();
+                        let prev_boom = if compat.contains(CompatFlags::BOOM_BASE) {
+                            Some(level.boom)
+                        } else {
+                            None
+                        };
+                        let boom_state = if compat.contains(CompatFlags::BOOM_BASE) {
+                            boom_state_new_game(
+                                &mut boom_rngseed,
+                                host_millis_now(),
+                                app_tic,
+                                respawn,
+                                fast,
+                                nomonsters,
+                                cfg,
+                                cfg.demo_insurance == 1,
+                                prev_boom.as_ref(),
+                            )
+                        } else {
+                            BoomState::default()
+                        };
                         let (new_lumps, new_level, new_body) = load_level_and_player(
                             stack,
                             mode,
@@ -1571,6 +2198,7 @@ fn run_interactive_map(
                             demo_overrun,
                             &deh.tables,
                             &mut rng,
+                            boom_state,
                         );
                         rmap = render::viewport::RenderMap::build(
                             &new_lumps,
@@ -1581,12 +2209,20 @@ fn run_interactive_map(
                             current_map,
                         );
                         level = new_level;
+                        if compat.contains(CompatFlags::BOOM_SPECIALS) {
+                            doom_sim::boom::boom_spawn_level_limits(
+                                &mut level,
+                                start.boom_avg,
+                                start.boom_timer_secs,
+                                start.boom_frags,
+                            );
+                        }
                         body = new_body;
                         sbar.start(&body);
                         hud.start(map_mission, episode, current_map, &deh.state);
                         vp_renderer.reset_mapped(&mut level);
                         automap.stop();
-                        sound.start_level(stack, mode, episode, current_map);
+                        sound.start_level_with_idmus(stack, mode, episode, current_map, level.boom.idmusnum);
                         intermission = None;
                         finale = None;
                         level_time = 0;
@@ -1644,7 +2280,7 @@ fn run_interactive_map(
                                 false,
                             );
                         } else {
-                            match save_io::load_slot_with_tables(
+                            match save_io::load_slot_with_tables_fast(
                                 stack,
                                 mode,
                                 slot,
@@ -1653,6 +2289,7 @@ fn run_interactive_map(
                                 nomonsters,
                                 fast,
                                 respawn,
+                                fast_parms.fast,
                             ) {
                                 Ok(loaded) => {
                                     commit_loaded_game!(loaded);
@@ -1762,14 +2399,17 @@ fn run_interactive_map(
                     }
                     }
                     }
-                } else if !was_menu_active
+                } else if !automap_handled
+                    && !boom_key_consumed
+                    && !menu_consumed
+                    && !boom_responder_consumed
+                    && !was_menu_active
                     && !menu.is_active()
                     && gamestate == GameState::Level
                     && key == Key::Enter
                 {
                     hud.on_key_enter();
                 }
-            }
             if menu.take_slot_refresh_request() {
                 menu.set_slot_summaries(save_io::read_slot_summaries());
             }
@@ -1991,6 +2631,8 @@ fn run_interactive_map(
             && gamestate == GameState::Level
             && body.player_state == doom_sim::player::PlayerState::Reborn
         {
+            let boom_state =
+                boom_state_level_transition(&level, app_tic.wrapping_sub(1));
             let (new_lumps, new_level, new_body) = load_level_and_player(
                 stack,
                 mode,
@@ -2007,6 +2649,7 @@ fn run_interactive_map(
                 demo_overrun,
                 &deh.tables,
                 &mut rng,
+                boom_state,
             );
             rmap = render::viewport::RenderMap::build(
                 &new_lumps,
@@ -2017,13 +2660,21 @@ fn run_interactive_map(
                 current_map,
             );
             level = new_level;
+            if compat.contains(CompatFlags::BOOM_SPECIALS) {
+                doom_sim::boom::boom_spawn_level_limits(
+                    &mut level,
+                    start.boom_avg,
+                    start.boom_timer_secs,
+                    start.boom_frags,
+                );
+            }
             body = new_body;
             sbar.start(&body);
             hud.start(map_mission, episode, current_map, &deh.state);
             vp_renderer.reset_mapped(&mut level);
             automap.stop();
             if !skipping {
-                sound.start_level(stack, mode, episode, current_map);
+                sound.start_level_with_idmus(stack, mode, episode, current_map, level.boom.idmusnum);
                 wipe_gamestate = None;
             }
             level_time = 0;
@@ -2141,6 +2792,12 @@ fn run_interactive_map(
                     } else {
                         (body.usedown, body.attackdown)
                     };
+                    let mut boom_state =
+                        boom_state_level_transition(&level, app_tic.wrapping_sub(1));
+                    if compat.contains(CompatFlags::BOOM_BASE) {
+                        // Boom `G_DoWorldDone`: allow the next level's music.
+                        boom_state.idmusnum = -1;
+                    }
                     let (new_lumps, mut new_level, mut new_body) = load_level_and_player_net(
                         stack,
                         mode,
@@ -2158,6 +2815,7 @@ fn run_interactive_map(
                         &deh.tables,
                         &mut rng,
                         net,
+                        boom_state,
                     );
                     rmap = render::viewport::RenderMap::build(
                         &new_lumps,
@@ -2180,13 +2838,21 @@ fn run_interactive_map(
                     }
                     assign_player_start_health(&mut new_level, &new_body);
                     level = new_level;
+                    if compat.contains(CompatFlags::BOOM_SPECIALS) {
+                        doom_sim::boom::boom_spawn_level_limits(
+                            &mut level,
+                            start.boom_avg,
+                            start.boom_timer_secs,
+                            start.boom_frags,
+                        );
+                    }
                     body = new_body;
                     sbar.start(&body);
                     hud.start(map_mission, episode, current_map, &deh.state);
                     vp_renderer.reset_mapped(&mut level);
                     automap.stop();
                     if !skipping {
-                        sound.start_level(stack, mode, episode, current_map);
+                        sound.start_level_with_idmus(stack, mode, episode, current_map, level.boom.idmusnum);
                         // Vanilla `P_SetupPsprites` -> `P_BringUpWeapon` (`p_pspr.c:145-146`):
                         // entering a level while holding the chainsaw plays `sfx_sawup` immediately.
                         if body.weapons.ready_weapon == doom_sim::weapons::WP_CHAINSAW {
@@ -2332,12 +2998,76 @@ fn run_interactive_map(
         if key_down(cfg.key_fire) || mouse_btn_down(cfg.mouseb_fire) {
             buttons |= BT_ATTACK;
         }
-        // Vanilla `G_BuildTiccmd` (`doom_og/g_game.c:342-348`): keys '1'..'8' (`0..NUMWEAPONS-1`).
-        for i in 0u8..8 {
-            let ch = (b'1' + i) as char;
-            if window.is_key_down(Key::Char(ch)) {
-                buttons |= BT_CHANGE | (i << BT_WEAPONSHIFT);
-                break;
+        if compat.contains(CompatFlags::BOOM_ITEMS_WEAPONS) {
+            // Boom `G_BuildTiccmd` (`G_GAME.C:338-408`): auto-switch on empty
+            // weapon / toggle key, then weapon keys with fist/chainsaw and
+            // shotgun/SSG preference resolution. cl9 `demo_compatibility` is
+            // always false; SSG uses the extended 4-bit weapon field.
+            use doom_sim::weapons::{
+                boom_check_ammo, switch_weapon, weapon_preferred, WP_BFG, WP_CHAINGUN,
+                WP_CHAINSAW, WP_FIST, WP_MISSILE, WP_NOCHANGE, WP_PISTOL, WP_PLASMA,
+                WP_SHOTGUN, WP_SUPERSHOTGUN,
+            };
+            let shareware = boom_game_mode.is_shareware();
+            let commercial = mode == GameMode::Commercial;
+            let key_char = |ch: char| window.is_key_down(Key::Char(ch));
+            let new_weapon = if (body.attackdown && !boom_check_ammo(&body)) || key_char('0') {
+                switch_weapon(&body, commercial, shareware, false)
+            } else {
+                let mut nw = if key_char('1') {
+                    WP_FIST
+                } else if key_char('2') {
+                    WP_PISTOL
+                } else if key_char('3') {
+                    WP_SHOTGUN
+                } else if key_char('4') {
+                    WP_CHAINGUN
+                } else if key_char('5') {
+                    WP_MISSILE
+                } else if key_char('6') && !shareware {
+                    WP_PLASMA
+                } else if key_char('7') && !shareware {
+                    WP_BFG
+                } else if key_char('8') {
+                    WP_CHAINSAW
+                } else if key_char('9') && commercial {
+                    WP_SUPERSHOTGUN
+                } else {
+                    WP_NOCHANGE
+                };
+                let ready = body.weapons.ready_weapon;
+                if nw == WP_FIST
+                    && body.weapons.owned[WP_CHAINSAW]
+                    && ready != WP_CHAINSAW
+                    && (ready == WP_FIST
+                        || body.strength_tics == 0
+                        || weapon_preferred(WP_CHAINSAW, WP_FIST))
+                {
+                    nw = WP_CHAINSAW;
+                }
+                if nw == WP_SHOTGUN
+                    && commercial
+                    && body.weapons.owned[WP_SUPERSHOTGUN]
+                    && (!body.weapons.owned[WP_SHOTGUN]
+                        || ready == WP_SHOTGUN
+                        || (ready != WP_SUPERSHOTGUN
+                            && weapon_preferred(WP_SUPERSHOTGUN, WP_SHOTGUN)))
+                {
+                    nw = WP_SUPERSHOTGUN;
+                }
+                nw
+            };
+            if new_weapon != WP_NOCHANGE {
+                buttons |= BT_CHANGE | ((new_weapon as u8) << BT_WEAPONSHIFT);
+            }
+        } else {
+            // Vanilla `G_BuildTiccmd` (`doom_og/g_game.c:342-348`): keys '1'..'8' (`0..NUMWEAPONS-1`).
+            for i in 0u8..8 {
+                let ch = (b'1' + i) as char;
+                if window.is_key_down(Key::Char(ch)) {
+                    buttons |= BT_CHANGE | (i << BT_WEAPONSHIFT);
+                    break;
+                }
             }
         }
 
@@ -2361,7 +3091,7 @@ fn run_interactive_map(
 
         let mut cmd = if demo_playback {
             if let Some(demo) = playdemo.as_ref() {
-                if let Some(&demo_cmd) = demo.tics.get(demo_tic_idx) {
+                if let Some(demo_cmd) = demo.raw_tic(demo_tic_idx) {
                     demo_tic_idx += 1;
                     // Vanilla `G_Ticker` (`doom_og/g_game.c`): handle `BT_SPECIAL | BTS_PAUSE`.
                     if (demo_cmd.buttons & 0x80) != 0 && (demo_cmd.buttons & 0x03) == 1 {
@@ -2442,6 +3172,8 @@ fn run_interactive_map(
                                 playeringame: level.playeringame,
                                 consoleplayer: level.consoleplayer,
                             };
+                            let boom_state =
+                                boom_state_level_transition(&level, app_tic);
                             let (new_lumps, new_level, new_body) = load_level_and_player_net(
                                 stack,
                                 mode,
@@ -2459,14 +3191,23 @@ fn run_interactive_map(
                                 &deh.tables,
                                 &mut rng,
                                 net,
+                                boom_state,
                             );
                             level = new_level;
+                            if compat.contains(CompatFlags::BOOM_SPECIALS) {
+                                doom_sim::boom::boom_spawn_level_limits(
+                                    &mut level,
+                                    start.boom_avg,
+                                    start.boom_timer_secs,
+                                    start.boom_frags,
+                                );
+                            }
                             body = new_body;
                             sbar.start(&body);
                             hud.start(map_mission, episode, current_map, &deh.state);
                             vp_renderer.reset_mapped(&mut level);
                             automap.stop();
-                            sound.start_level(stack, mode, episode, current_map);
+                            sound.start_level_with_idmus(stack, mode, episode, current_map, level.boom.idmusnum);
                             rmap = render::viewport::RenderMap::build(
                                 &new_lumps,
                                 stack,
@@ -2593,7 +3334,13 @@ fn run_interactive_map(
                     demo_tic_idx, map_name
                 );
                 match gamestate {
-                    GameState::Level => sound.start_level(stack, mode, episode, current_map),
+                    GameState::Level => sound.start_level_with_idmus(
+                        stack,
+                        mode,
+                        episode,
+                        current_map,
+                        level.boom.idmusnum,
+                    ),
                     GameState::Intermission => {
                         sound.change_music(stack, sound::intermission_music(mode), true)
                     }
@@ -2676,7 +3423,12 @@ fn run_interactive_map(
         // Keep the gamma-baked tables in sync with the menu setting before
         // drawing; `sync_gamma` only rebuilds when the level actually changes.
         pal.set_gamma(menu.usegamma);
-        tables.sync_gamma(&pal, atlas.colormap_lump(), menu.usegamma);
+        tables.sync_gamma_with_extra_colormaps(
+            &pal,
+            atlas.colormap_lump(),
+            atlas.boom_extra_colormaps(),
+            menu.usegamma,
+        );
 
         let need_wipe = wipe_gamestate != Some(gamestate);
         if need_wipe {
@@ -3150,6 +3902,9 @@ fn main() {
     let mut respawn = false;
     let mut deathmatch: u8 = 0;
     let mut level_timer_mins: Option<i32> = None;
+    let mut boom_avg = false;
+    let mut boom_timer_secs: Option<i32> = None;
+    let mut boom_frags: Option<i32> = None;
     let mut loadgame_slot: Option<u8> = None;
     let mut record_arg: Option<String> = None;
     let mut maxdemo_bytes: Option<usize> = None;
@@ -3352,7 +4107,10 @@ fn main() {
             "-respawn" => respawn = true,
             "-deathmatch" => deathmatch = 1,
             "-altdeath" => deathmatch = 2,
-            "-avg" => level_timer_mins = Some(20),
+            "-avg" => {
+                level_timer_mins = Some(20);
+                boom_avg = true;
+            }
             "-loadgame" => {
                 if i + 1 < raw_args.len() {
                     let s = raw_args[i + 1].as_str();
@@ -3373,12 +4131,23 @@ fn main() {
             }
             "-timer" => {
                 if i + 1 < raw_args.len() {
+                    boom_timer_secs = Some(parse_atoi_c(&raw_args[i + 1]));
                     if let Ok(m) = raw_args[i + 1].parse::<i32>() {
                         if m > 0 {
                             level_timer_mins = Some(m);
                         }
                     }
                     i += 1;
+                } else {
+                    boom_timer_secs = Some(0);
+                }
+            }
+            "-frags" => {
+                if i + 1 < raw_args.len() {
+                    boom_frags = Some(parse_atoi_c(&raw_args[i + 1]));
+                    i += 1;
+                } else {
+                    boom_frags = Some(0);
                 }
             }
             "-config" => {
@@ -3446,17 +4215,20 @@ fn main() {
             usage();
         }
         let stack = load_wad_stack(&args[0], &pwad_files);
-        let deh = load_deh_or_exit(&stack, &deh_files, nodeh, nocheats, compat_level);
+        let mut deh = load_deh_or_exit(&stack, &deh_files, nodeh, nocheats, compat_level);
         let demo_bytes = load_playdemo_bytes(&stack, &demo_name);
-        let demo = VanillaDemo::parse(&demo_bytes).unwrap_or_else(|| {
-            eprintln!("Failed to parse demo '{}'", demo_name);
+        let demo = PlaybackDemo::parse(&demo_bytes, compat_flags).unwrap_or_else(|message| {
+            eprintln!("Failed to parse demo '{}': {}", demo_name, message);
             process::exit(1);
         });
         run_interactive_map(
             &stack,
             &args[0],
-            &deh,
-            StartParams::default(),
+            &mut deh,
+            StartParams {
+                deh_parm: !deh_files.is_empty(),
+                ..StartParams::default()
+            },
             nomonsters,
             fast,
             respawn,
@@ -3476,7 +4248,7 @@ fn main() {
             usage();
         }
         let stack = load_wad_stack(&args[0], &pwad_files);
-        let deh = load_deh_or_exit(&stack, &deh_files, nodeh, nocheats, compat_level);
+        let mut deh = load_deh_or_exit(&stack, &deh_files, nodeh, nocheats, compat_level);
         if record_arg.is_some() && deh.tables.deh_active {
             eprintln!(
                 "Warning: recording a demo with DeHackEd/BEX patches active; playback requires the same DeH stack and load order (.lmp stores no DeH metadata)."
@@ -3492,7 +4264,13 @@ fn main() {
             || warp_args.is_some()
             || skill_arg.is_some()
             || record_arg.is_some();
-        let skill = skill_arg.unwrap_or(2);
+        let skill = skill_arg.unwrap_or(if compat_level == CompatLevel::Boom {
+            // `G_ReloadDefaults`: startskill defaults to `defaultskill-1`
+            // (0-based) when `-skill` was not supplied.
+            (cfg.default_skill.clamp(1, 5) - 1) as u8
+        } else {
+            2
+        });
         let (episode, map) = match mode {
             GameMode::Commercial => {
                 let m = warp_args.as_deref().and_then(|v| v.first().copied()).unwrap_or(1);
@@ -3514,15 +4292,20 @@ fn main() {
                 (ep.clamp(1, max_ep), m.clamp(1, 9))
             }
         };
-        let record = record_arg.map(|name| RecordParams {
-            name,
-            max_size: maxdemo_bytes.unwrap_or(DEFAULT_MAX_DEMO_SIZE),
+        let record = record_arg.map(|name| {
+            let requested = maxdemo_bytes.unwrap_or(DEFAULT_MAX_DEMO_SIZE);
+            let max_size = if compat_level == CompatLevel::Boom {
+                requested.max(BOOM_MIN_MAX_DEMO_SIZE)
+            } else {
+                requested
+            };
+            RecordParams { name, max_size }
         });
 
         run_interactive_map(
             &stack,
             &args[0],
-            &deh,
+            &mut deh,
             StartParams {
                 autostart,
                 episode,
@@ -3530,7 +4313,11 @@ fn main() {
                 skill,
                 deathmatch,
                 level_timer_mins,
+                boom_avg,
+                boom_timer_secs,
+                boom_frags,
                 loadgame: loadgame_slot,
+                deh_parm: !deh_files.is_empty(),
             },
             nomonsters,
             fast,
@@ -3591,8 +4378,8 @@ fn main() {
         process::exit(1);
     });
 
-    let demo = VanillaDemo::parse(&demo_bytes).unwrap_or_else(|| {
-        eprintln!("Failed to parse demo '{}'", demo_target);
+    let demo = PlaybackDemo::parse(&demo_bytes, compat_flags).unwrap_or_else(|message| {
+        eprintln!("Failed to parse demo '{}': {}", demo_target, message);
         process::exit(1);
     });
 
@@ -3629,7 +4416,14 @@ fn main() {
         &deh.state,
     );
 
-    println!("Last map: {} | Demo tics: {}", res.last_map, res.demo_tics);
+    println!(
+        "Last map: {} | Demo tics: {} | State: {:?} | Exit: {:?} | Intermission active: {}",
+        res.last_map,
+        res.demo_tics,
+        res.final_gamestate,
+        res.last_exit,
+        res.intermission_active
+    );
     if ref_rows.is_some() {
         println!("Exact tics matched: {}", res.matched);
         match res.first_mismatch {
@@ -3672,12 +4466,15 @@ struct DemoCheckResult {
     first_mismatch: Option<(usize, String, RefRow, PlayerBody, u8)>,
     first_prnd_drift: Option<(usize, String, u8, u8)>,
     final_body: PlayerBody,
+    final_gamestate: GameState,
+    last_exit: ExitKind,
+    intermission_active: bool,
 }
 
 fn run_demo_check(
     stack: &WadStack,
     mode: GameMode,
-    demo: &VanillaDemo,
+    demo: &PlaybackDemo,
     ref_rows: Option<&[RefRow]>,
     trace_rng: Option<(usize, usize)>,
     trace_sim: Option<(usize, usize)>,
@@ -3685,27 +4482,37 @@ fn run_demo_check(
     game_tables: &GameTables,
     deh: &doom_sim::deh::DehState,
 ) -> DemoCheckResult {
-    let episode = demo.header.episode.max(1);
-    let mut current_map = demo.header.map.max(1);
+    let episode = demo.episode().max(1);
+    let mut current_map = demo.map().max(1);
     let mut map_name = format_map_name(mode, episode, current_map);
     let mut rng = DoomRng::new();
+    // Boom `G_DoPlayDemo` -> `G_InitNew` -> `G_SetFastParms`: the mutated tables
+    // persist for the whole demo (including map transitions). Each demo-check
+    // starts from a fresh copy of the base tables with `fast` state unset.
+    let mut demo_tables = game_tables.clone();
+    if compat.contains(CompatFlags::BOOM_BASE) {
+        let mut fast_parms = FastParmsState::default();
+        fast_parms.set(&mut demo_tables, demo.fast() || demo.skill() == 4);
+    }
+    let initial_boom = boom_state_from_demo(demo, 0);
     let (_lumps, mut level, mut body) = load_level_and_player_net(
         stack,
         mode,
         episode,
         current_map,
         &map_name,
-        demo.header.skill,
-        demo.header.nomonsters,
-        demo.header.fast,
-        demo.header.respawn,
+        demo.skill(),
+        demo.nomonsters(),
+        demo.fast(),
+        demo.respawn(),
         true,
         true,
         compat,
-        demo.overrun,
-        game_tables,
+        demo.overrun(),
+        &demo_tables,
         &mut rng,
-        demo.header.net_config(),
+        demo.net_config(),
+        initial_boom,
     );
 
     let mut gamestate = GameState::Level;
@@ -3723,7 +4530,7 @@ fn run_demo_check(
     let mut first_prnd_drift: Option<(usize, String, u8, u8)> = None;
     let mut row_cursor = 0usize;
 
-    let console_p = (demo.header.console_player as usize).min(doom_sim::player::MAXPLAYERS - 1);
+    let console_p = (demo.console_player() as usize).min(doom_sim::player::MAXPLAYERS - 1);
     let num_tics = demo.num_game_tics();
     for tic_idx in 0..num_tics {
         let Some(mut cmds) = demo.cmds_for_tic(tic_idx) else {
@@ -3733,23 +4540,26 @@ fn run_demo_check(
         if gamestate == GameState::Level {
             if !level.netgame {
                 if body.player_state == doom_sim::player::PlayerState::Reborn {
+                    let boom_state =
+                        boom_state_level_transition(&level, tic_idx as i32);
                     let (_new_lumps, new_level, new_body) = load_level_and_player_net(
                         stack,
                         mode,
                         episode,
                         current_map,
                         &map_name,
-                        demo.header.skill,
-                        demo.header.nomonsters,
-                        demo.header.fast,
-                        demo.header.respawn,
+                        demo.skill(),
+                        demo.nomonsters(),
+                        demo.fast(),
+                        demo.respawn(),
                         true,
                         true,
                         compat,
-                        demo.overrun,
-                        game_tables,
+                        demo.overrun(),
+                        &demo_tables,
                         &mut rng,
-                        demo.header.net_config(),
+                        demo.net_config(),
+                        boom_state,
                     );
                     level = new_level;
                     body = new_body;
@@ -3873,23 +4683,29 @@ fn run_demo_check(
                     } else {
                         (body.usedown, body.attackdown)
                     };
+                    let mut boom_state =
+                        boom_state_level_transition(&level, tic_idx as i32);
+                    if compat.contains(CompatFlags::BOOM_BASE) {
+                        boom_state.idmusnum = -1;
+                    }
                     let (_new_lumps, mut new_level, mut new_body) = load_level_and_player_net(
                         stack,
                         mode,
                         episode,
                         current_map,
                         &map_name,
-                        demo.header.skill,
-                        demo.header.nomonsters,
-                        demo.header.fast,
-                        demo.header.respawn,
+                        demo.skill(),
+                        demo.nomonsters(),
+                        demo.fast(),
+                        demo.respawn(),
                         prev_usedown,
                         prev_attackdown,
                         compat,
-                        demo.overrun,
-                        game_tables,
+                        demo.overrun(),
+                        &demo_tables,
                         &mut rng,
-                        demo.header.net_config(),
+                        demo.net_config(),
+                        boom_state,
                     );
                     if prev_players[console_p].player_state != doom_sim::player::PlayerState::Dead {
                         new_body.weapons = prev_players[console_p].weapons;
@@ -3961,7 +4777,12 @@ fn run_demo_check(
                     let tracing_rng = trace_rng.is_some_and(|(s, e)| tic_idx >= s && tic_idx <= e);
                     let tracing_sim = trace_sim.is_some_and(|(s, e)| tic_idx >= s && tic_idx <= e);
                     if tracing_rng || tracing_sim {
-                        eprintln!("[TRACE] gametic={} leveltime={} prnd_before={}", tic_idx, level_time, rng.prnd_index());
+                        eprintln!(
+                            "[TRACE] gametic={} leveltime={} prnd_before={}",
+                            tic_idx,
+                            level_time,
+                            telemetry_rnd_index(&level, &rng)
+                        );
                     }
 
                     rng.trace = tracing_rng;
@@ -3989,14 +4810,15 @@ fn run_demo_check(
                         row_cursor += 1;
                     }
                     if let Some(&r) = rows.get(row_cursor).filter(|r| r.gametic == tic_i32) {
+                        let our_rnd = telemetry_rnd_index(&level, &rng);
                         if first_prnd_drift.is_none() {
                             if let Some(ref_prnd) = r.prndindex {
-                                if rng.prnd_index() != ref_prnd {
+                                if our_rnd != ref_prnd {
                                     first_prnd_drift = Some((
                                         tic_idx,
                                         map_name.clone(),
                                         ref_prnd,
-                                        rng.prnd_index(),
+                                        our_rnd,
                                     ));
                                 }
                             }
@@ -4011,7 +4833,7 @@ fn run_demo_check(
                         if exact {
                             matched += 1;
                         } else {
-                            first_mismatch = Some((tic_idx, map_name.clone(), r, body, rng.prnd_index()));
+                            first_mismatch = Some((tic_idx, map_name.clone(), r, body, our_rnd));
                             break;
                         }
                     }
@@ -4069,11 +4891,14 @@ fn run_demo_check(
 
     DemoCheckResult {
         last_map: map_name,
-        demo_tics: demo.tics.len(),
+        demo_tics: demo.raw_tics_len(),
         matched,
         first_mismatch,
         first_prnd_drift,
         final_body: body,
+        final_gamestate: gamestate,
+        last_exit,
+        intermission_active: intermission.is_some(),
     }
 }
 
@@ -4139,14 +4964,14 @@ fn run_batch_csv_check(
                 continue;
             }
         };
-        let demo = match VanillaDemo::parse(&demo_bytes) {
-            Some(d) => d,
-            None => {
-                errors.push((file_name, "failed to parse demo".to_string()));
+        let demo = match PlaybackDemo::parse(&demo_bytes, compat) {
+            Ok(d) => d,
+            Err(message) => {
+                errors.push((file_name, format!("failed to parse demo: {}", message)));
                 continue;
             }
         };
-        let init_map = format_map_name(mode, demo.header.episode.max(1), demo.header.map.max(1));
+        let init_map = format_map_name(mode, demo.episode().max(1), demo.map().max(1));
         if MapLumps::load(stack, &init_map).is_none() {
             errors.push((file_name, format!("missing map {}", init_map)));
             continue;

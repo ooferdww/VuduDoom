@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 
+use doom_sim::boom::{BoomLumpIndex, BOOM_TRANMAP_NAME};
+use doom_sim::compat::CompatFlags;
 use doom_sim::game_tables::GameTables;
 use doom_wad::stack::WadStack;
 
@@ -108,6 +110,76 @@ const ANIMDEFS: &[(bool, &str, &str, usize)] = &[
     (true, "DBRAIN4", "DBRAIN1", 8),
 ];
 
+/// Parse Boom's byte-packed `ANIMATED` lump (`P_InitPicAnims`,
+/// `P_SPEC.C:121-172`): 23-byte records `{ istexture, endname[9],
+/// startname[9], speed:i32 LE }`, terminated by `istexture == -1`.
+fn parse_boom_animated(raw: &[u8]) -> Vec<(bool, [u8; 8], [u8; 8], usize)> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off + 23 <= raw.len() {
+        let rec = &raw[off..off + 23];
+        if rec[0] == 0xFF {
+            break;
+        }
+        let is_texture = rec[0] != 0;
+        let end_key = normalize_name(&rec[1..10]);
+        let start_key = normalize_name(&rec[10..19]);
+        let speed = i32::from_le_bytes([rec[19], rec[20], rec[21], rec[22]]);
+        out.push((is_texture, end_key, start_key, speed.max(1) as usize));
+        off += 23;
+    }
+    out
+}
+
+/// Boom `R_InitTranMap` default 66% translucency map synthesis
+/// (`R_DATA.C:680-775`), computed from raw `PLAYPAL` palette 0.
+fn synthesize_boom_tranmap(playpal: &[u8]) -> Vec<u8> {
+    const TSC: i64 = 12;
+    let mut pal = [[0i64; 256]; 3];
+    let mut pal_w1 = [[0i64; 256]; 3];
+    let mut tot = [0i64; 256];
+    let w1 = (66i64 << TSC) / 100;
+    let w2 = (1i64 << TSC) - w1;
+    for i in 0..256 {
+        let base = i * 3;
+        let r = playpal.get(base).copied().unwrap_or(0) as i64;
+        let g = playpal.get(base + 1).copied().unwrap_or(0) as i64;
+        let b = playpal.get(base + 2).copied().unwrap_or(0) as i64;
+        pal[0][i] = r;
+        pal[1][i] = g;
+        pal[2][i] = b;
+        pal_w1[0][i] = r * w1;
+        pal_w1[1][i] = g * w1;
+        pal_w1[2][i] = b * w1;
+        tot[i] = (r * r + g * g + b * b) << (TSC - 1);
+    }
+    let mut out = vec![0u8; 256 * 256];
+    let mut tp = 0usize;
+    for i in 0..256 {
+        let r1 = pal[0][i] * w2;
+        let g1 = pal[1][i] * w2;
+        let b1 = pal[2][i] * w2;
+        for j in 0..256 {
+            let r = pal_w1[0][j] + r1;
+            let g = pal_w1[1][j] + g1;
+            let b = pal_w1[2][j] + b1;
+            let mut best = i64::MAX;
+            let mut color = 255i32;
+            while color >= 0 {
+                let c = color as usize;
+                let err = tot[c] - pal[0][c] * r - pal[1][c] * g - pal[2][c] * b;
+                if err < best {
+                    best = err;
+                    out[tp] = color as u8;
+                }
+                color -= 1;
+            }
+            tp += 1;
+        }
+    }
+    out
+}
+
 /// One animation frame of a sprite with up to 8 directional rotations (`doom_og/r_defs.h:spriteframe_t`).
 #[derive(Clone, Default)]
 struct SpriteFrame {
@@ -127,6 +199,13 @@ pub struct TextureAtlas {
     flat_anim: Vec<Option<usize>>,
     anims: Vec<PicAnim>,
     colormap: Vec<u8>,
+    /// Boom custom colormaps (`C_START`..`C_END`, colormap indices `1..`).
+    boom_extra_colormaps: Vec<Vec<u8>>,
+    /// Boom `R_InitTranMap` main 256x256 translucency map (`TRANMAP` lump or
+    /// exact synthesized 66% map). Empty for cl2-4.
+    boom_main_tranmap: Vec<u8>,
+    /// Boom custom 65536-byte translucency lumps keyed by stack index.
+    boom_custom_tranmaps: HashMap<usize, Vec<u8>>,
     psprite_patches: HashMap<([u8; 4], u8), StoredPatch>,
     fx_sprites: HashMap<([u8; 4], u8), StoredPatch>,
     sprite_lumps: Vec<StoredPatch>,
@@ -459,6 +538,17 @@ fn parse_texture_lump(
 
 impl TextureAtlas {
     pub fn load_with_tables(stack: &WadStack, tables: &GameTables) -> Self {
+        Self::load_with_tables_compat(stack, tables, CompatFlags::EMPTY)
+    }
+
+    /// Compat-aware loader: cl9 enables Boom's `ANIMATED`, `C_START`/`C_END`
+    /// colormaps and `TRANMAP` synthesis without altering cl2-4 behavior.
+    pub fn load_with_tables_compat(
+        stack: &WadStack,
+        tables: &GameTables,
+        compat: CompatFlags,
+    ) -> Self {
+        let is_boom = compat.contains(CompatFlags::BOOM_BASE);
         let mut pnames = Vec::new();
         if let Some(raw) = stack.lump_data_by_name("PNAMES") {
             if raw.len() >= 4 {
@@ -524,14 +614,41 @@ impl TextureAtlas {
             }
         }
 
-        // Vanilla `P_InitPicAnims` (`doom_og/p_spec.c:148-187`)
+        // Vanilla `P_InitPicAnims` (`doom_og/p_spec.c:148-187`) or Boom's
+        // `ANIMATED` lump (with the built-in Boom table as fallback).
+        let anim_records: Vec<(bool, [u8; 8], [u8; 8], usize)> = if is_boom {
+            match stack.lump_data_by_name("ANIMATED") {
+                Some(raw) => parse_boom_animated(raw),
+                None => ANIMDEFS
+                    .iter()
+                    .map(|&(is_texture, end_str, start_str, speed)| {
+                        (
+                            is_texture,
+                            normalize_name(end_str.as_bytes()),
+                            normalize_name(start_str.as_bytes()),
+                            speed,
+                        )
+                    })
+                    .collect(),
+            }
+        } else {
+            ANIMDEFS
+                .iter()
+                .map(|&(is_texture, end_str, start_str, speed)| {
+                    (
+                        is_texture,
+                        normalize_name(end_str.as_bytes()),
+                        normalize_name(start_str.as_bytes()),
+                        speed,
+                    )
+                })
+                .collect()
+        };
         let mut anims = Vec::new();
         let mut texture_anim = vec![None; texture_names.len()];
         let mut flat_anim = vec![None; flat_names.len()];
         let mut flats = HashMap::new();
-        for &(is_texture, end_str, start_str, speed) in ANIMDEFS {
-            let start_key = normalize_name(start_str.as_bytes());
-            let end_key = normalize_name(end_str.as_bytes());
+        for (is_texture, end_key, start_key, speed) in anim_records {
             let (basepic, picnum) = if is_texture {
                 match (texture_index.get(&start_key), texture_index.get(&end_key)) {
                     (Some(&s), Some(&e)) if e > s => (s, e),
@@ -576,6 +693,39 @@ impl TextureAtlas {
             .lump_data_by_name("COLORMAP")
             .map(|b| b.to_vec())
             .unwrap_or_else(|| (0..=255u8).collect());
+
+        let mut boom_extra_colormaps = Vec::new();
+        let mut boom_main_tranmap = Vec::new();
+        let mut boom_custom_tranmaps = HashMap::new();
+        if is_boom {
+            let lumps = BoomLumpIndex::new(stack);
+            for stack_idx in lumps.colormap_stack_indices() {
+                if let Some(raw) = stack.lump_data(stack_idx) {
+                    boom_extra_colormaps.push(raw.to_vec());
+                }
+            }
+            // `R_InitTranMap`: use global TRANMAP if present, else synthesize
+            // the exact 66% map from PLAYPAL palette 0.
+            let tranmap = lumps
+                .global_lump(&BOOM_TRANMAP_NAME)
+                .and_then(|l| l.stack_index)
+                .and_then(|idx| stack.lump_data(idx))
+                .filter(|raw| raw.len() >= 65536)
+                .map(|raw| raw[..65536].to_vec());
+            boom_main_tranmap = tranmap.unwrap_or_else(|| {
+                let playpal = stack.lump_data_by_name("PLAYPAL").unwrap_or(&[]);
+                synthesize_boom_tranmap(playpal)
+            });
+            // Custom 2s translucency lumps are addressed by `tranlump - 1`
+            // (WadStack index); cache the valid 64K lumps once.
+            for idx in 0..stack.num_lumps() {
+                if let Some(raw) = stack.lump_data(idx) {
+                    if raw.len() == 65536 {
+                        boom_custom_tranmaps.insert(idx, raw.to_vec());
+                    }
+                }
+            }
+        }
 
         // Resolve a vanilla sprite prefix through the active `GameTables`
         // sprite-name table so `[SPRITES]`/`Text` renames affect psprite and
@@ -729,6 +879,9 @@ impl TextureAtlas {
             flat_anim,
             anims,
             colormap,
+            boom_extra_colormaps,
+            boom_main_tranmap,
+            boom_custom_tranmaps,
             psprite_patches,
             fx_sprites,
             sprite_lumps,
@@ -802,6 +955,25 @@ impl TextureAtlas {
     /// the gamma-baked `ColorTables` lighting rows).
     pub fn colormap_lump(&self) -> &[u8] {
         &self.colormap
+    }
+
+    /// Boom custom colormaps in `C_START`..`C_END` order (indices `1..`).
+    pub fn boom_extra_colormaps(&self) -> &[Vec<u8>] {
+        &self.boom_extra_colormaps
+    }
+
+    /// Boom translucent 2s/sprite filter map: `-1` opaque (None), `0` main
+    /// `TRANMAP` (or synthesized), `>0` custom stack lump encoded as index+1.
+    pub fn boom_tranmap(&self, tranlump: i32) -> Option<&[u8]> {
+        if tranlump < 0 {
+            return None;
+        }
+        if tranlump == 0 {
+            return (!self.boom_main_tranmap.is_empty()).then_some(self.boom_main_tranmap.as_slice());
+        }
+        self.boom_custom_tranmaps
+            .get(&((tranlump - 1) as usize))
+            .map(|v| v.as_slice())
     }
 
     pub fn get_texture(&self, raw_name: &[u8; 8]) -> Option<&WallTexture> {
@@ -896,6 +1068,9 @@ impl TextureAtlas {
             flat_anim: Vec::new(),
             anims: Vec::new(),
             colormap,
+            boom_extra_colormaps: Vec::new(),
+            boom_main_tranmap: Vec::new(),
+            boom_custom_tranmaps: HashMap::new(),
             psprite_patches: HashMap::new(),
             fx_sprites: HashMap::new(),
             sprite_lumps: Vec::new(),

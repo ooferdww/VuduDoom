@@ -362,6 +362,12 @@ impl Automap {
         self.active
     }
 
+    /// Boom `cheat_ddt` (`boom202/M_CHEAT.C:358-364`): advance the automap
+    /// cheat display state `(ddt_cheating + 1) % 3` while the automap is open.
+    pub fn cycle_cheating(&mut self) {
+        self.cheating = (self.cheating + 1) % 3;
+    }
+
     /// `true` when arrow keys are being consumed to pan the automap (`!followplayer`).
     #[inline]
     pub fn consumes_arrow_keys(&self) -> bool {
@@ -1439,7 +1445,7 @@ impl Automap {
                 continue;
             }
             let p = pbody(level, body, i);
-            let color = if p.invisibility_tics > 0 {
+            let color = if p.invisibility_tics != 0 {
                 self.colors.invisible_player
             } else {
                 self.colors.player[i.min(MAXPLAYERS - 1)]

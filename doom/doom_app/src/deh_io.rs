@@ -44,15 +44,16 @@ pub fn is_deh_or_bex_path(path: &str) -> bool {
 }
 
 /// Map compat selection to parser behavior. DSDA's Boom parser mode uses
-/// case-sensitive field keys and `+`-only `Bits` delimiters in the
-/// Boom..Boom202 compatibility range; Vudu enables it for `-cl 9` (Boom) and
-/// keeps the default case-insensitive parser for the other levels.
+/// case-sensitive field keys, `+`-only `Bits` delimiters, and 32-bit mobj
+/// flags in the Boom..Boom202 compatibility range; Vudu enables it for
+/// `-cl 9` (Boom) and keeps the default parser for the other levels.
 pub fn parser_options(compat_level: CompatLevel, apply_cheats: bool) -> DehParserOptions {
     let mut options = DehParserOptions::vanilla();
     options.apply_cheats = apply_cheats;
     if compat_level == CompatLevel::Boom {
         options.key_case_sensitive = true;
         options.boom_bit_delimiters = true;
+        options.boom_mobj_flags = true;
     }
     options
 }
@@ -115,7 +116,11 @@ impl DehIncludeResolver for FileIncludeResolver {
 /// exist; missing `INCLUDE` targets emit a parser diagnostic and continue.
 pub fn load_deh(stack: &WadStack, config: &DehLoadOptions<'_>) -> Result<DehLoadResult, String> {
     let mut state = DehState::new();
-    let mut tables = GameTables::vanilla();
+    let mut tables = if config.compat_level == CompatLevel::Boom {
+        GameTables::boom()
+    } else {
+        GameTables::vanilla()
+    };
     let options = parser_options(config.compat_level, config.apply_cheats);
     let mut resolver = FileIncludeResolver::new();
 
@@ -190,6 +195,7 @@ mod tests {
         let boom = parser_options(CompatLevel::Boom, true);
         assert!(boom.key_case_sensitive);
         assert!(boom.boom_bit_delimiters);
+        assert!(boom.boom_mobj_flags);
         assert!(boom.apply_cheats);
 
         for level in [
@@ -203,6 +209,7 @@ mod tests {
             let options = parser_options(level, false);
             assert!(!options.key_case_sensitive);
             assert!(!options.boom_bit_delimiters);
+            assert!(!options.boom_mobj_flags);
             assert!(!options.apply_cheats);
         }
     }

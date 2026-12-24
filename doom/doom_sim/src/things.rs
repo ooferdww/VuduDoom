@@ -69,12 +69,19 @@ pub struct Mobj {
     pub height: Fixed,
     pub flags: u32,
     pub health: i32,
+    /// Boom `mobj_t.friction` (fixed raw value; Vanilla `ORIG_FRICTION`).
+    pub friction: Fixed,
+    /// Boom `mobj_t.movefactor` (integer scale applied to player thrust).
+    pub movefactor: i32,
     pub movedir: u8,
     pub movecount: i32,
     pub reactiontime: i32,
     pub threshold: i32,
     pub lastlook: u8,
     pub target: Option<TargetRef>,
+    /// Boom `mobj_t.lastenemy` (`monsters_remember`): remembered previous
+    /// target, restored by `P_LookForPlayers` when no player is visible.
+    pub lastenemy: Option<TargetRef>,
     pub tracer: Option<TargetRef>,
     // Intrusive LIFO doubly-linked list indices (`p_maputl.c:P_SetThingPosition`)
     pub bprev: Option<usize>,
@@ -339,7 +346,7 @@ pub fn touch_special_thing_with_skill_tables(
     .0
 }
 
-fn touch_special_thing_with_skill_toucher(
+pub(crate) fn touch_special_thing_with_skill_toucher(
     mobj: &Mobj,
     body: &mut PlayerBody,
     tables: &GameTables,
@@ -518,7 +525,9 @@ fn touch_special_thing_with_skill_toucher(
         }
         // Powerups (`p_inter.c:302-322`, `doomdef.h`: INVULNTICS/INVISTICS/IRONTICS/INFRATICS)
         MobjType::MT_INV => {
-            body.invulnerability_tics = 30 * 35;
+            if body.invulnerability_tics >= 0 {
+                body.invulnerability_tics = 30 * 35;
+            }
             (true, Some(MessageKey::Invulnerability))
         }
         MobjType::MT_MISC13 => {
@@ -526,22 +535,30 @@ fn touch_special_thing_with_skill_toucher(
             if ok {
                 body.mobj_health = body.health;
             }
-            body.strength_tics = 1;
+            if body.strength_tics >= 0 {
+                body.strength_tics = 1;
+            }
             if body.weapons.ready_weapon != WP_FIST {
                 body.weapons.pending_weapon = WP_FIST;
             }
             (true, Some(MessageKey::Berserk))
         }
         MobjType::MT_INS => {
-            body.invisibility_tics = 60 * 35;
+            if body.invisibility_tics >= 0 {
+                body.invisibility_tics = 60 * 35;
+            }
             (true, Some(MessageKey::Invisibility))
         }
         MobjType::MT_MISC14 => {
-            body.ironfeet_tics = 60 * 35;
+            if body.ironfeet_tics >= 0 {
+                body.ironfeet_tics = 60 * 35;
+            }
             (true, Some(MessageKey::RadiationSuit))
         }
         MobjType::MT_MISC16 => {
-            body.infrared_tics = 120 * 35;
+            if body.infrared_tics >= 0 {
+                body.infrared_tics = 120 * 35;
+            }
             (true, Some(MessageKey::LightAmpVisor))
         }
         // Weapons

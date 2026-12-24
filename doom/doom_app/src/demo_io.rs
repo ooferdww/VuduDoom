@@ -8,6 +8,7 @@
 use std::fs;
 use std::path::PathBuf;
 
+use doom_sim::boom::BoomDemoRecorder;
 use doom_sim::demo::DemoRecorder;
 
 /// Resolve a `-record <name>` argument to its output path.
@@ -35,6 +36,16 @@ pub fn write_recorded_demo(name: &str, bytes: &[u8]) -> Result<PathBuf, String> 
 /// Append the Vanilla `0x80` end marker via `DemoRecorder::finish` (if needed)
 /// and write the completed buffer to `<name>.lmp`.
 pub fn finalize_recording(recorder: &mut DemoRecorder, name: &str) -> Result<PathBuf, String> {
+    let bytes = recorder.finish();
+    write_recorded_demo(name, bytes)
+}
+
+/// Append the Boom `0x80` end marker via `BoomDemoRecorder::finish` (if needed)
+/// and write the completed buffer to `<name>.lmp`.
+pub fn finalize_boom_recording(
+    recorder: &mut BoomDemoRecorder,
+    name: &str,
+) -> Result<PathBuf, String> {
     let bytes = recorder.finish();
     write_recorded_demo(name, bytes)
 }

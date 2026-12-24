@@ -6,6 +6,7 @@
 use std::fs::{self, File};
 use std::io::{Read, Write};
 
+use doom_sim::boom::FastParmsState;
 use doom_sim::compat::CompatFlags;
 use doom_sim::game_tables::GameTables;
 use doom_sim::intermission::GameMode;
@@ -362,6 +363,7 @@ pub fn load_slot(
 /// failure. Legacy v1 saves decode as vanilla (`false`, `0`), so they load with
 /// no DeH active and are visibly refused when DeH is active. Core-only Vanilla
 /// saves carry no identity and require a matching external DeH stack.
+#[cfg(test)]
 pub fn load_slot_with_tables(
     stack: &WadStack,
     mode: GameMode,
@@ -372,13 +374,43 @@ pub fn load_slot_with_tables(
     raw_fast: bool,
     raw_respawn: bool,
 ) -> Result<LoadedGame, LoadFailure> {
+    load_slot_with_tables_fast(
+        stack,
+        mode,
+        slot,
+        compat,
+        game_tables,
+        raw_nomonsters,
+        raw_fast,
+        raw_respawn,
+        false,
+    )
+}
+
+/// cl9 variant of [`load_slot_with_tables`]: `current_fast` mirrors Boom's
+/// persistent `G_SetFastParms` static state for the tables in `game_tables`.
+/// Staging tables are converted back to the base non-fast form before decode;
+/// `savegame::apply_native_staging` then applies the saved game's effective
+/// `fastparm || skill == sk_nightmare` state before rebuilding mobjs.
+#[allow(clippy::too_many_arguments)]
+pub fn load_slot_with_tables_fast(
+    stack: &WadStack,
+    mode: GameMode,
+    slot: u8,
+    compat: CompatFlags,
+    game_tables: &GameTables,
+    raw_nomonsters: bool,
+    raw_fast: bool,
+    raw_respawn: bool,
+    current_fast: bool,
+) -> Result<LoadedGame, LoadFailure> {
     let Some(path) = DoomConfig::save_slot_path(slot) else {
         return Err(LoadFailure::visible(format!(
             "Invalid save slot {} (expected 0..=5)",
             slot
         )));
     };
-    load_slot_from_path_with_tables(
+    load_slot_from_path_with_tables_fast(
         stack,
         mode,
         slot,
@@ -388,6 +420,7 @@ pub fn load_slot_with_tables(
         raw_nomonsters,
         raw_fast,
         raw_respawn,
+        current_fast,
     )
 }
 
@@ -417,6 +450,7 @@ fn load_slot_from_path(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn load_slot_from_path_with_tables(
     stack: &WadStack,
@@ -428,6 +462,33 @@ fn load_slot_from_path_with_tables(
     raw_nomonsters: bool,
     raw_fast: bool,
     raw_respawn: bool,
+) -> Result<LoadedGame, LoadFailure> {
+    load_slot_from_path_with_tables_fast(
+        stack,
+        mode,
+        slot,
+        path,
+        compat,
+        game_tables,
+        raw_nomonsters,
+        raw_fast,
+        raw_respawn,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_slot_from_path_with_tables_fast(
+    stack: &WadStack,
+    mode: GameMode,
+    slot: u8,
+    path: &std::path::Path,
+    compat: CompatFlags,
+    game_tables: &GameTables,
+    raw_nomonsters: bool,
+    raw_fast: bool,
+    raw_respawn: bool,
+    current_fast: bool,
 ) -> Result<LoadedGame, LoadFailure> {
     let data = read_bounded(path, slot)?;
 
@@ -451,6 +512,14 @@ fn load_slot_from_path_with_tables(
     })?;
 
     // Fresh staging RNG/base map: live RNG is never passed or consumed.
+    // For cl9, `game_tables` reflects Boom's persistent `G_SetFastParms`
+    // state; normalize the staging copy back to the base form (same one-step
+    // transition Boom performs when it toggles fast state off) because
+    // `apply_native_staging` applies the saved game's effective fast state.
+    let mut staging_tables = game_tables.clone();
+    if compat.contains(CompatFlags::BOOM_BASE) && current_fast {
+        FastParmsState { fast: true }.set(&mut staging_tables, false);
+    }
     let mut staging_rng = DoomRng::new();
     let mut staging_level = Level::from_map_lumps_with_netgame_tables(
         &lumps,
@@ -458,7 +527,7 @@ fn load_slot_from_path_with_tables(
         raw_nomonsters,
         NetGameConfig::default(),
         compat,
-        game_tables.clone(),
+        staging_tables,
         &mut staging_rng,
     )
     .ok_or_else(|| {
@@ -470,9 +539,23 @@ fn load_slot_from_path_with_tables(
     staging_level.episode = header.episode;
     staging_level.map = header.map;
     staging_level.is_commercial = mode == GameMode::Commercial;
-    staging_level.fastparm = raw_fast || header.skill == 4;
+    if compat.contains(CompatFlags::BOOM_BASE) {
+        staging_level.boom.is_shareware =
+            crate::cheats::BoomGameMode::detect(stack, mode).is_shareware();
+    }
+    if compat.contains(CompatFlags::BOOM_BASE) {
+        staging_level.fastparm = raw_fast;
+    } else {
+        staging_level.fastparm = raw_fast || header.skill == 4;
+    }
     staging_level.respawnmonsters = raw_respawn || header.skill == 4;
     staging_level.load_texture_heights(stack);
+    if compat.contains(CompatFlags::BOOM_BASE) {
+        staging_level.load_boom_switches(stack, crate::boom_switch_episode(stack, mode));
+    }
+    if compat.contains(CompatFlags::BOOM_LOADING) {
+        staging_level.load_boom_side_specials(stack);
+    }
 
     let (sx, sy, sangle) = crate::find_player_start(&lumps, 1);
     let ss_idx = staging_level.point_in_subsector(sx, sy);
@@ -491,7 +574,7 @@ fn load_slot_from_path_with_tables(
         sangle,
     );
     staging_body.player_index = 0;
-    staging_level.set_player_block_position(staging_body.x, staging_body.y);
+    staging_level.player_link(&staging_body);
 
     let wad_tables = VanillaWadTables::from_stack(stack).map_err(LoadFailure::from_save_error)?;
 
@@ -649,7 +732,7 @@ mod tests {
         let mut body =
             PlayerBody::spawn_with_tables(&level.tables, x, y, floorz, ceilingz, angle);
         body.player_index = 0;
-        level.set_player_block_position(body.x, body.y);
+        level.player_link(&body);
         (level, body, rng)
     }
 

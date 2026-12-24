@@ -307,7 +307,7 @@ impl VanillaDemo {
 
 /// Parse the `CMDLINE` lump of a DSDA/PrBoom+ extended-demo footer (`PWAD`
 /// table stored after the `0x80` end marker) for overrun emulation switches.
-fn parse_demo_footer_overrun(after_marker: &[u8]) -> DemoOverrunConfig {
+pub(crate) fn parse_demo_footer_overrun(after_marker: &[u8]) -> DemoOverrunConfig {
     let mut cfg = DemoOverrunConfig::default();
     let Some(pwad_rel) = after_marker
         .windows(4)

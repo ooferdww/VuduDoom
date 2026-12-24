@@ -9,10 +9,16 @@ use doom_sim::cheats as sim;
 use doom_sim::deh::{DehCheatTarget, DehState};
 use doom_sim::game_tables::GameTables;
 use doom_sim::intermission::GameMode;
+use doom_sim::level::Level;
 use doom_sim::player::{MessageKey, PlayerBody};
+use doom_sim::rng::DoomRng;
+use doom_sim::things::{
+    IT_BLUECARD, IT_BLUESKULL, IT_REDCARD, IT_REDSKULL, IT_YELLOWCARD, IT_YELLOWSKULL,
+};
+use doom_wad::stack::WadStack;
 use vudu_platform::Key;
 
-use crate::sound::MusicId;
+use crate::sound::{music_for_boom_idmusnum, MusicId};
 
 /// Explicit mode exclusion masks (bit set = cheat is disabled in that mode).
 pub const NOT_DM: u32 = 1 << 0;
@@ -529,6 +535,717 @@ fn parse_clev(mode: GameMode, param: &[u8]) -> Option<(u8, u8)> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Boom v2.02 table-driven cheats (`boom202/M_CHEAT.C`, `M_CHEAT.H`).
+// ---------------------------------------------------------------------------
+
+/// Boom `gamemode_t` (`boom202/DOOMDEF.H:54-60`) as used by `cheat_fa`,
+/// `cheat_tntweapx`, `cheat_clev`, and `cheat_mus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoomGameMode {
+    Shareware,
+    Registered,
+    Retail,
+    Commercial,
+}
+
+impl BoomGameMode {
+    /// Detect Boom's IWAD game mode from the loaded stack. Boom's DOS launcher
+    /// inspected IWAD directory counts; Vudu's stack loader exposes equivalent
+    /// map lumps (`E4M1` Ultimate/retail, `E2M1`/`E3M1` registered, otherwise
+    /// shareware, `MAP01` commercial).
+    pub fn detect(stack: &WadStack, mode: GameMode) -> Self {
+        match mode {
+            GameMode::Commercial => Self::Commercial,
+            GameMode::Doom1 => {
+                if stack.find_lump("E4M1").is_some() {
+                    Self::Retail
+                } else if stack.find_lump("E2M1").is_some()
+                    || stack.find_lump("E3M1").is_some()
+                {
+                    Self::Registered
+                } else {
+                    Self::Shareware
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_commercial(self) -> bool {
+        matches!(self, Self::Commercial)
+    }
+
+    #[inline]
+    pub fn is_shareware(self) -> bool {
+        matches!(self, Self::Shareware)
+    }
+}
+
+/// Boom `cheat_s.when` masks (`boom202/M_CHEAT.H:38-47`). These bit values
+/// differ from the vanilla app masks above and are intentionally kept in a
+/// separate namespace so the two dispatchers can coexist.
+pub const BOOM_ALWAYS: u32 = 0;
+pub const BOOM_NOT_DM: u32 = 1 << 0;
+pub const BOOM_NOT_COOP: u32 = 1 << 1;
+pub const BOOM_NOT_NET: u32 = BOOM_NOT_DM | BOOM_NOT_COOP;
+pub const BOOM_NOT_DEMO: u32 = 1 << 2;
+pub const BOOM_NOT_MENU: u32 = 1 << 3;
+pub const BOOM_NOT_DEH: u32 = 1 << 4;
+
+/// Runtime context for Boom `M_FindCheats` masks and parameterized handlers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoomCheatContext {
+    pub mode: BoomGameMode,
+    pub skill: u8,
+    pub deathmatch: bool,
+    /// `netgame` flag (true in co-op and deathmatch).
+    pub netgame: bool,
+    pub menu_active: bool,
+    /// `demorecording || demoplayback`.
+    pub demo: bool,
+    pub automap_active: bool,
+    /// `M_CheckParm("-deh")` for the `not_deh` mask bit.
+    pub deh_parm: bool,
+}
+
+#[inline]
+fn boom_when_allowed(when: u32, ctx: &BoomCheatContext) -> bool {
+    if (when & BOOM_NOT_DM) != 0 && ctx.deathmatch {
+        return false;
+    }
+    if (when & BOOM_NOT_COOP) != 0 && ctx.netgame && !ctx.deathmatch {
+        return false;
+    }
+    if (when & BOOM_NOT_DEMO) != 0 && ctx.demo {
+        return false;
+    }
+    if (when & BOOM_NOT_MENU) != 0 && ctx.menu_active {
+        return false;
+    }
+    if (when & BOOM_NOT_DEH) != 0 && ctx.deh_parm {
+        return false;
+    }
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoomCheatAction {
+    Mus,
+    Choppers,
+    God,
+    Fa,
+    Kfa,
+    NoClip,
+    Power(usize),
+    Behold,
+    Clev,
+    MyPos,
+    Comp,
+    Massacre,
+    Ddt,
+    Hom,
+    TntKey,
+    TntKeyX,
+    TntKeyXX(usize),
+    TntKa,
+    TntWeap,
+    TntWeapX,
+    TntAmmo,
+    TntAmmoX,
+    TntTran,
+    TntSmart,
+    TntPitch,
+    TntFast,
+    TntIce,
+    TntPush,
+}
+
+#[derive(Debug, Clone)]
+struct BoomCheatEntry {
+    /// Current plaintext (mutable via DeH `Cheat 0` replacements).
+    plaintext: Vec<u8>,
+    /// Boom `cheat_s.deh_cheat` name (`None` = not DeH-patchable).
+    deh_name: Option<&'static str>,
+    when: u32,
+    action: BoomCheatAction,
+    /// Boom `cheat_s.arg`: `< 0` requests `-arg` argument characters.
+    args: i32,
+    code: u64,
+    mask: u64,
+}
+
+/// Boom `M_FindCheats` packed shift-register codes (`boom202/M_CHEAT.C:557-580`).
+fn boom_code_mask(plaintext: &[u8]) -> (u64, u64) {
+    let mut code = 0u64;
+    let mut mask = 0u64;
+    for &b in plaintext {
+        let lower = b.to_ascii_lowercase();
+        let key = lower as i32 - b'a' as i32;
+        if !(0..32).contains(&key) {
+            continue;
+        }
+        code = code.wrapping_shl(5).wrapping_add(key as u64);
+        mask = mask.wrapping_shl(5).wrapping_add(31);
+    }
+    (code, mask)
+}
+
+/// Mutable simulation/front-end handles needed by Boom cheat handlers.
+/// Constructed transiently around `handle_key` so the app loop keeps its
+/// existing ownership layout.
+pub struct BoomCheatWorld<'a> {
+    pub body: &'a mut PlayerBody,
+    pub level: &'a mut Level,
+    pub rng: &'a mut DoomRng,
+    pub deh: &'a DehState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoomCheatWarp {
+    pub skill: u8,
+    pub episode: u8,
+    pub map: u8,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BoomCheatEffects {
+    pub change_music: Option<MusicId>,
+    pub warp: Option<BoomCheatWarp>,
+    pub hud_message: Option<String>,
+    pub automap_ddt: bool,
+    pub fast_parms: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BoomCheatResponse {
+    pub eaten: bool,
+    pub effects: BoomCheatEffects,
+}
+
+impl BoomCheatResponse {
+    fn not_eaten() -> Self {
+        Self::default()
+    }
+}
+
+/// Boom v2.02 cheat parser (`M_FindCheats`) and handler table.
+#[derive(Debug, Clone)]
+pub struct BoomCheatSystem {
+    table: Vec<BoomCheatEntry>,
+    sr: u64,
+    argbuf: [u8; 8],
+    arg_pos: usize,
+    argsleft: i32,
+    cht: usize,
+}
+
+impl BoomCheatSystem {
+    /// Build the exact `boom202/M_CHEAT.C` table order (including duplicate
+    /// `tntweap`/`tntammo`/`tntamo` help + argument entries; `idk` is inside
+    /// `#if 0` in Boom v2.02 and therefore absent).
+    pub fn new() -> Self {
+        let mut table: Vec<BoomCheatEntry> = Vec::new();
+        let mut add = |plaintext: &[u8],
+                       deh_name: Option<&'static str>,
+                       when: u32,
+                       action: BoomCheatAction,
+                       args: i32| {
+            let (code, mask) = boom_code_mask(plaintext);
+            table.push(BoomCheatEntry {
+                plaintext: plaintext.to_vec(),
+                deh_name,
+                when,
+                action,
+                args,
+                code,
+                mask,
+            });
+        };
+        let net_demo = BOOM_NOT_NET | BOOM_NOT_DEMO;
+        add(b"idmus", Some("Change music"), BOOM_ALWAYS, BoomCheatAction::Mus, -2);
+        add(b"idchoppers", Some("Chainsaw"), net_demo, BoomCheatAction::Choppers, 0);
+        add(b"iddqd", Some("God mode"), net_demo, BoomCheatAction::God, 0);
+        add(b"idkfa", Some("Ammo & Keys"), net_demo, BoomCheatAction::Kfa, 0);
+        add(b"idfa", Some("Ammo"), net_demo, BoomCheatAction::Fa, 0);
+        add(b"idspispopd", Some("No Clipping 1"), net_demo, BoomCheatAction::NoClip, 0);
+        add(b"idclip", Some("No Clipping 2"), net_demo, BoomCheatAction::NoClip, 0);
+        add(b"idbeholdv", Some("Invincibility"), net_demo, BoomCheatAction::Power(0), 0);
+        add(b"idbeholds", Some("Berserk"), net_demo, BoomCheatAction::Power(1), 0);
+        add(b"idbeholdi", Some("Invisibility"), net_demo, BoomCheatAction::Power(2), 0);
+        add(b"idbeholdr", Some("Radiation Suit"), net_demo, BoomCheatAction::Power(3), 0);
+        add(b"idbeholda", Some("Auto-map"), net_demo, BoomCheatAction::Power(4), 0);
+        add(b"idbeholdl", Some("Lite-Amp Goggles"), net_demo, BoomCheatAction::Power(5), 0);
+        add(b"idbehold", Some("BEHOLD menu"), net_demo, BoomCheatAction::Behold, 0);
+        add(
+            b"idclev",
+            Some("Level Warp"),
+            net_demo | BOOM_NOT_MENU,
+            BoomCheatAction::Clev,
+            -2,
+        );
+        add(b"idmypos", Some("Player Position"), net_demo, BoomCheatAction::MyPos, 0);
+        add(b"tntcomp", None, net_demo, BoomCheatAction::Comp, 0);
+        add(b"tntem", None, net_demo, BoomCheatAction::Massacre, 0);
+        add(
+            b"iddt",
+            Some("Map cheat"),
+            BOOM_NOT_DM | BOOM_NOT_DEMO,
+            BoomCheatAction::Ddt,
+            0,
+        );
+        add(b"tnthom", None, net_demo, BoomCheatAction::Hom, 0);
+        add(b"tntkey", None, net_demo, BoomCheatAction::TntKey, 0);
+        add(b"tntkeyr", None, net_demo, BoomCheatAction::TntKeyX, 0);
+        add(b"tntkeyy", None, net_demo, BoomCheatAction::TntKeyX, 0);
+        add(b"tntkeyb", None, net_demo, BoomCheatAction::TntKeyX, 0);
+        add(b"tntkeyrc", None, net_demo, BoomCheatAction::TntKeyXX(IT_REDCARD), 0);
+        add(b"tntkeyyc", None, net_demo, BoomCheatAction::TntKeyXX(IT_YELLOWCARD), 0);
+        add(b"tntkeybc", None, net_demo, BoomCheatAction::TntKeyXX(IT_BLUECARD), 0);
+        add(b"tntkeyrs", None, net_demo, BoomCheatAction::TntKeyXX(IT_REDSKULL), 0);
+        add(b"tntkeyys", None, net_demo, BoomCheatAction::TntKeyXX(IT_YELLOWSKULL), 0);
+        add(b"tntkeybs", None, net_demo, BoomCheatAction::TntKeyXX(IT_BLUESKULL), 0);
+        add(b"tntka", None, net_demo, BoomCheatAction::TntKa, 0);
+        add(b"tntweap", None, net_demo, BoomCheatAction::TntWeap, 0);
+        add(b"tntweap", None, net_demo, BoomCheatAction::TntWeapX, -1);
+        add(b"tntammo", None, net_demo, BoomCheatAction::TntAmmo, 0);
+        add(b"tntammo", None, net_demo, BoomCheatAction::TntAmmoX, -1);
+        add(b"tnttran", None, BOOM_ALWAYS, BoomCheatAction::TntTran, 0);
+        add(b"tntsmart", None, net_demo, BoomCheatAction::TntSmart, 0);
+        add(b"tntpitch", None, BOOM_ALWAYS, BoomCheatAction::TntPitch, 0);
+        add(b"tntran", None, BOOM_ALWAYS, BoomCheatAction::TntTran, 0);
+        add(b"tntamo", None, net_demo, BoomCheatAction::TntAmmo, 0);
+        add(b"tntamo", None, net_demo, BoomCheatAction::TntAmmoX, -1);
+        add(b"tntfast", None, net_demo, BoomCheatAction::TntFast, 0);
+        add(b"tntice", None, net_demo, BoomCheatAction::TntIce, 0);
+        add(b"tntpush", None, net_demo, BoomCheatAction::TntPush, 0);
+        Self {
+            table,
+            sr: 0,
+            argbuf: [0; 8],
+            arg_pos: 0,
+            argsleft: 0,
+            cht: 0,
+        }
+    }
+
+    /// Build the Boom table and apply each active DeH `Cheat 0` replacement
+    /// in load order, matching `deh_procCheat` (`D_DEH.C:2049-2070`). Boom
+    /// matches against `cheat[].deh_cheat`; our parser emits canonical
+    /// `deh_name` values from the same table, so the match is literal.
+    pub fn from_deh(deh: &DehState) -> Self {
+        let mut system = Self::new();
+        for patch in &deh.cheat_patches {
+            if !patch.applied {
+                continue;
+            }
+            for entry in &mut system.table {
+                if let Some(name) = entry.deh_name {
+                    if name.eq_ignore_ascii_case(&patch.deh_name) {
+                        entry.plaintext = patch.sequence.clone();
+                        let (code, mask) = boom_code_mask(&entry.plaintext);
+                        entry.code = code;
+                        entry.mask = mask;
+                    }
+                }
+            }
+        }
+        system
+    }
+
+    /// Feed one Doom key byte through Boom `M_FindCheats`.
+    pub fn handle_key(
+        &mut self,
+        key: u8,
+        ctx: &BoomCheatContext,
+        world: &mut BoomCheatWorld<'_>,
+    ) -> BoomCheatResponse {
+        let mut effects = BoomCheatEffects::default();
+
+        if self.argsleft != 0 {
+            let lower = key.to_ascii_lowercase();
+            if self.arg_pos < self.argbuf.len() {
+                self.argbuf[self.arg_pos] = lower;
+            }
+            self.arg_pos += 1;
+            self.argsleft -= 1;
+            if self.argsleft == 0 {
+                let action = self.table.get(self.cht).map(|e| e.action);
+                if let Some(action) = action {
+                    let len = self.arg_pos.min(self.argbuf.len());
+                    let argbuf = self.argbuf;
+                    Self::call_action(
+                        action,
+                        Some(&argbuf[..len]),
+                        ctx,
+                        world,
+                        &mut effects,
+                    );
+                }
+            }
+            return BoomCheatResponse {
+                eaten: true,
+                effects,
+            };
+        }
+
+        let lower = key.to_ascii_lowercase();
+        let k = lower as i32 - b'a' as i32;
+        if !(0..32).contains(&k) {
+            self.sr = 0;
+            return BoomCheatResponse::not_eaten();
+        }
+        self.sr = self.sr.wrapping_shl(5).wrapping_add(k as u64);
+
+        let mut ret = false;
+        let mut matched_before = false;
+        let table_len = self.table.len();
+        for i in 0..table_len {
+            let (code, mask, when, args) = {
+                let e = &self.table[i];
+                (e.code, e.mask, e.when, e.args)
+            };
+            if (self.sr & mask) != code || !boom_when_allowed(when, ctx) {
+                continue;
+            }
+            if args < 0 {
+                self.cht = i;
+                self.argbuf = [0; 8];
+                self.arg_pos = 0;
+                self.argsleft = -args;
+                ret = true;
+            } else if !matched_before {
+                matched_before = true;
+                ret = true;
+                let action = self.table[i].action;
+                Self::call_action(action, None, ctx, world, &mut effects);
+            }
+        }
+        BoomCheatResponse {
+            eaten: ret,
+            effects,
+        }
+    }
+
+    fn set_key(body: &mut PlayerBody, key: MessageKey) {
+        body.message = Some(key);
+    }
+
+    fn set_literal(
+        body: &mut PlayerBody,
+        effects: &mut BoomCheatEffects,
+        msg: impl Into<String>,
+    ) {
+        body.message = None;
+        effects.hud_message = Some(msg.into());
+    }
+
+    fn call_action(
+        action: BoomCheatAction,
+        arg: Option<&[u8]>,
+        ctx: &BoomCheatContext,
+        world: &mut BoomCheatWorld<'_>,
+        effects: &mut BoomCheatEffects,
+    ) {
+        let buf = arg.unwrap_or(&[]);
+        match action {
+            BoomCheatAction::Mus => {
+                let b0 = buf.first().copied().unwrap_or(0);
+                let b1 = buf.get(1).copied().unwrap_or(0);
+                if !b0.is_ascii_digit() || !b1.is_ascii_digit() {
+                    // Boom returns before touching `plyr->message` here.
+                    return;
+                }
+                Self::set_key(world.body, MessageKey::CheatMusic);
+                let idmusnum = if ctx.mode.is_commercial() {
+                    let n = (b0 - b'0') as i32 * 10 + (b1 - b'0') as i32;
+                    if n < 1 || n > 35 {
+                        Self::set_key(world.body, MessageKey::CheatNoMusic);
+                        return;
+                    }
+                    33 + n - 1 // mus_runnin + n - 1
+                } else {
+                    let off =
+                        (b0 as i32 - b'1' as i32) * 9 + (b1 as i32 - b'1' as i32);
+                    if b0 < b'1' || b1 < b'1' || off > 31 {
+                        Self::set_key(world.body, MessageKey::CheatNoMusic);
+                        return;
+                    }
+                    1 + off // mus_e1m1 + off
+                };
+                if let Some(id) = music_for_boom_idmusnum(idmusnum) {
+                    world.level.boom.idmusnum = idmusnum;
+                    effects.change_music = Some(id);
+                } else {
+                    Self::set_key(world.body, MessageKey::CheatNoMusic);
+                }
+            }
+            BoomCheatAction::Choppers => {
+                sim::give_choppers(world.body);
+                Self::set_key(world.body, MessageKey::CheatChoppers);
+            }
+            BoomCheatAction::God => {
+                let on = sim::toggle_god(world.body, &world.level.tables);
+                Self::set_key(
+                    world.body,
+                    if on {
+                        MessageKey::CheatGodOn
+                    } else {
+                        MessageKey::CheatGodOff
+                    },
+                );
+            }
+            BoomCheatAction::Fa => {
+                sim::give_fa_boom(
+                    world.body,
+                    &world.level.tables,
+                    ctx.mode.is_commercial(),
+                    ctx.mode.is_shareware(),
+                );
+                Self::set_key(world.body, MessageKey::CheatAmmoNoKey);
+            }
+            BoomCheatAction::Kfa => {
+                sim::give_kfa_boom(
+                    world.body,
+                    &world.level.tables,
+                    ctx.mode.is_commercial(),
+                    ctx.mode.is_shareware(),
+                );
+                Self::set_key(world.body, MessageKey::CheatAmmoKeys);
+            }
+            BoomCheatAction::NoClip => {
+                let on = sim::toggle_noclip(world.body);
+                Self::set_key(
+                    world.body,
+                    if on {
+                        MessageKey::CheatNoClipOn
+                    } else {
+                        MessageKey::CheatNoClipOff
+                    },
+                );
+            }
+            BoomCheatAction::Power(power) => {
+                sim::toggle_power_boom(world.body, &world.level.tables, power);
+                Self::set_key(world.body, MessageKey::CheatBeholdX);
+            }
+            BoomCheatAction::Behold => {
+                Self::set_key(world.body, MessageKey::CheatBehold);
+            }
+            BoomCheatAction::Clev => {
+                let b0 = buf.first().copied().unwrap_or(0) as i32;
+                let b1 = buf.get(1).copied().unwrap_or(0) as i32;
+                let (epsd, map) = if ctx.mode.is_commercial() {
+                    (1, (b0 - b'0' as i32) * 10 + (b1 - b'0' as i32))
+                } else {
+                    (b0 - b'0' as i32, b1 - b'0' as i32)
+                };
+                if epsd < 1 || map < 1 {
+                    return;
+                }
+                let invalid = match ctx.mode {
+                    BoomGameMode::Commercial => epsd > 1 || map > 32,
+                    BoomGameMode::Retail => epsd > 4 || map > 9,
+                    BoomGameMode::Registered => epsd > 3 || map > 9,
+                    BoomGameMode::Shareware => epsd > 1 || map > 9,
+                };
+                if invalid {
+                    return;
+                }
+                world.level.boom.idmusnum = -1;
+                Self::set_key(world.body, MessageKey::CheatClev);
+                effects.warp = Some(BoomCheatWarp {
+                    skill: ctx.skill,
+                    episode: epsd as u8,
+                    map: map as u8,
+                });
+            }
+            BoomCheatAction::MyPos => {
+                let x = world.body.x.0 >> 16;
+                let y = world.body.y.0 >> 16;
+                let z = world.body.z.0 >> 16;
+                let angle =
+                    world.body.angle as f64 * (90.0 / 0x4000_0000u32 as f64);
+                Self::set_literal(
+                    world.body,
+                    effects,
+                    format!("Position ({},{},{})\tAngle {:.0}", x, y, z, angle),
+                );
+            }
+            BoomCheatAction::Comp => {
+                world.level.boom.compatibility = !world.level.boom.compatibility;
+                let key = if world.level.boom.compatibility {
+                    "STSTR_COMPON"
+                } else {
+                    "STSTR_COMPOFF"
+                };
+                let msg = world.deh.string_text(key);
+                Self::set_literal(world.body, effects, msg);
+            }
+            BoomCheatAction::Massacre => {
+                let count = sim::boom_massacre(world.level, world.body, world.rng);
+                let plural = if count == 1 { "" } else { "s" };
+                Self::set_literal(
+                    world.body,
+                    effects,
+                    format!("{} Monster{} Killed", count, plural),
+                );
+            }
+            BoomCheatAction::Ddt => {
+                if ctx.automap_active {
+                    effects.automap_ddt = true;
+                }
+            }
+            BoomCheatAction::Hom => {
+                world.level.boom.autodetect_hom = !world.level.boom.autodetect_hom;
+                let msg = if world.level.boom.autodetect_hom {
+                    "HOM Detection On"
+                } else {
+                    "HOM Detection Off"
+                };
+                Self::set_literal(world.body, effects, msg);
+            }
+            BoomCheatAction::TntKey => {
+                Self::set_literal(world.body, effects, "Red, Yellow, Blue");
+            }
+            BoomCheatAction::TntKeyX => {
+                Self::set_literal(world.body, effects, "Card, Skull");
+            }
+            BoomCheatAction::TntKeyXX(card) => {
+                let added = sim::toggle_key_boom(world.body, card);
+                Self::set_literal(
+                    world.body,
+                    effects,
+                    if added { "Key Added" } else { "Key Removed" },
+                );
+            }
+            BoomCheatAction::TntKa => {
+                if sim::give_keys_boom(world.body) {
+                    Self::set_literal(world.body, effects, "Keys Added");
+                }
+            }
+            BoomCheatAction::TntWeap => {
+                let msg = if ctx.mode.is_commercial() {
+                    "Weapon number 1-9"
+                } else {
+                    "Weapon number 1-8"
+                };
+                Self::set_literal(world.body, effects, msg);
+            }
+            BoomCheatAction::TntWeapX => {
+                let key = buf.first().copied().unwrap_or(0);
+                let res = sim::toggle_weapon_boom(
+                    world.body,
+                    &world.level.tables,
+                    key,
+                    ctx.mode.is_commercial(),
+                    ctx.mode.is_shareware(),
+                );
+                match res {
+                    sim::BoomWeaponToggle::None => {}
+                    sim::BoomWeaponToggle::StrengthToggled => {
+                        Self::set_key(world.body, MessageKey::CheatBeholdX);
+                    }
+                    sim::BoomWeaponToggle::WeaponAdded => {
+                        Self::set_literal(world.body, effects, "Weapon Added");
+                    }
+                    sim::BoomWeaponToggle::WeaponRemoved => {
+                        Self::set_literal(world.body, effects, "Weapon Removed");
+                    }
+                }
+            }
+            BoomCheatAction::TntAmmo => {
+                Self::set_literal(world.body, effects, "Ammo 1-4, Backpack");
+            }
+            BoomCheatAction::TntAmmoX => {
+                let key = buf.first().copied().unwrap_or(0);
+                let res = sim::toggle_ammo_boom(world.body, key);
+                match res {
+                    sim::BoomAmmoToggle::None => {}
+                    sim::BoomAmmoToggle::BackpackAdded => {
+                        Self::set_literal(world.body, effects, "Backpack Added");
+                    }
+                    sim::BoomAmmoToggle::BackpackRemoved => {
+                        Self::set_literal(world.body, effects, "Backpack Removed");
+                    }
+                    sim::BoomAmmoToggle::AmmoAdded => {
+                        Self::set_literal(world.body, effects, "Ammo Added");
+                    }
+                    sim::BoomAmmoToggle::AmmoRemoved => {
+                        Self::set_literal(world.body, effects, "Ammo Removed");
+                    }
+                }
+            }
+            BoomCheatAction::TntTran => {
+                world.level.boom.general_translucency =
+                    !world.level.boom.general_translucency;
+                let msg = if world.level.boom.general_translucency {
+                    "Translucency enabled"
+                } else {
+                    "Translucency disabled"
+                };
+                Self::set_literal(world.body, effects, msg);
+            }
+            BoomCheatAction::TntSmart => {
+                world.level.boom.options.monsters_remember =
+                    !world.level.boom.options.monsters_remember;
+                let msg = if world.level.boom.options.monsters_remember {
+                    "Smart Monsters Enabled"
+                } else {
+                    "Smart Monsters Disabled"
+                };
+                Self::set_literal(world.body, effects, msg);
+            }
+            BoomCheatAction::TntPitch => {
+                world.level.boom.pitched_sounds = !world.level.boom.pitched_sounds;
+                let msg = if world.level.boom.pitched_sounds {
+                    "Pitch Effects Enabled"
+                } else {
+                    "Pitch Effects Disabled"
+                };
+                Self::set_literal(world.body, effects, msg);
+            }
+            BoomCheatAction::TntFast => {
+                world.level.boom.options.fastparm =
+                    !world.level.boom.options.fastparm;
+                let on = world.level.boom.options.fastparm;
+                let msg = if on {
+                    "Fast Monsters On"
+                } else {
+                    "Fast Monsters Off"
+                };
+                effects.fast_parms = Some(on);
+                Self::set_literal(world.body, effects, msg);
+            }
+            BoomCheatAction::TntIce => {
+                world.level.boom.options.variable_friction =
+                    !world.level.boom.options.variable_friction;
+                let msg = if world.level.boom.options.variable_friction {
+                    "Variable Friction enabled"
+                } else {
+                    "Variable Friction disabled"
+                };
+                Self::set_literal(world.body, effects, msg);
+            }
+            BoomCheatAction::TntPush => {
+                world.level.boom.options.allow_pushers =
+                    !world.level.boom.options.allow_pushers;
+                let msg = if world.level.boom.options.allow_pushers {
+                    "Pushers enabled"
+                } else {
+                    "Pushers disabled"
+                };
+                Self::set_literal(world.body, effects, msg);
+            }
+        }
+    }
+}
+
+impl Default for BoomCheatSystem {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -967,5 +1684,1025 @@ mod tests {
             sequence: b"x".to_vec(),
             applied: false,
         };
+    }
+
+    // -----------------------------------------------------------------------
+    // Boom v2.02 table-driven cheats (`boom202/M_CHEAT.C`).
+    // -----------------------------------------------------------------------
+
+    use doom_sim::deh::{DehParserOptions, DehSource};
+    use doom_sim::info::MobjType;
+    use doom_sim::mobj::{spawn_mobj, ONFLOORZ};
+    use doom_sim::weapons::{
+        AM_CELL, AM_CLIP, AM_MISL, WP_BFG, WP_FIST, WP_PISTOL, WP_PLASMA, WP_SHOTGUN,
+        WP_SUPERSHOTGUN,
+    };
+
+    fn boom_ctx(mode: BoomGameMode) -> BoomCheatContext {
+        BoomCheatContext {
+            mode,
+            skill: 2,
+            deathmatch: false,
+            netgame: false,
+            menu_active: false,
+            demo: false,
+            automap_active: false,
+            deh_parm: false,
+        }
+    }
+
+    fn boom_test_level() -> Level {
+        use doom_wad::map::{MapLinedef, MapLumps, MapSector, MapSidedef, MapVertex};
+
+        let side = MapSidedef {
+            texture_offset: 0,
+            row_offset: 0,
+            top_texture: [0; 8],
+            bottom_texture: [0; 8],
+            mid_texture: [0; 8],
+            sector: 0,
+        };
+        let line = |v1, v2| MapLinedef {
+            v1,
+            v2,
+            flags: 0,
+            special: 0,
+            tag: 0,
+            sidenum: [0, -1],
+        };
+        // Minimal valid 1x1 blockmap header: org (0,0), width 1, height 1.
+        let mut blockmap = vec![0u8; 8];
+        blockmap[4..6].copy_from_slice(&1i16.to_le_bytes());
+        blockmap[6..8].copy_from_slice(&1i16.to_le_bytes());
+        let lumps = MapLumps {
+            things: vec![],
+            linedefs: vec![line(0, 1), line(1, 2), line(2, 3), line(3, 0)],
+            sidedefs: vec![side],
+            vertexes: vec![
+                MapVertex { x: -128, y: -128 },
+                MapVertex { x: 128, y: -128 },
+                MapVertex { x: 128, y: 128 },
+                MapVertex { x: -128, y: 128 },
+            ],
+            segs: vec![],
+            subsectors: vec![],
+            nodes: vec![],
+            sectors: vec![MapSector {
+                floor_height: 0,
+                ceiling_height: 128,
+                floor_pic: [0; 8],
+                ceiling_pic: [0; 8],
+                light_level: 255,
+                special: 0,
+                tag: 0,
+            }],
+            reject: vec![],
+            blockmap,
+        };
+        Level::from_map_lumps(&lumps).expect("minimal Boom cheat test level")
+    }
+
+    fn boom_feed(
+        sys: &mut BoomCheatSystem,
+        text: &[u8],
+        ctx: &BoomCheatContext,
+        body: &mut PlayerBody,
+        level: &mut Level,
+        rng: &mut DoomRng,
+        deh: &DehState,
+    ) -> BoomCheatResponse {
+        let mut world = BoomCheatWorld {
+            body,
+            level,
+            rng,
+            deh,
+        };
+        let mut last = BoomCheatResponse::default();
+        for &b in text {
+            last = sys.handle_key(b, ctx, &mut world);
+        }
+        last
+    }
+
+    fn boom_key(
+        sys: &mut BoomCheatSystem,
+        key: u8,
+        ctx: &BoomCheatContext,
+        body: &mut PlayerBody,
+        level: &mut Level,
+        rng: &mut DoomRng,
+        deh: &DehState,
+    ) -> BoomCheatResponse {
+        let mut world = BoomCheatWorld {
+            body,
+            level,
+            rng,
+            deh,
+        };
+        sys.handle_key(key, ctx, &mut world)
+    }
+
+    #[test]
+    fn boom_cheat_table_matches_boom_v202() {
+        let sys = BoomCheatSystem::new();
+        assert_eq!(sys.table.len(), 44);
+        assert_eq!(sys.table[0].plaintext, b"idmus".to_vec());
+        assert_eq!(sys.table[0].deh_name, Some("Change music"));
+        assert_eq!(sys.table[0].when, BOOM_ALWAYS);
+        assert_eq!(sys.table[0].args, -2);
+        assert!(sys.table.iter().all(|e| e.plaintext.as_slice() != b"idk"));
+        assert_eq!(
+            sys.table.iter().filter(|e| e.deh_name.is_some()).count(),
+            17
+        );
+
+        let idx = |p: &[u8]| {
+            sys.table
+                .iter()
+                .position(|e| e.plaintext.as_slice() == p)
+                .unwrap_or_else(|| panic!("missing cheat {:?}", String::from_utf8_lossy(p)))
+        };
+        let clev = &sys.table[idx(b"idclev")];
+        assert_eq!(clev.deh_name, Some("Level Warp"));
+        assert_eq!(clev.when, BOOM_NOT_NET | BOOM_NOT_DEMO | BOOM_NOT_MENU);
+        assert_eq!(clev.args, -2);
+        let ddt = &sys.table[idx(b"iddt")];
+        assert_eq!(ddt.deh_name, Some("Map cheat"));
+        assert_eq!(ddt.when, BOOM_NOT_DM | BOOM_NOT_DEMO);
+        for p in [b"idmus".as_slice(), b"tnttran", b"tntran", b"tntpitch"] {
+            assert_eq!(sys.table[idx(p)].when, BOOM_ALWAYS);
+        }
+        for p in [b"tntcomp".as_slice(), b"tntem", b"tnthom", b"tntfast", b"tntice", b"tntpush"] {
+            let e = &sys.table[idx(p)];
+            assert_eq!(e.deh_name, None);
+            assert_eq!(e.when, BOOM_NOT_NET | BOOM_NOT_DEMO);
+        }
+
+        let dup = |p: &[u8]| -> Vec<&BoomCheatEntry> {
+            sys.table
+                .iter()
+                .filter(|e| e.plaintext.as_slice() == p)
+                .collect()
+        };
+        let tw = dup(b"tntweap");
+        assert_eq!(tw.len(), 2);
+        assert_eq!((tw[0].args, tw[1].args), (0, -1));
+        let ta = dup(b"tntammo");
+        assert_eq!(ta.len(), 2);
+        assert_eq!((ta[0].args, ta[1].args), (0, -1));
+        let tam = dup(b"tntamo");
+        assert_eq!(tam.len(), 2);
+        assert_eq!((tam[0].args, tam[1].args), (0, -1));
+    }
+
+    #[test]
+    fn boom_game_mode_detect_reads_stack_maps() {
+        let mut stack = WadStack::new();
+        assert_eq!(
+            BoomGameMode::detect(&stack, GameMode::Doom1),
+            BoomGameMode::Shareware
+        );
+        stack.add_single_lump("E2M1", Vec::new());
+        assert_eq!(
+            BoomGameMode::detect(&stack, GameMode::Doom1),
+            BoomGameMode::Registered
+        );
+        stack.add_single_lump("E4M1", Vec::new());
+        assert_eq!(
+            BoomGameMode::detect(&stack, GameMode::Doom1),
+            BoomGameMode::Retail
+        );
+        assert_eq!(
+            BoomGameMode::detect(&stack, GameMode::Commercial),
+            BoomGameMode::Commercial
+        );
+        assert!(BoomGameMode::Shareware.is_shareware());
+        assert!(!BoomGameMode::Retail.is_shareware());
+        assert!(BoomGameMode::Commercial.is_commercial());
+    }
+
+    #[test]
+    fn boom_cheat_parser_captures_arguments_and_rejects_non_alpha() {
+        let mut body = test_body();
+        let mut level = boom_test_level();
+        let mut rng = DoomRng::new();
+        let deh = DehState::new();
+        let c = boom_ctx(BoomGameMode::Commercial);
+        let mut sys = BoomCheatSystem::new();
+
+        for b in b"idmu" {
+            assert!(!boom_key(&mut sys, *b, &c, &mut body, &mut level, &mut rng, &deh).eaten);
+        }
+        assert!(boom_key(&mut sys, b's', &c, &mut body, &mut level, &mut rng, &deh).eaten);
+        assert_eq!(sys.argsleft, 2);
+        let r = boom_key(&mut sys, b'0', &c, &mut body, &mut level, &mut rng, &deh);
+        assert!(r.eaten);
+        assert_eq!(level.boom.idmusnum, -1);
+        let r = boom_key(&mut sys, b'3', &c, &mut body, &mut level, &mut rng, &deh);
+        assert!(r.eaten);
+        assert_eq!(level.boom.idmusnum, 35);
+        assert_eq!(r.effects.change_music, Some(MusicId::Countd));
+        assert_eq!(sys.argsleft, 0);
+        // Once arguments are consumed the next key is ordinary input again.
+        assert!(!boom_key(&mut sys, b'x', &c, &mut body, &mut level, &mut rng, &deh).eaten);
+
+        // A non-alpha key resets the shift register (so digits break sequences).
+        for b in b"iddq" {
+            assert!(!boom_key(&mut sys, *b, &c, &mut body, &mut level, &mut rng, &deh).eaten);
+        }
+        assert!(!boom_key(&mut sys, b'0', &c, &mut body, &mut level, &mut rng, &deh).eaten);
+        for b in b"dqd" {
+            assert!(!boom_key(&mut sys, *b, &c, &mut body, &mut level, &mut rng, &deh).eaten);
+        }
+        assert_eq!(body.cheats & sim::CF_GODMODE, 0);
+
+        // Uppercase input is folded to lowercase before matching.
+        let r = boom_feed(&mut sys, b"IDFA", &c, &mut body, &mut level, &mut rng, &deh);
+        assert!(r.eaten);
+        assert_eq!(body.message, Some(MessageKey::CheatAmmoNoKey));
+    }
+
+    #[test]
+    fn boom_cheat_duplicate_entries_show_help_and_take_argument() {
+        let mut body = test_body();
+        let mut level = boom_test_level();
+        let mut rng = DoomRng::new();
+        let deh = DehState::new();
+        let c = boom_ctx(BoomGameMode::Commercial);
+        let mut sys = BoomCheatSystem::new();
+
+        // `tntweap` matches the no-arg help entry first and the -1 arg entry
+        // second; both fire in the same key, leaving one pending argument key.
+        let r = boom_feed(&mut sys, b"tntweap", &c, &mut body, &mut level, &mut rng, &deh);
+        assert!(r.eaten);
+        assert_eq!(r.effects.hud_message.as_deref(), Some("Weapon number 1-9"));
+        assert_eq!(sys.argsleft, 1);
+        let r = boom_key(&mut sys, b'9', &c, &mut body, &mut level, &mut rng, &deh);
+        assert!(r.eaten);
+        assert_eq!(r.effects.hud_message.as_deref(), Some("Weapon Added"));
+        assert!(body.weapons.owned[WP_SUPERSHOTGUN]);
+        assert_eq!(sys.argsleft, 0);
+
+        // `tntamo` has the same duplicate helper pattern; args are lowercased.
+        let r = boom_feed(&mut sys, b"tntamo", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(
+            r.effects.hud_message.as_deref(),
+            Some("Ammo 1-4, Backpack")
+        );
+        assert_eq!(sys.argsleft, 1);
+        let before = body.weapons.max_ammo[AM_CLIP];
+        let r = boom_key(&mut sys, b'B', &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(r.effects.hud_message.as_deref(), Some("Backpack Added"));
+        assert_eq!(body.weapons.max_ammo[AM_CLIP], before * 2);
+        assert!(body.weapons.backpack);
+
+        // The duplicate `tntammo` entries also set the help message + arg.
+        let r = boom_feed(&mut sys, b"tntammo", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(
+            r.effects.hud_message.as_deref(),
+            Some("Ammo 1-4, Backpack")
+        );
+        assert_eq!(sys.argsleft, 1);
+    }
+
+    #[test]
+    fn boom_cheat_masks_match_boom_table() {
+        let mut body = test_body();
+        let mut level = boom_test_level();
+        let mut rng = DoomRng::new();
+        let deh = DehState::new();
+        let base = boom_ctx(BoomGameMode::Commercial);
+
+        // iddqd is blocked in deathmatch, co-op, and demo; allowed in menus.
+        for ctx in [
+            BoomCheatContext {
+                deathmatch: true,
+                netgame: true,
+                ..base
+            },
+            BoomCheatContext {
+                netgame: true,
+                ..base
+            },
+            BoomCheatContext {
+                demo: true,
+                ..base
+            },
+        ] {
+            let mut sys = BoomCheatSystem::new();
+            let r = boom_feed(&mut sys, b"iddqd", &ctx, &mut body, &mut level, &mut rng, &deh);
+            assert!(!r.eaten);
+            assert_eq!(body.cheats & sim::CF_GODMODE, 0);
+        }
+        {
+            let mut sys = BoomCheatSystem::new();
+            let menu = BoomCheatContext {
+                menu_active: true,
+                ..base
+            };
+            assert!(boom_feed(&mut sys, b"iddqd", &menu, &mut body, &mut level, &mut rng, &deh).eaten);
+            assert_eq!(body.cheats & sim::CF_GODMODE, sim::CF_GODMODE);
+        }
+
+        // iddt is not_dm + not_demo, but allowed in co-op.
+        let mut sys = BoomCheatSystem::new();
+        let amap = BoomCheatContext {
+            automap_active: true,
+            ..base
+        };
+        let r = boom_feed(&mut sys, b"iddt", &amap, &mut body, &mut level, &mut rng, &deh);
+        assert!(r.effects.automap_ddt);
+        let mut sys = BoomCheatSystem::new();
+        let coop_amap = BoomCheatContext {
+            netgame: true,
+            automap_active: true,
+            ..base
+        };
+        assert!(
+            boom_feed(&mut sys, b"iddt", &coop_amap, &mut body, &mut level, &mut rng, &deh)
+                .effects
+                .automap_ddt
+        );
+        let mut sys = BoomCheatSystem::new();
+        let dm_amap = BoomCheatContext {
+            deathmatch: true,
+            netgame: true,
+            automap_active: true,
+            ..base
+        };
+        assert!(!boom_feed(&mut sys, b"iddt", &dm_amap, &mut body, &mut level, &mut rng, &deh).eaten);
+        let mut sys = BoomCheatSystem::new();
+        let demo_amap = BoomCheatContext {
+            demo: true,
+            automap_active: true,
+            ..base
+        };
+        assert!(!boom_feed(&mut sys, b"iddt", &demo_amap, &mut body, &mut level, &mut rng, &deh).eaten);
+
+        // idclev has the extra not_menu bit; other cheats remain usable in menu.
+        let mut sys = BoomCheatSystem::new();
+        let menu = BoomCheatContext {
+            menu_active: true,
+            ..base
+        };
+        body.message = None;
+        let r = boom_feed(&mut sys, b"idclev12", &menu, &mut body, &mut level, &mut rng, &deh);
+        assert!(!r.eaten);
+        assert!(r.effects.warp.is_none());
+        assert!(body.message.is_none());
+
+        // Always-masked cheats work even in the most restrictive context.
+        let restricted = BoomCheatContext {
+            deathmatch: true,
+            netgame: true,
+            menu_active: true,
+            demo: true,
+            deh_parm: true,
+            ..base
+        };
+        let mut sys = BoomCheatSystem::new();
+        let r = boom_feed(&mut sys, b"idmus03", &restricted, &mut body, &mut level, &mut rng, &deh);
+        assert!(r.eaten);
+        assert_eq!(r.effects.change_music, Some(MusicId::Countd));
+        let mut sys = BoomCheatSystem::new();
+        assert!(
+            boom_feed(&mut sys, b"tnttran", &restricted, &mut body, &mut level, &mut rng, &deh)
+                .effects
+                .hud_message
+                .is_some()
+        );
+        let mut sys = BoomCheatSystem::new();
+        assert!(boom_feed(&mut sys, b"tntpitch", &restricted, &mut body, &mut level, &mut rng, &deh).eaten);
+
+        // Boom's table has no `not_deh` entries; -deh does not disable them.
+        let deh_ctx = BoomCheatContext {
+            deh_parm: true,
+            ..base
+        };
+        let mut sys = BoomCheatSystem::new();
+        assert!(boom_feed(&mut sys, b"tnttran", &deh_ctx, &mut body, &mut level, &mut rng, &deh).eaten);
+    }
+
+    #[test]
+    fn boom_cheat_basic_handlers_and_messages() {
+        let mut body = test_body();
+        let mut level = boom_test_level();
+        let mut rng = DoomRng::new();
+        let deh = DehState::new();
+        let c = boom_ctx(BoomGameMode::Commercial);
+
+        level.tables.misc.god_health = 150;
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"iddqd", &c, &mut body, &mut level, &mut rng, &deh);
+        assert!(r.eaten);
+        assert_eq!(body.cheats & sim::CF_GODMODE, sim::CF_GODMODE);
+        assert_eq!(body.health, 150);
+        assert_eq!(body.mobj_health, 150);
+        assert_eq!(body.message, Some(MessageKey::CheatGodOn));
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"iddqd", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(r.eaten, true);
+        assert_eq!(body.cheats & sim::CF_GODMODE, 0);
+        assert_eq!(body.message, Some(MessageKey::CheatGodOff));
+
+        boom_feed(&mut BoomCheatSystem::new(), b"idclip", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_ne!(body.cheats & sim::CF_NOCLIP, 0);
+        assert_eq!(body.message, Some(MessageKey::CheatNoClipOn));
+        boom_feed(&mut BoomCheatSystem::new(), b"idspispopd", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(body.cheats & sim::CF_NOCLIP, 0);
+        assert_eq!(body.message, Some(MessageKey::CheatNoClipOff));
+
+        body.invulnerability_tics = 0;
+        boom_feed(&mut BoomCheatSystem::new(), b"idchoppers", &c, &mut body, &mut level, &mut rng, &deh);
+        assert!(body.weapons.owned[WP_CHAINSAW]);
+        assert_eq!(body.invulnerability_tics, 1);
+        assert_eq!(body.message, Some(MessageKey::CheatChoppers));
+
+        body.invulnerability_tics = 0;
+        boom_feed(&mut BoomCheatSystem::new(), b"idbehold", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(body.message, Some(MessageKey::CheatBehold));
+        boom_feed(&mut BoomCheatSystem::new(), b"idbeholdv", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(body.invulnerability_tics, -1);
+        assert_eq!(body.message, Some(MessageKey::CheatBeholdX));
+        boom_feed(&mut BoomCheatSystem::new(), b"idbeholdv", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(body.invulnerability_tics, 1);
+
+        // Boom `cheat_pw` special cases strength and allmap.
+        body.health = 20;
+        body.mobj_health = 20;
+        body.strength_tics = 0;
+        boom_feed(&mut BoomCheatSystem::new(), b"idbeholds", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(body.health, 120);
+        assert_eq!(body.mobj_health, 120);
+        assert_eq!(body.strength_tics, 1);
+        assert_eq!(body.message, Some(MessageKey::CheatBeholdX));
+        boom_feed(&mut BoomCheatSystem::new(), b"idbeholds", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(body.strength_tics, 0);
+
+        body.allmap_tics = 0;
+        boom_feed(&mut BoomCheatSystem::new(), b"idbeholda", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(body.allmap_tics, -1);
+        boom_feed(&mut BoomCheatSystem::new(), b"idbeholda", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(body.allmap_tics, 0);
+
+        boom_feed(&mut BoomCheatSystem::new(), b"idbeholdi", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(body.invisibility_tics, -1);
+        boom_feed(&mut BoomCheatSystem::new(), b"idbeholdr", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(body.ironfeet_tics, -1);
+        boom_feed(&mut BoomCheatSystem::new(), b"idbeholdl", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(body.infrared_tics, -1);
+    }
+
+    #[test]
+    fn boom_cheat_fa_and_kfa_respect_gamemode_and_deh_values() {
+        // Commercial idfa uses DeH idfa armor values and doubles max ammo.
+        let mut body = test_body();
+        let mut level = boom_test_level();
+        level.tables.misc.idfa_armor = 150;
+        level.tables.misc.idfa_armor_class = 1;
+        let mut rng = DoomRng::new();
+        let deh = DehState::new();
+        let c = boom_ctx(BoomGameMode::Commercial);
+        {
+            let r = boom_feed(&mut BoomCheatSystem::new(), b"idfa", &c, &mut body, &mut level, &mut rng, &deh);
+            assert!(r.eaten);
+        }
+        assert_eq!(body.armorpoints, 150);
+        assert_eq!(body.armortype, 1);
+        assert!(body.weapons.backpack);
+        assert!(body.weapons.owned.iter().all(|&o| o));
+        assert_eq!(body.weapons.max_ammo, [400, 100, 600, 100]);
+        assert_eq!(body.weapons.ammo, body.weapons.max_ammo);
+        assert_eq!(body.cards, [false; 6]);
+        assert_eq!(body.message, Some(MessageKey::CheatAmmoNoKey));
+
+        // Shareware omits plasma/BFG/SSG and leaves cell ammo untouched.
+        let mut body = test_body();
+        body.weapons.owned = [false; 9];
+        body.weapons.ammo[AM_CELL] = 5;
+        let mut level = boom_test_level();
+        let c_share = boom_ctx(BoomGameMode::Shareware);
+        {
+            boom_feed(&mut BoomCheatSystem::new(), b"idfa", &c_share, &mut body, &mut level, &mut rng, &deh);
+        }
+        assert!(!body.weapons.owned[WP_PLASMA]);
+        assert!(!body.weapons.owned[WP_BFG]);
+        assert!(!body.weapons.owned[WP_SUPERSHOTGUN]);
+        assert!(body.weapons.owned[WP_SHOTGUN]);
+        assert_eq!(body.weapons.ammo[AM_CELL], 5);
+        assert_eq!(body.weapons.ammo[AM_CLIP], body.weapons.max_ammo[AM_CLIP]);
+
+        // Registered (non-shareware, non-commercial) gets plasma/BFG, not SSG.
+        let mut body = test_body();
+        let mut level = boom_test_level();
+        let c_reg = boom_ctx(BoomGameMode::Registered);
+        {
+            boom_feed(&mut BoomCheatSystem::new(), b"idfa", &c_reg, &mut body, &mut level, &mut rng, &deh);
+        }
+        assert!(body.weapons.owned[WP_PLASMA]);
+        assert!(body.weapons.owned[WP_BFG]);
+        assert!(!body.weapons.owned[WP_SUPERSHOTGUN]);
+
+        // idkfa also grants cards; message matches Boom STSTR_KFAADDED.
+        let mut body = test_body();
+        let mut level = boom_test_level();
+        level.tables.misc.idfa_armor = 175;
+        {
+            boom_feed(&mut BoomCheatSystem::new(), b"idkfa", &c, &mut body, &mut level, &mut rng, &deh);
+        }
+        assert_eq!(body.cards, [true; 6]);
+        assert_eq!(body.armorpoints, 175);
+        assert_eq!(body.message, Some(MessageKey::CheatAmmoKeys));
+    }
+
+    #[test]
+    fn boom_cheat_mypos_formats_position_and_angle() {
+        let mut body = test_body();
+        body.x = Fixed(0x1234_5678);
+        body.y = Fixed(-1);
+        body.z = Fixed(0);
+        body.angle = 0x4000_0000;
+        let mut level = boom_test_level();
+        let mut rng = DoomRng::new();
+        let deh = DehState::new();
+        let c = boom_ctx(BoomGameMode::Commercial);
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"idmypos", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(
+            r.effects.hud_message.as_deref(),
+            Some("Position (4660,-1,0)\tAngle 90")
+        );
+        assert!(body.message.is_none());
+    }
+
+    #[test]
+    fn boom_cheat_idmus_and_idclev_rules() {
+        let mut body = test_body();
+        let mut level = boom_test_level();
+        let mut rng = DoomRng::new();
+        let deh = DehState::new();
+        let c = boom_ctx(BoomGameMode::Commercial);
+
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"idmus03", &c, &mut body, &mut level, &mut rng, &deh);
+        assert!(r.eaten);
+        assert_eq!(r.effects.change_music, Some(MusicId::Countd));
+        assert_eq!(level.boom.idmusnum, 35);
+        assert_eq!(body.message, Some(MessageKey::CheatMusic));
+
+        level.boom.idmusnum = 35;
+        body.message = None;
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"idmus00", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(r.effects.change_music, None);
+        assert_eq!(level.boom.idmusnum, 35);
+        assert_eq!(body.message, Some(MessageKey::CheatNoMusic));
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"idmus99", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(r.effects.change_music, None);
+        assert_eq!(body.message, Some(MessageKey::CheatNoMusic));
+
+        // Non-digit args return before touching message or idmusnum.
+        body.message = None;
+        boom_feed(&mut BoomCheatSystem::new(), b"idmusab", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(body.message, None);
+
+        // Doom 1 music indexing + invalid selection.
+        let mut body = test_body();
+        let mut level = boom_test_level();
+        let d1 = boom_ctx(BoomGameMode::Retail);
+        {
+            let r = boom_feed(&mut BoomCheatSystem::new(), b"idmus21", &d1, &mut body, &mut level, &mut rng, &deh);
+            assert_eq!(r.effects.change_music, Some(MusicId::E2m1));
+            assert_eq!(level.boom.idmusnum, 10);
+            level.boom.idmusnum = 10;
+            let r = boom_feed(&mut BoomCheatSystem::new(), b"idmus46", &d1, &mut body, &mut level, &mut rng, &deh);
+            assert_eq!(r.effects.change_music, None);
+            assert_eq!(level.boom.idmusnum, 10);
+            assert_eq!(body.message, Some(MessageKey::CheatNoMusic));
+        }
+
+        // idclev resets idmusnum, validates mode ranges, preserves skill.
+        let mut body = test_body();
+        let mut level = boom_test_level();
+        level.boom.idmusnum = 35;
+        {
+            let r = boom_feed(&mut BoomCheatSystem::new(), b"idclev12", &c, &mut body, &mut level, &mut rng, &deh);
+            assert_eq!(
+                r.effects.warp,
+                Some(BoomCheatWarp {
+                    skill: 2,
+                    episode: 1,
+                    map: 12
+                })
+            );
+            assert_eq!(level.boom.idmusnum, -1);
+            assert_eq!(body.message, Some(MessageKey::CheatClev));
+            let r = boom_feed(&mut BoomCheatSystem::new(), b"idclev33", &c, &mut body, &mut level, &mut rng, &deh);
+            assert!(r.effects.warp.is_none());
+            let r = boom_feed(&mut BoomCheatSystem::new(), b"idclev00", &c, &mut body, &mut level, &mut rng, &deh);
+            assert!(r.effects.warp.is_none());
+        }
+
+        let checks: [(BoomGameMode, &[u8], bool); 4] = [
+            (BoomGameMode::Retail, b"idclev50", false),
+            (BoomGameMode::Retail, b"idclev44", true),
+            (BoomGameMode::Shareware, b"idclev12", true),
+            (BoomGameMode::Shareware, b"idclev21", false),
+        ];
+        for (mode, seq, valid) in checks {
+            let mut body = test_body();
+            let mut level = boom_test_level();
+            let ctx = boom_ctx(mode);
+            let r = boom_feed(&mut BoomCheatSystem::new(), seq, &ctx, &mut body, &mut level, &mut rng, &deh);
+            assert_eq!(r.effects.warp.is_some(), valid, "{:?}", seq);
+        }
+    }
+
+    #[test]
+    fn boom_cheat_toggles_and_deh_strings() {
+        let mut body = test_body();
+        let mut level = boom_test_level();
+        let mut rng = DoomRng::new();
+        let deh = DehState::new();
+        let c = boom_ctx(BoomGameMode::Commercial);
+
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntcomp", &c, &mut body, &mut level, &mut rng, &deh);
+        assert!(level.boom.compatibility);
+        assert_eq!(
+            r.effects.hud_message.as_deref(),
+            Some("Compatibility Mode On")
+        );
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntcomp", &c, &mut body, &mut level, &mut rng, &deh);
+        assert!(!level.boom.compatibility);
+        assert_eq!(
+            r.effects.hud_message.as_deref(),
+            Some("Compatibility Mode Off")
+        );
+
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tnthom", &c, &mut body, &mut level, &mut rng, &deh);
+        assert!(level.boom.autodetect_hom);
+        assert_eq!(r.effects.hud_message.as_deref(), Some("HOM Detection On"));
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tnthom", &c, &mut body, &mut level, &mut rng, &deh);
+        assert!(!level.boom.autodetect_hom);
+        assert_eq!(r.effects.hud_message.as_deref(), Some("HOM Detection Off"));
+
+        level.boom.general_translucency = false;
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tnttran", &c, &mut body, &mut level, &mut rng, &deh);
+        assert!(level.boom.general_translucency);
+        assert_eq!(
+            r.effects.hud_message.as_deref(),
+            Some("Translucency enabled")
+        );
+        // `tntran` is the Boom alias for the same toggle.
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntran", &c, &mut body, &mut level, &mut rng, &deh);
+        assert!(!level.boom.general_translucency);
+        assert_eq!(
+            r.effects.hud_message.as_deref(),
+            Some("Translucency disabled")
+        );
+
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntpitch", &c, &mut body, &mut level, &mut rng, &deh);
+        assert!(level.boom.pitched_sounds);
+        assert_eq!(
+            r.effects.hud_message.as_deref(),
+            Some("Pitch Effects Enabled")
+        );
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntpitch", &c, &mut body, &mut level, &mut rng, &deh);
+        assert!(!level.boom.pitched_sounds);
+        assert_eq!(
+            r.effects.hud_message.as_deref(),
+            Some("Pitch Effects Disabled")
+        );
+
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntsmart", &c, &mut body, &mut level, &mut rng, &deh);
+        assert!(!level.boom.options.monsters_remember);
+        assert_eq!(
+            r.effects.hud_message.as_deref(),
+            Some("Smart Monsters Disabled")
+        );
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntsmart", &c, &mut body, &mut level, &mut rng, &deh);
+        assert!(level.boom.options.monsters_remember);
+        assert_eq!(
+            r.effects.hud_message.as_deref(),
+            Some("Smart Monsters Enabled")
+        );
+
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntice", &c, &mut body, &mut level, &mut rng, &deh);
+        assert!(!level.boom.options.variable_friction);
+        assert_eq!(
+            r.effects.hud_message.as_deref(),
+            Some("Variable Friction disabled")
+        );
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntice", &c, &mut body, &mut level, &mut rng, &deh);
+        assert!(level.boom.options.variable_friction);
+        assert_eq!(
+            r.effects.hud_message.as_deref(),
+            Some("Variable Friction enabled")
+        );
+
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntpush", &c, &mut body, &mut level, &mut rng, &deh);
+        assert!(!level.boom.options.allow_pushers);
+        assert_eq!(r.effects.hud_message.as_deref(), Some("Pushers disabled"));
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntpush", &c, &mut body, &mut level, &mut rng, &deh);
+        assert!(level.boom.options.allow_pushers);
+        assert_eq!(r.effects.hud_message.as_deref(), Some("Pushers enabled"));
+
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntfast", &c, &mut body, &mut level, &mut rng, &deh);
+        assert!(level.boom.options.fastparm);
+        assert_eq!(r.effects.fast_parms, Some(true));
+        assert_eq!(r.effects.hud_message.as_deref(), Some("Fast Monsters On"));
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntfast", &c, &mut body, &mut level, &mut rng, &deh);
+        assert!(!level.boom.options.fastparm);
+        assert_eq!(r.effects.fast_parms, Some(false));
+        assert_eq!(r.effects.hud_message.as_deref(), Some("Fast Monsters Off"));
+    }
+
+    #[test]
+    fn boom_cheat_tntkeys_weapons_and_ammo() {
+        let mut body = test_body();
+        let mut level = boom_test_level();
+        let mut rng = DoomRng::new();
+        let deh = DehState::new();
+        let c = boom_ctx(BoomGameMode::Commercial);
+
+        // Keys.
+        body.cards = [false; 6];
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntkey", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(r.effects.hud_message.as_deref(), Some("Red, Yellow, Blue"));
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntkeyr", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(r.effects.hud_message.as_deref(), Some("Card, Skull"));
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntkeyrc", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(r.effects.hud_message.as_deref(), Some("Key Added"));
+        assert!(body.cards[IT_REDCARD]);
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntkeyrc", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(r.effects.hud_message.as_deref(), Some("Key Removed"));
+        assert!(!body.cards[IT_REDCARD]);
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntkeyys", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(r.effects.hud_message.as_deref(), Some("Key Added"));
+        assert!(body.cards[IT_YELLOWSKULL]);
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntka", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(r.effects.hud_message.as_deref(), Some("Keys Added"));
+        assert_eq!(body.cards, [true; 6]);
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntka", &c, &mut body, &mut level, &mut rng, &deh);
+        assert!(r.eaten);
+        assert_eq!(r.effects.hud_message, None);
+
+        // Weapons: help text depends on commercial mode.
+        body.weapons.owned = [false; 9];
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntweap", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(r.effects.hud_message.as_deref(), Some("Weapon number 1-9"));
+        let c_reg = boom_ctx(BoomGameMode::Registered);
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntammo", &c_reg, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(
+            r.effects.hud_message.as_deref(),
+            Some("Ammo 1-4, Backpack")
+        );
+        // For non-commercial the help text differs.
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntweap", &c_reg, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(r.effects.hud_message.as_deref(), Some("Weapon number 1-8"));
+
+        body.health = 20;
+        body.mobj_health = 20;
+        body.strength_tics = 0;
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntweap1", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(body.health, 120);
+        assert_eq!(body.strength_tics, 1);
+        assert_eq!(body.message, Some(MessageKey::CheatBeholdX));
+        assert_eq!(r.effects.hud_message, None);
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntweap1", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(body.message, Some(MessageKey::CheatBeholdX));
+        assert_eq!(body.strength_tics, 0);
+        let _ = r;
+
+        // Shareware / non-commercial weapon restrictions.
+        body.weapons.owned = [false; 9];
+        let c_share = boom_ctx(BoomGameMode::Shareware);
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntweap6", &c_share, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(r.effects.hud_message, None);
+        assert!(!body.weapons.owned[WP_PLASMA]);
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntweap9", &c_reg, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(r.effects.hud_message, None);
+        assert!(!body.weapons.owned[WP_SUPERSHOTGUN]);
+
+        // Removing the ready weapon selects a replacement via P_SwitchWeapon.
+        body.weapons.owned = [false; 9];
+        body.weapons.owned[WP_FIST] = true;
+        body.weapons.owned[WP_PISTOL] = true;
+        body.weapons.owned[WP_SHOTGUN] = true;
+        body.weapons.ready_weapon = WP_SHOTGUN;
+        body.weapons.ammo[AM_CLIP] = 10;
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntweap3", &c, &mut body, &mut level, &mut rng, &deh);
+        assert!(!body.weapons.owned[WP_SHOTGUN]);
+        assert_eq!(body.weapons.pending_weapon, WP_PISTOL);
+        assert_eq!(r.effects.hud_message.as_deref(), Some("Weapon Removed"));
+
+        // Ammo: backpack doubling/removal clamps current ammo.
+        let before_max = body.weapons.max_ammo;
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntammoB", &c, &mut body, &mut level, &mut rng, &deh);
+        assert!(body.weapons.backpack);
+        assert_eq!(
+            r.effects.hud_message.as_deref(),
+            Some("Backpack Added")
+        );
+        assert_eq!(
+            body.weapons.max_ammo,
+            [
+                before_max[0] * 2,
+                before_max[1] * 2,
+                before_max[2] * 2,
+                before_max[3] * 2
+            ]
+        );
+        body.weapons.ammo[AM_CLIP] = body.weapons.max_ammo[AM_CLIP];
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntamoB", &c, &mut body, &mut level, &mut rng, &deh);
+        assert!(!body.weapons.backpack);
+        assert_eq!(
+            r.effects.hud_message.as_deref(),
+            Some("Backpack Removed")
+        );
+        assert_eq!(body.weapons.max_ammo, before_max);
+        assert_eq!(body.weapons.ammo[AM_CLIP], before_max[AM_CLIP]);
+
+        // Ammo 1 toggles; 3/4 swap cell and rocket (Boom kludge).
+        body.weapons.ammo[AM_CLIP] = 0;
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntammo1", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(body.weapons.ammo[AM_CLIP], body.weapons.max_ammo[AM_CLIP]);
+        assert_eq!(r.effects.hud_message.as_deref(), Some("Ammo Added"));
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntammo1", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(body.weapons.ammo[AM_CLIP], 0);
+        assert_eq!(r.effects.hud_message.as_deref(), Some("Ammo Removed"));
+
+        body.weapons.ammo[AM_CELL] = 0;
+        body.weapons.ammo[AM_MISL] = 0;
+        boom_feed(&mut BoomCheatSystem::new(), b"tntammo3", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(body.weapons.ammo[AM_MISL], body.weapons.max_ammo[AM_MISL]);
+        assert_eq!(body.weapons.ammo[AM_CELL], 0);
+        boom_feed(&mut BoomCheatSystem::new(), b"tntammo4", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(body.weapons.ammo[AM_CELL], body.weapons.max_ammo[AM_CELL]);
+        assert_eq!(body.weapons.ammo[AM_MISL], body.weapons.max_ammo[AM_MISL]);
+        let r = boom_feed(&mut BoomCheatSystem::new(), b"tntammo9", &c, &mut body, &mut level, &mut rng, &deh);
+        assert_eq!(r.effects.hud_message, None);
+    }
+
+    #[test]
+    fn boom_cheat_tntem_massacres_monsters_and_pluralizes() {
+        let mut spawn_rng = DoomRng::new();
+        for (count, expected) in [(0usize, "0 Monsters Killed"), (1, "1 Monster Killed"), (2, "2 Monsters Killed")] {
+            let mut level = boom_test_level();
+            for i in 0..count {
+                spawn_mobj(
+                    &mut level,
+                    Fixed::from_int(i as i32 * 64),
+                    Fixed::ZERO,
+                    ONFLOORZ,
+                    MobjType::MT_POSSESSED,
+                    &mut spawn_rng,
+                );
+            }
+            let mut body = test_body();
+            let mut rng = DoomRng::new();
+            let deh = DehState::new();
+            let c = boom_ctx(BoomGameMode::Commercial);
+            {
+                let r = boom_feed(&mut BoomCheatSystem::new(), b"tntem", &c, &mut body, &mut level, &mut rng, &deh);
+                assert_eq!(r.effects.hud_message.as_deref(), Some(expected));
+            }
+            assert_eq!(body.kill_count as usize, count);
+            for mo in &level.things {
+                assert!(mo.health <= 0);
+            }
+        }
+    }
+
+    #[test]
+    fn boom_cheat_deh_replacements_and_nocheats() {
+        let source = b"Patch File for DeHackEd v3.0\n\nCheat 0\nGOD MODE = mygod\nChange music = mymus\nAmmo & Keys =   mykfa\xffextra\nMap cheat = myddt\n";
+        let mut state = DehState::new();
+        let mut tables = GameTables::vanilla();
+        let mut options = DehParserOptions::default();
+        options.apply_cheats = true;
+        state.apply_source(
+            &mut tables,
+            DehSource::lump("TEST", source),
+            None,
+            &options,
+        );
+
+        let mut body = test_body();
+        let mut level = boom_test_level();
+        let mut rng = DoomRng::new();
+        let c = boom_ctx(BoomGameMode::Commercial);
+        let amap = BoomCheatContext {
+            automap_active: true,
+            ..c
+        };
+
+        // Replacement (`mygod`) works; old `iddqd` no longer matches.
+        let mut sys = BoomCheatSystem::from_deh(&state);
+        {
+            assert!(boom_feed(
+                &mut sys,
+                b"mygod",
+                &c,
+                &mut body,
+                &mut level,
+                &mut rng,
+                &state
+            )
+            .eaten);
+            let r = boom_feed(
+                &mut BoomCheatSystem::from_deh(&state),
+                b"iddqd",
+                &c,
+                &mut body,
+                &mut level,
+                &mut rng,
+                &state,
+            );
+            assert!(!r.eaten);
+            assert_eq!(body.cheats & sim::CF_GODMODE, sim::CF_GODMODE);
+
+            // Leading spaces stripped + 0xFF truncation for `Ammo & Keys`.
+            let r = boom_feed(
+                &mut BoomCheatSystem::from_deh(&state),
+                b"mykfa",
+                &c,
+                &mut body,
+                &mut level,
+                &mut rng,
+                &state,
+            );
+            assert!(r.eaten);
+            assert_eq!(body.message, Some(MessageKey::CheatAmmoKeys));
+            assert_eq!(body.cards, [true; 6]);
+
+            // `Change music` replacement takes two args.
+            let r = boom_feed(
+                &mut BoomCheatSystem::from_deh(&state),
+                b"mymus12",
+                &c,
+                &mut body,
+                &mut level,
+                &mut rng,
+                &state,
+            );
+            assert!(r.eaten);
+            assert_eq!(level.boom.idmusnum, 44);
+            assert!(r.effects.change_music.is_some());
+
+            // `Map cheat` replaces iddt; old sequence no longer cycles automap.
+            let r = boom_feed(
+                &mut BoomCheatSystem::from_deh(&state),
+                b"myddt",
+                &amap,
+                &mut body,
+                &mut level,
+                &mut rng,
+                &state,
+            );
+            assert!(r.effects.automap_ddt);
+            let r = boom_feed(
+                &mut BoomCheatSystem::from_deh(&state),
+                b"iddt",
+                &amap,
+                &mut body,
+                &mut level,
+                &mut rng,
+                &state,
+            );
+            assert!(!r.eaten);
+            assert!(!r.effects.automap_ddt);
+        }
+
+        // `-nocheats`: patches are stored unapplied, leaving Boom sequences.
+        let mut state_off = DehState::new();
+        let mut tables_off = GameTables::vanilla();
+        options.apply_cheats = false;
+        state_off.apply_source(
+            &mut tables_off,
+            DehSource::lump("TEST", source),
+            None,
+            &options,
+        );
+        assert!(state_off.cheat_patches.iter().all(|p| !p.applied));
+        let mut body = test_body();
+        let mut level = boom_test_level();
+        let mut rng2 = DoomRng::new();
+        assert!(boom_feed(
+            &mut BoomCheatSystem::from_deh(&state_off),
+            b"iddqd",
+            &c,
+            &mut body,
+            &mut level,
+            &mut rng2,
+            &state_off
+        )
+        .eaten);
+        assert_eq!(body.cheats & sim::CF_GODMODE, sim::CF_GODMODE);
+        assert!(!boom_feed(
+            &mut BoomCheatSystem::from_deh(&state_off),
+            b"mygod",
+            &c,
+            &mut body,
+            &mut level,
+            &mut rng2,
+            &state_off
+        )
+        .eaten);
     }
 }

@@ -1,7 +1,9 @@
+use crate::boom::PrClass;
 use crate::collision::{
     aim_line_attack, check_missile_position, line_attack, MAX_STEP_HEIGHT, MELEERANGE,
     MISSILERANGE,
 };
+use crate::compat::CompatFlags;
 use crate::demo::TicCmd;
 use crate::fixed::{Fixed, FRACBITS, FRACUNIT};
 use crate::game_tables::GameTables;
@@ -13,6 +15,9 @@ use crate::sound::{SfxId, SoundOrigin};
 use crate::tables::{fine_cosine, fine_sine};
 
 pub const BT_WEAPONMASK: u8 = 8 + 16 + 32;
+/// Boom extends the weapon field to include `wp_supershotgun` (8)
+/// (`boom202/D_EVENT.H:98`). The vanilla mask remains 3 bits for cl2-4.
+pub const BOOM_BT_WEAPONMASK: u8 = 8 + 16 + 32 + 64;
 pub const BT_WEAPONSHIFT: u8 = 3;
 
 pub const LOWERSPEED: Fixed = Fixed(6 * FRACUNIT);
@@ -536,7 +541,7 @@ pub fn handle_weapon_change(body: &mut PlayerBody, cmd: &TicCmd) {
     let mut new_weapon = ((buttons & BT_WEAPONMASK) >> BT_WEAPONSHIFT) as usize;
     if new_weapon == WP_FIST
         && body.weapons.owned[WP_CHAINSAW]
-        && !(body.weapons.ready_weapon == WP_CHAINSAW && body.strength_tics > 0)
+        && !(body.weapons.ready_weapon == WP_CHAINSAW && body.strength_tics != 0)
     {
         new_weapon = WP_CHAINSAW;
     }
@@ -552,6 +557,128 @@ pub fn handle_weapon_change(body: &mut PlayerBody, cmd: &TicCmd) {
     {
         body.weapons.pending_weapon = new_weapon;
     }
+}
+
+/// Boom `P_PlayerThink` `BT_CHANGE` handling when `demo_compatibility` is
+/// false: the chainsaw/SSG preference substitutions happen in `G_BuildTiccmd`
+/// instead, so P_User only validates ownership, current weapon, and the
+/// shareware plasma/BFG restriction.
+pub fn handle_weapon_change_boom(body: &mut PlayerBody, cmd: &TicCmd, shareware: bool) {
+    let buttons = if (cmd.buttons & BT_SPECIAL) != 0 {
+        0
+    } else {
+        cmd.buttons
+    };
+    if (buttons & BT_CHANGE) == 0 {
+        return;
+    }
+    let new_weapon = ((buttons & BOOM_BT_WEAPONMASK) >> BT_WEAPONSHIFT) as usize;
+    if new_weapon < body.weapons.owned.len()
+        && body.weapons.owned[new_weapon]
+        && new_weapon != body.weapons.ready_weapon
+        && (new_weapon != WP_PLASMA && new_weapon != WP_BFG || !shareware)
+    {
+        body.weapons.pending_weapon = new_weapon;
+    }
+}
+
+/// Boom `P_SwitchWeapon` (`P_PSPR.C:153-209`). `demo_compatibility` is always
+/// false in cl9, but it is kept as an explicit parameter for parity checks and
+/// tests of the BFG/SSG ammo thresholds.
+pub fn switch_weapon(
+    body: &PlayerBody,
+    commercial: bool,
+    shareware: bool,
+    demo_compatibility: bool,
+) -> usize {
+    const PREFER: [usize; 10] = [6, 9, 4, 3, 2, 8, 5, 7, 1, 0];
+    let current = body.weapons.ready_weapon;
+    let mut new_weapon = current;
+    for &pref in &PREFER {
+        match pref {
+            1 => {
+                if body.strength_tics == 0 {
+                    continue;
+                }
+                new_weapon = WP_FIST;
+            }
+            0 => {
+                new_weapon = WP_FIST;
+            }
+            2 => {
+                if body.weapons.ammo[AM_CLIP] != 0 {
+                    new_weapon = WP_PISTOL;
+                }
+            }
+            3 => {
+                if body.weapons.owned[WP_SHOTGUN] && body.weapons.ammo[AM_SHELL] != 0 {
+                    new_weapon = WP_SHOTGUN;
+                }
+            }
+            4 => {
+                if body.weapons.owned[WP_CHAINGUN] && body.weapons.ammo[AM_CLIP] != 0 {
+                    new_weapon = WP_CHAINGUN;
+                }
+            }
+            5 => {
+                if body.weapons.owned[WP_MISSILE] && body.weapons.ammo[AM_MISL] != 0 {
+                    new_weapon = WP_MISSILE;
+                }
+            }
+            6 => {
+                if body.weapons.owned[WP_PLASMA]
+                    && body.weapons.ammo[AM_CELL] != 0
+                    && !shareware
+                {
+                    new_weapon = WP_PLASMA;
+                }
+            }
+            7 => {
+                let need = if demo_compatibility { 41 } else { 40 };
+                if body.weapons.owned[WP_BFG]
+                    && !shareware
+                    && body.weapons.ammo[AM_CELL] >= need
+                {
+                    new_weapon = WP_BFG;
+                }
+            }
+            8 => {
+                if body.weapons.owned[WP_CHAINSAW] {
+                    new_weapon = WP_CHAINSAW;
+                }
+            }
+            9 => {
+                let need = if demo_compatibility { 3 } else { 2 };
+                if body.weapons.owned[WP_SUPERSHOTGUN]
+                    && commercial
+                    && body.weapons.ammo[AM_SHELL] >= need
+                {
+                    new_weapon = WP_SUPERSHOTGUN;
+                }
+            }
+            _ => {}
+        }
+        if new_weapon != current {
+            break;
+        }
+    }
+    new_weapon
+}
+
+/// Boom `P_WeaponPreferred` (`P_PSPR.C:212-224`), used by `G_BuildTiccmd`.
+pub fn weapon_preferred(w1: usize, w2: usize) -> bool {
+    const PREFER: [usize; 8] = [6, 9, 4, 3, 2, 8, 5, 7];
+    let w1 = w1 + 1;
+    let w2 = w2 + 1;
+    for &p in &PREFER {
+        if p + 1 == w2 {
+            return false;
+        }
+        if p + 1 == w1 {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -595,11 +722,11 @@ pub fn gun_shot(
     accurate: bool,
     bulletslope: Fixed,
 ) {
-    let damage = 5 * ((rng.p_random() as i32 % 3) + 1);
+    let damage = 5 * ((level.p_random(rng, PrClass::PrGunshot) as i32 % 3) + 1);
     let mut angle = body.angle;
     if !accurate {
-        let r1 = rng.p_random() as i32;
-        let r2 = rng.p_random() as i32;
+        let r1 = level.p_random(rng, PrClass::PrMisfire) as i32;
+        let r2 = level.p_random(rng, PrClass::PrMisfire) as i32;
         angle = angle.wrapping_add(((r1 - r2) << 18) as u32);
     }
     line_attack(body, level, rng, angle, MISSILERANGE, bulletslope, damage);
@@ -663,6 +790,22 @@ fn set_psp_sy(body: &mut PlayerBody, slot: PspriteSlot, sy: Fixed) {
 /// Vanilla `P_CheckAmmo` (`p_pspr.c`): returns true when the ready weapon has
 /// enough ammo; otherwise selects the next owned weapon and enters its
 /// `downstate` via `P_SetPsprite`.
+/// Read-only Boom `P_CheckAmmo` result for `G_BuildTiccmd`'s automatic
+/// weapon-switch condition. Boom's `P_CheckAmmo` never mutates the player
+/// when `demo_compatibility` is false (cl9 always).
+pub fn boom_check_ammo(body: &PlayerBody) -> bool {
+    let ready = body.weapons.ready_weapon;
+    let ammo_type = body.weapons.ammo_type_for(ready);
+    let count = if ready == WP_BFG {
+        body.weapons.bfg_cells
+    } else if ready == WP_SUPERSHOTGUN {
+        2
+    } else {
+        1
+    };
+    ammo_type == AM_NOAMMO || body.weapons.ammo.get(ammo_type).copied().unwrap_or(0) >= count
+}
+
 fn check_ammo(
     body: &mut PlayerBody,
     buttons: u8,
@@ -680,6 +823,11 @@ fn check_ammo(
     };
     if ammo_type == AM_NOAMMO || body.weapons.ammo[ammo_type] >= count {
         return true;
+    }
+    // Boom `P_CheckAmmo` (`P_PSPR.C:257-262`): non-compatibility games defer
+    // the switch to G_BuildTiccmd; do not touch pendingweapon/psprites here.
+    if level.compat.contains(CompatFlags::BOOM_ITEMS_WEAPONS) {
+        return false;
     }
 
     body.weapons.pending_weapon = if body.weapons.owned[WP_PLASMA] && body.weapons.ammo[AM_CELL] != 0 {
@@ -865,12 +1013,12 @@ fn dispatch_psprite_action(
         }
         Action::A_Punch => {
             // `A_Punch` (`p_pspr.c:470-495`)
-            let mut damage = ((rng.p_random() as i32 % 10) + 1) << 1;
-            if body.strength_tics > 0 {
+            let mut damage = ((level.p_random(rng, PrClass::PrPunch) as i32 % 10) + 1) << 1;
+            if body.strength_tics != 0 {
                 damage *= 10;
             }
-            let r1 = rng.p_random() as i32;
-            let r2 = rng.p_random() as i32;
+            let r1 = level.p_random(rng, PrClass::PrPunchangle) as i32;
+            let r2 = level.p_random(rng, PrClass::PrPunchangle) as i32;
             let angle = body.angle.wrapping_add(((r1 - r2) << 18) as u32);
             let aim = aim_line_attack(body, level, angle, MELEERANGE);
             line_attack(body, level, rng, angle, MELEERANGE, aim.slope, damage);
@@ -888,9 +1036,9 @@ fn dispatch_psprite_action(
         }
         Action::A_Saw => {
             // `A_Saw` (`p_pspr.c:502-543`)
-            let damage = 2 * ((rng.p_random() as i32 % 10) + 1);
-            let r1 = rng.p_random() as i32;
-            let r2 = rng.p_random() as i32;
+            let damage = 2 * ((level.p_random(rng, PrClass::PrSaw) as i32 % 10) + 1);
+            let r1 = level.p_random(rng, PrClass::PrSaw) as i32;
+            let r2 = level.p_random(rng, PrClass::PrSaw) as i32;
             let angle = body.angle.wrapping_add(((r1 - r2) << 18) as u32);
             let aim = aim_line_attack(body, level, angle, MELEERANGE + 1);
             line_attack(body, level, rng, angle, MELEERANGE + 1, aim.slope, damage);
@@ -936,8 +1084,7 @@ fn dispatch_psprite_action(
             if ammo < 4 && body.weapons.ammo[ammo] > 0 {
                 body.weapons.ammo[ammo] -= 1;
             }
-            let flash = body.weapons.flashstate[ready.min(8)];
-            set_psprite(body, buttons, level, rng, PspriteSlot::Flash, flash);
+            fire_something(body, buttons, level, rng, 0);
             let slope = bullet_slope(body, level);
             gun_shot(body, level, rng, body.weapons.refire == 0, slope);
         }
@@ -949,8 +1096,7 @@ fn dispatch_psprite_action(
             if ammo < 4 && body.weapons.ammo[ammo] > 0 {
                 body.weapons.ammo[ammo] -= 1;
             }
-            let flash = body.weapons.flashstate[ready.min(8)];
-            set_psprite(body, buttons, level, rng, PspriteSlot::Flash, flash);
+            fire_something(body, buttons, level, rng, 0);
             let slope = bullet_slope(body, level);
             for _ in 0..7 {
                 gun_shot(body, level, rng, false, slope);
@@ -964,16 +1110,15 @@ fn dispatch_psprite_action(
             if ammo < 4 && body.weapons.ammo[ammo] >= 2 {
                 body.weapons.ammo[ammo] -= 2;
             }
-            let flash = body.weapons.flashstate[ready.min(8)];
-            set_psprite(body, buttons, level, rng, PspriteSlot::Flash, flash);
+            fire_something(body, buttons, level, rng, 0);
             let slope = bullet_slope(body, level);
             for _ in 0..20 {
-                let damage = 5 * ((rng.p_random() as i32 % 3) + 1);
-                let r1 = rng.p_random() as i32;
-                let r2 = rng.p_random() as i32;
+                let damage = 5 * ((level.p_random(rng, PrClass::PrShotgun) as i32 % 3) + 1);
+                let r1 = level.p_random(rng, PrClass::PrShotgun) as i32;
+                let r2 = level.p_random(rng, PrClass::PrShotgun) as i32;
                 let angle = body.angle.wrapping_add(((r1 - r2) << 19) as u32);
-                let s1 = rng.p_random() as i32;
-                let s2 = rng.p_random() as i32;
+                let s1 = level.p_random(rng, PrClass::PrShotgun) as i32;
+                let s2 = level.p_random(rng, PrClass::PrShotgun) as i32;
                 let pellet_slope = Fixed(slope.0.wrapping_add((s1 - s2) << 5));
                 line_attack(body, level, rng, angle, MISSILERANGE, pellet_slope, damage);
             }
@@ -998,20 +1143,14 @@ fn dispatch_psprite_action(
                 return;
             }
             body.weapons.ammo[ammo] -= 1;
-            let flash_base = body.weapons.flashstate[ready.min(8)] as i32;
             let cur = psp_state(body, PspriteSlot::Weapon) as i32;
             let offset = cur - (StateNum::S_CHAIN1 as i32);
-            let flash_idx =
-                (flash_base + offset).clamp(0, crate::info::NUMSTATES as i32 - 1) as u32;
-            let flash =
-                crate::savegame_tables::state_from_index(flash_idx).unwrap_or(StateNum::S_NULL);
-            set_psprite(body, buttons, level, rng, PspriteSlot::Flash, flash);
+            fire_something(body, buttons, level, rng, offset);
             let slope = bullet_slope(body, level);
             gun_shot(body, level, rng, body.weapons.refire == 0, slope);
         }
         Action::A_GunFlash => {
-            let flash = body.weapons.flashstate[body.weapons.ready_weapon.min(8)];
-            set_psprite(body, buttons, level, rng, PspriteSlot::Flash, flash);
+            fire_something(body, buttons, level, rng, 0);
         }
         Action::A_FireMissile => {
             let ready = body.weapons.ready_weapon;
@@ -1028,12 +1167,8 @@ fn dispatch_psprite_action(
             if ammo < 4 && body.weapons.ammo[ammo] > 0 {
                 body.weapons.ammo[ammo] -= 1;
             }
-            let flash_base = body.weapons.flashstate[ready.min(8)] as i32;
-            let flash_idx = (flash_base + (rng.p_random() & 1) as i32)
-                .clamp(0, crate::info::NUMSTATES as i32 - 1) as u32;
-            let flash =
-                crate::savegame_tables::state_from_index(flash_idx).unwrap_or(StateNum::S_NULL);
-            set_psprite(body, buttons, level, rng, PspriteSlot::Flash, flash);
+            let adder = (level.p_random(rng, PrClass::PrPlasma) & 1) as i32;
+            fire_something(body, buttons, level, rng, adder);
             spawn_player_missile(body, level, rng, MissileKind::Plasma);
         }
         Action::A_BFGsound => {
@@ -1409,6 +1544,47 @@ fn try_move_missile(m: &mut Missile, x: Fixed, y: Fixed, level: &mut Level) -> b
     true
 }
 
+/// Boom `A_FireSomething` (`P_PSPR.C:446-457`): select the muzzle flash
+/// psprite and, when non-compatibility weapon recoil is enabled, thrust the
+/// player opposite the facing direction.
+fn fire_something(
+    body: &mut PlayerBody,
+    buttons: u8,
+    level: &mut Level,
+    rng: &mut DoomRng,
+    adder: i32,
+) {
+    let ready = body.weapons.ready_weapon.min(8);
+    let flash_base = body.weapons.flashstate[ready] as i32;
+    let flash_idx =
+        (flash_base + adder).clamp(0, crate::info::NUMSTATES as i32 - 1) as u32;
+    let flash =
+        crate::savegame_tables::state_from_index(flash_idx).unwrap_or(StateNum::S_NULL);
+    set_psprite(body, buttons, level, rng, PspriteSlot::Flash, flash);
+
+    if level.compat.contains(CompatFlags::BOOM_ITEMS_WEAPONS)
+        && !level.boom.compatibility
+        && level.boom.options.weapon_recoil
+    {
+        const RECOIL_VALUES: [i32; 9] = [10, 10, 30, 10, 100, 20, 100, 0, 80];
+        let noclip = level
+            .player_mobj
+            .get(body.player_index)
+            .copied()
+            .flatten()
+            .and_then(|mi| level.things.get(mi))
+            .map(|mo| (mo.flags & crate::things::MF_NOCLIP) != 0)
+            .unwrap_or_else(|| crate::cheats::player_noclip(body));
+        if !noclip {
+            let recoil = RECOIL_VALUES[ready];
+            if recoil != 0 {
+                let angle = crate::tables::ANG180.wrapping_add(body.angle);
+                body.thrust(angle, Fixed(2048 * recoil));
+            }
+        }
+    }
+}
+
 /// Vanilla `P_ExplodeMissile` → `A_Explode` → `P_RadiusAttack` → `P_DamageMobj` thrust.
 ///
 /// Preserves exact Vanilla RNG order: `A_Explode` (splash damage) runs BEFORE `tics -= P_Random() & 3`.
@@ -1436,7 +1612,7 @@ fn explode_missile(
         if dist < 128 && body.mobj_alive() {
             let damage = 128 - dist;
             if !crate::cheats::player_immune_to_damage(body, damage) {
-                let _ = rng.p_random(); // `P_DamageMobj` (`p_inter.c:894`): `P_Random() < target->info->painchance`
+                let _ = level.p_random(rng, PrClass::PrPainchance); // `P_DamageMobj` (`p_inter.c:894`): `P_Random() < target->info->painchance`
                 body.damage_player(damage);
             }
             // `P_DamageMobj` (`p_inter.c`): player mass = 100, so
@@ -1450,7 +1626,7 @@ fn explode_missile(
         }
     }
 
-    let r_tics = rng.p_random() as i16; // `P_ExplodeMissile` `tics -= P_Random() & 3`
+    let r_tics = level.p_random(rng, PrClass::PrExplode) as i16; // `P_ExplodeMissile` `tics -= P_Random() & 3`
     let first_tics = match m.kind {
         MissileKind::Rocket | MissileKind::Bfg => 8i16,
         MissileKind::Plasma => 4i16,
@@ -1484,12 +1660,13 @@ pub fn spawn_blood(
     damage: i32,
     rng: &mut DoomRng,
 ) {
-    let r1 = rng.p_random() as i32;
-    let r2 = rng.p_random() as i32;
+    let r1 = level.p_random(rng, PrClass::PrSpawnblood) as i32;
+    let r2 = level.p_random(rng, PrClass::PrSpawnblood) as i32;
     z = Fixed(z.0.wrapping_add((r1 - r2) << 10));
     let idx = crate::mobj::spawn_mobj(level, x, y, z, crate::info::MobjType::MT_BLOOD, rng);
     level.things[idx].momz = Fixed(2 * FRACUNIT);
-    let tics = level.things[idx].tics - (rng.p_random() & 3) as i32;
+    let base_tics = level.things[idx].tics;
+    let tics = base_tics - (level.p_random(rng, PrClass::PrSpawnblood) & 3) as i32;
     level.things[idx].tics = tics.max(1);
 
     let override_state = if (9..=12).contains(&damage) {
@@ -1516,7 +1693,8 @@ pub fn check_missile_spawn(
     idx: usize,
     rng: &mut DoomRng,
 ) {
-    let tics = level.things[idx].tics - (rng.p_random() & 3) as i32;
+    let base_tics = level.things[idx].tics;
+    let tics = base_tics - (level.p_random(rng, PrClass::PrMissile) & 3) as i32;
     level.things[idx].tics = tics.max(1);
 
     // Move a little forward so an angle can be computed if it immediately explodes.
@@ -1528,7 +1706,7 @@ pub fn check_missile_spawn(
         (mo.x, mo.y)
     };
 
-    if !crate::collision::try_move_mobj(level, body, idx, nx, ny, rng).moved {
+    if !crate::collision::try_move_mobj(level, body, idx, nx, ny, false, rng).moved {
         crate::mobj::explode_missile_mobj(level, body, idx, rng);
     }
 }
@@ -1552,7 +1730,7 @@ pub fn spawn_missile(
     let (dx, dy, dz, dest_flags) = match dest {
         crate::things::TargetRef::Player(pi) => {
             let pb = crate::player::pbody(level, body, pi);
-            let flags = if pb.invisibility_tics > 0 {
+            let flags = if pb.invisibility_tics != 0 {
                 crate::things::MF_SHADOW
             } else {
                 0
@@ -1584,12 +1762,14 @@ pub fn spawn_missile(
 
     // Fuzzy target (`MF_SHADOW`)
     if (dest_flags & crate::things::MF_SHADOW) != 0 {
-        let r1 = rng.p_random() as i32;
-        let r2 = rng.p_random() as i32;
+        let r1 = level.p_random(rng, PrClass::PrShadow) as i32;
+        let r2 = level.p_random(rng, PrClass::PrShadow) as i32;
         an = an.wrapping_add(((r1 - r2) << 20) as u32);
     }
 
-    let speed_raw = level.tables.mobj_speed(mobj_type, level.fastparm || level.skill == 4);
+    let fast_monsters = !level.compat.contains(CompatFlags::BOOM_BASE)
+        && (level.fastparm || level.skill == 4);
+    let speed_raw = level.tables.mobj_speed(mobj_type, fast_monsters);
     let speed = Fixed(speed_raw);
     level.things[idx].angle = an;
     level.things[idx].momx = speed.mul(fine_cosine(an));
@@ -1647,7 +1827,7 @@ pub fn a_bfgspray(level: &mut Level, body: &mut PlayerBody, idx: usize, rng: &mu
 
         let mut damage = 0i32;
         for _ in 0..15 {
-            damage += (rng.p_random() as i32 & 7) + 1;
+            damage += (level.p_random(rng, PrClass::PrBfg) as i32 & 7) + 1;
         }
         crate::inter::damage_mobj(
             level,

@@ -295,7 +295,7 @@ impl StatusBar {
 
         if self.priority < 5 {
             // invulnerability / god mode (`doom_og/st_stuff.c:897-909`)
-            if (body.cheats & doom_sim::cheats::CF_GODMODE) != 0 || body.invulnerability_tics > 0 {
+            if (body.cheats & doom_sim::cheats::CF_GODMODE) != 0 || body.invulnerability_tics != 0 {
                 self.priority = 4;
                 self.face_index = ST_GODFACE;
                 self.face_count = 1;

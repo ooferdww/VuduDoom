@@ -9,6 +9,10 @@ use std::fmt;
 
 use doom_wad::stack::WadStack;
 
+use crate::boom::{
+    BoomOptions, BoomRng, BoomSecActor, BoomSecNode, BoomState, BoomTouching, FrictionThinker,
+    PusherThinker, PusherType, ScrollThinker, ScrollType,
+};
 use crate::compat::CompatFlags;
 use crate::demo::TicCmd;
 use crate::doors::{CrushMode, DoorThinker, DoorType};
@@ -28,7 +32,8 @@ use crate::savegame_tables::{
 };
 use crate::sound::SfxId;
 use crate::specials::{
-    CeilingThinker, CeilingType, FloorThinker, FloorType, PlatStatus, PlatThinker, PlatType,
+    CeilingThinker, CeilingType, ElevatorThinker, FloorThinker, FloorType, PlatStatus,
+    PlatThinker, PlatType,
 };
 use crate::switches::{Button, SwitchWhere, MAXBUTTONS};
 use crate::things::{
@@ -1872,10 +1877,20 @@ fn ceiling_type_to_wire(t: CeilingType) -> i32 {
         CeilingType::CrushAndRaise => 3,
         CeilingType::FastCrushAndRaise => 4,
         CeilingType::SilentCrushAndRaise => 5,
+        // Boom-only variants are rejected by `validate_singleplayer` until the
+        // Phase 9.5 Boom save section; values are distinct placeholders.
+        CeilingType::GenCeiling => 100,
+        CeilingType::GenCeilingChg => 101,
+        CeilingType::GenCeilingChg0 => 102,
+        CeilingType::GenCeilingChgT => 103,
+        CeilingType::GenCrusher => 104,
+        CeilingType::GenSilentCrusher => 105,
+        CeilingType::LowerToLowest => 106,
+        CeilingType::LowerToMaxFloor => 107,
     }
 }
 
-fn ceiling_type_from_wire(v: i32) -> SaveResult<CeilingType> {
+fn ceiling_type_from_wire(v: i32, allow_boom: bool) -> SaveResult<CeilingType> {
     Ok(match v {
         0 => CeilingType::LowerToFloor,
         1 => CeilingType::RaiseToHighest,
@@ -1883,6 +1898,23 @@ fn ceiling_type_from_wire(v: i32) -> SaveResult<CeilingType> {
         3 => CeilingType::CrushAndRaise,
         4 => CeilingType::FastCrushAndRaise,
         5 => CeilingType::SilentCrushAndRaise,
+        100..=107 if allow_boom => match v {
+            100 => CeilingType::GenCeiling,
+            101 => CeilingType::GenCeilingChg,
+            102 => CeilingType::GenCeilingChg0,
+            103 => CeilingType::GenCeilingChgT,
+            104 => CeilingType::GenCrusher,
+            105 => CeilingType::GenSilentCrusher,
+            106 => CeilingType::LowerToLowest,
+            107 => CeilingType::LowerToMaxFloor,
+            _ => unreachable!(),
+        },
+        100..=107 => {
+            return fail(
+                "special.ceiling.type",
+                "Boom generalized/extended ceilings require the Phase 9.5 Boom save section",
+            )
+        }
         _ => return fail("special.ceiling.type", format!("invalid ceiling type {}", v)),
     })
 }
@@ -1897,10 +1929,18 @@ fn door_type_to_wire(t: DoorType) -> i32 {
         DoorType::BlazeRaise => 5,
         DoorType::BlazeOpen => 6,
         DoorType::BlazeClose => 7,
+        DoorType::GenRaise => 100,
+        DoorType::GenBlazeRaise => 101,
+        DoorType::GenOpen => 102,
+        DoorType::GenBlazeOpen => 103,
+        DoorType::GenClose => 104,
+        DoorType::GenBlazeClose => 105,
+        DoorType::GenCdO => 106,
+        DoorType::GenBlazeCdO => 107,
     }
 }
 
-fn door_type_from_wire(v: i32) -> SaveResult<DoorType> {
+fn door_type_from_wire(v: i32, allow_boom: bool) -> SaveResult<DoorType> {
     Ok(match v {
         0 => DoorType::Normal,
         1 => DoorType::Close30ThenOpen,
@@ -1910,6 +1950,23 @@ fn door_type_from_wire(v: i32) -> SaveResult<DoorType> {
         5 => DoorType::BlazeRaise,
         6 => DoorType::BlazeOpen,
         7 => DoorType::BlazeClose,
+        100..=107 if allow_boom => match v {
+            100 => DoorType::GenRaise,
+            101 => DoorType::GenBlazeRaise,
+            102 => DoorType::GenOpen,
+            103 => DoorType::GenBlazeOpen,
+            104 => DoorType::GenClose,
+            105 => DoorType::GenBlazeClose,
+            106 => DoorType::GenCdO,
+            107 => DoorType::GenBlazeCdO,
+            _ => unreachable!(),
+        },
+        100..=107 => {
+            return fail(
+                "special.door.type",
+                "Boom generalized doors require the Phase 9.5 Boom save section",
+            )
+        }
         _ => return fail("special.door.type", format!("invalid door type {}", v)),
     })
 }
@@ -1930,10 +1987,19 @@ fn floor_type_to_wire(t: FloorType) -> i32 {
         FloorType::RaiseFloorTurbo => 10,
         FloorType::DonutRaise => 11,
         FloorType::RaiseFloor512 => 12,
+        FloorType::GenFloor => 100,
+        FloorType::GenFloorChg => 101,
+        FloorType::GenFloorChg0 => 102,
+        FloorType::GenFloorChgT => 103,
+        FloorType::GenBuildStair => 104,
+        FloorType::RaiseFloor32Turbo => 105,
+        FloorType::LowerFloor24 => 106,
+        FloorType::LowerFloor32Turbo => 107,
+        FloorType::LowerFloorToNearest => 108,
     }
 }
 
-fn floor_type_from_wire(v: i32) -> SaveResult<FloorType> {
+fn floor_type_from_wire(v: i32, allow_boom: bool) -> SaveResult<FloorType> {
     Ok(match v {
         0 => FloorType::LowerFloor,
         1 => FloorType::LowerFloorToLowest,
@@ -1948,6 +2014,24 @@ fn floor_type_from_wire(v: i32) -> SaveResult<FloorType> {
         10 => FloorType::RaiseFloorTurbo,
         11 => FloorType::DonutRaise,
         12 => FloorType::RaiseFloor512,
+        100..=108 if allow_boom => match v {
+            100 => FloorType::GenFloor,
+            101 => FloorType::GenFloorChg,
+            102 => FloorType::GenFloorChg0,
+            103 => FloorType::GenFloorChgT,
+            104 => FloorType::GenBuildStair,
+            105 => FloorType::RaiseFloor32Turbo,
+            106 => FloorType::LowerFloor24,
+            107 => FloorType::LowerFloor32Turbo,
+            108 => FloorType::LowerFloorToNearest,
+            _ => unreachable!(),
+        },
+        100..=108 => {
+            return fail(
+                "special.floor.type",
+                "Boom generalized/extended floors require the Phase 9.5 Boom save section",
+            )
+        }
         _ => return fail("special.floor.type", format!("invalid floor type {}", v)),
     })
 }
@@ -1994,16 +2078,31 @@ fn plat_type_to_wire(t: PlatType) -> i32 {
         PlatType::RaiseAndChange => 2,
         PlatType::RaiseToNearestAndChange => 3,
         PlatType::BlazeDWUS => 4,
+        PlatType::GenLift => 100,
+        PlatType::GenPerpetual => 101,
+        PlatType::ToggleUpDn => 102,
     }
 }
 
-fn plat_type_from_wire(v: i32) -> SaveResult<PlatType> {
+fn plat_type_from_wire(v: i32, allow_boom: bool) -> SaveResult<PlatType> {
     Ok(match v {
         0 => PlatType::PerpetualRaise,
         1 => PlatType::DownWaitUpStay,
         2 => PlatType::RaiseAndChange,
         3 => PlatType::RaiseToNearestAndChange,
         4 => PlatType::BlazeDWUS,
+        100..=102 if allow_boom => match v {
+            100 => PlatType::GenLift,
+            101 => PlatType::GenPerpetual,
+            102 => PlatType::ToggleUpDn,
+            _ => unreachable!(),
+        },
+        100..=102 => {
+            return fail(
+                "special.plat.type",
+                "Boom generalized/toggle plats require the Phase 9.5 Boom save section",
+            )
+        }
         _ => return fail("special.plat.type", format!("invalid plat type {}", v)),
     })
 }
@@ -2216,6 +2315,7 @@ fn read_special(
     class: u8,
     sectors_len: usize,
     wad: &VanillaWadTables,
+    allow_boom: bool,
 ) -> SaveResult<VanillaSpecialRecord> {
     let sector_index = |v: i32, ctx: &'static str| -> SaveResult<usize> {
         if v < 0 || v as usize >= sectors_len {
@@ -2227,7 +2327,7 @@ fn read_special(
         TC_CEILING => {
             let start = r.pos();
             let _thinker = r.read_bytes(12, "special.ceiling.thinker")?;
-            let ceiling_type = ceiling_type_from_wire(r.read_i32("special.ceiling.type")?)?;
+            let ceiling_type = ceiling_type_from_wire(r.read_i32("special.ceiling.type")?, allow_boom)?;
             let sector = sector_index(r.read_i32("special.ceiling.sector")?, "special.ceiling.sector")?;
             let bottom_height = Fixed(r.read_i32("special.ceiling.bottomheight")?);
             let top_height = Fixed(r.read_i32("special.ceiling.topheight")?);
@@ -2245,9 +2345,13 @@ fn read_special(
                 bottom_height,
                 top_height,
                 speed,
+                old_speed: speed,
                 crush,
                 direction,
                 old_direction,
+                new_special: 0,
+                new_oldspecial: 0,
+                texture: [0; 8],
                 tag,
                 active: true,
             }))
@@ -2255,7 +2359,7 @@ fn read_special(
         TC_DOOR => {
             let start = r.pos();
             let _thinker = r.read_bytes(12, "special.door.thinker")?;
-            let door_type = door_type_from_wire(r.read_i32("special.door.type")?)?;
+            let door_type = door_type_from_wire(r.read_i32("special.door.type")?, allow_boom)?;
             let sector = sector_index(r.read_i32("special.door.sector")?, "special.door.sector")?;
             let top_height = Fixed(r.read_i32("special.door.topheight")?);
             let speed = Fixed(r.read_i32("special.door.speed")?);
@@ -2274,12 +2378,13 @@ fn read_special(
                 top_wait,
                 top_countdown,
                 active: true,
+                line: None,
             }))
         }
         TC_FLOOR => {
             let start = r.pos();
             let _thinker = r.read_bytes(12, "special.floor.thinker")?;
-            let floor_type = floor_type_from_wire(r.read_i32("special.floor.type")?)?;
+            let floor_type = floor_type_from_wire(r.read_i32("special.floor.type")?, allow_boom)?;
             let crush = crush_from_wire(r.read_i32("special.floor.crush")?);
             let sector = sector_index(r.read_i32("special.floor.sector")?, "special.floor.sector")?;
             let direction = r.read_i32("special.floor.direction")?;
@@ -2312,6 +2417,7 @@ fn read_special(
                 speed,
                 dest_height,
                 new_special,
+                new_oldspecial: 0,
                 texture,
                 active: true,
             }))
@@ -2332,7 +2438,7 @@ fn read_special(
             )?;
             let crush = r.read_i32("special.plat.crush")? != 0;
             let tag = read_i16_checked(r.read_i32("special.plat.tag")?, "special.plat.tag")?;
-            let plat_type = plat_type_from_wire(r.read_i32("special.plat.type")?)?;
+            let plat_type = plat_type_from_wire(r.read_i32("special.plat.type")?, allow_boom)?;
             if r.pos() - start != 56 {
                 return fail("special.plat", "internal size mismatch");
             }
@@ -2430,6 +2536,61 @@ pub struct VanillaSave {
     pub specials: Vec<VanillaSpecialRecord>,
 }
 
+fn is_generalized_floor_type(t: FloorType) -> bool {
+    matches!(
+        t,
+        FloorType::GenFloor
+            | FloorType::GenFloorChg
+            | FloorType::GenFloorChg0
+            | FloorType::GenFloorChgT
+            | FloorType::GenBuildStair
+    )
+}
+
+fn is_boom_extended_floor_type(t: FloorType) -> bool {
+    matches!(
+        t,
+        FloorType::RaiseFloor32Turbo
+            | FloorType::LowerFloor24
+            | FloorType::LowerFloor32Turbo
+            | FloorType::LowerFloorToNearest
+    )
+}
+
+fn is_generalized_plat_type(t: PlatType) -> bool {
+    matches!(t, PlatType::GenLift | PlatType::GenPerpetual)
+}
+
+fn is_generalized_ceiling_type(t: CeilingType) -> bool {
+    matches!(
+        t,
+        CeilingType::GenCeiling
+            | CeilingType::GenCeilingChg
+            | CeilingType::GenCeilingChg0
+            | CeilingType::GenCeilingChgT
+            | CeilingType::GenCrusher
+            | CeilingType::GenSilentCrusher
+    )
+}
+
+fn is_boom_extended_ceiling_type(t: CeilingType) -> bool {
+    matches!(t, CeilingType::LowerToLowest | CeilingType::LowerToMaxFloor)
+}
+
+fn is_generalized_door_type(t: DoorType) -> bool {
+    matches!(
+        t,
+        DoorType::GenRaise
+            | DoorType::GenBlazeRaise
+            | DoorType::GenOpen
+            | DoorType::GenBlazeOpen
+            | DoorType::GenClose
+            | DoorType::GenBlazeClose
+            | DoorType::GenCdO
+            | DoorType::GenBlazeCdO
+    )
+}
+
 fn validate_singleplayer(level: &Level, body: &PlayerBody) -> SaveResult<()> {
     if level.netgame || level.deathmatch != 0 {
         return fail("save", "single-player only (netgame/deathmatch unsupported)");
@@ -2442,6 +2603,49 @@ fn validate_singleplayer(level: &Level, body: &PlayerBody) -> SaveResult<()> {
     }
     if level.pbodies.iter().any(|p| p.is_some()) || level.player_mobj.iter().any(|p| p.is_some()) {
         return fail("save", "multiplayer player bodies/mirrors are unsupported");
+    }
+    if level.compat.contains(CompatFlags::BOOM_BASE) {
+        return Ok(());
+    }
+    // Boom generalized movers and stair-build locks are not part of the legacy
+    // native SPECIALS/native-extension layout; reject on non-Boom bases rather
+    // than lose Boom-only transfer/release state (the BOOM section covers cl9).
+    if level.floors.iter().any(|f| is_generalized_floor_type(f.floor_type))
+        || level.plats.iter().any(|p| is_generalized_plat_type(p.plat_type))
+        || level
+            .ceilings
+            .iter()
+            .any(|c| is_generalized_ceiling_type(c.ceiling_type))
+        || level.doors.iter().any(|d| is_generalized_door_type(d.door_type))
+    {
+        return fail(
+            "save.boom.generalized",
+            "Boom generalized movers require the Phase 9.5 Boom save section",
+        );
+    }
+    if level.floors.iter().any(|f| is_boom_extended_floor_type(f.floor_type))
+        || level.plats.iter().any(|p| p.plat_type == PlatType::ToggleUpDn)
+        || level
+            .ceilings
+            .iter()
+            .any(|c| is_boom_extended_ceiling_type(c.ceiling_type))
+    {
+        return fail(
+            "save.boom.extended",
+            "Boom extended movers require the Phase 9.5 Boom save section",
+        );
+    }
+    if level.elevators.iter().any(|e| e.active) {
+        return fail(
+            "save.boom.elevator",
+            "Boom elevators require the Phase 9.5 Boom save section",
+        );
+    }
+    if level.sectors.iter().any(|s| s.stairlock != 0) {
+        return fail(
+            "save.boom.stairlock",
+            "Boom generalized stair buildings require the Phase 9.5 Boom save section",
+        );
     }
     Ok(())
 }
@@ -2526,6 +2730,20 @@ fn encode_vanilla_core_inner(
                 return fail(
                     "save.thinker_order",
                     "stale ThinkerRef::Missile present; legacy missile thinkers are unsupported",
+                );
+            }
+            if !level.compat.contains(CompatFlags::BOOM_BASE)
+                && matches!(
+                    t,
+                    ThinkerRef::Friction(_)
+                        | ThinkerRef::Scroll(_)
+                        | ThinkerRef::Pusher(_)
+                        | ThinkerRef::Elevator(_)
+                )
+            {
+                return fail(
+                    "save.thinker_order",
+                    "Boom thinkers require the Phase 9.5 Boom save section",
                 );
             }
         }
@@ -2904,7 +3122,8 @@ fn decode_vanilla_core_prefix(
             break;
         }
         r.align4("special.align")?;
-        let rec = read_special(&mut r, class, base.sectors.len(), wad)?;
+        let allow_boom = base.compat.contains(CompatFlags::BOOM_BASE);
+        let rec = read_special(&mut r, class, base.sectors.len(), wad, allow_boom)?;
         let owner_sector = match &rec {
             VanillaSpecialRecord::Ceiling(c) => Some(c.sector),
             VanillaSpecialRecord::Door(d) => Some(d.sector),
@@ -2955,6 +3174,17 @@ fn decode_vanilla_core_prefix(
 fn clear_level_for_load(level: &mut Level, header: &VanillaHeader, rng: &mut DoomRng) {
     for sec in &mut level.sectors {
         sec.has_special_data = false;
+        sec.oldspecial = 0;
+        sec.stairlock = 0;
+        sec.prev_sec = -1;
+        sec.next_sec = -1;
+        sec.heightsec = None;
+        sec.floor_xoffs = Fixed::ZERO;
+        sec.floor_yoffs = Fixed::ZERO;
+        sec.ceiling_xoffs = Fixed::ZERO;
+        sec.ceiling_yoffs = Fixed::ZERO;
+        sec.floorlightsec = None;
+        sec.ceilinglightsec = None;
         sec.soundtarget = None;
         sec.soundtraversed = 0;
         sec.validcount = 0;
@@ -2977,6 +3207,11 @@ fn clear_level_for_load(level: &mut Level, header: &VanillaHeader, rng: &mut Doo
     level.plats.clear();
     level.ceilings.clear();
     level.lights.clear();
+    level.elevators.clear();
+    level.friction_thinkers.clear();
+    level.scrollers.clear();
+    level.pushers.clear();
+    level.boom_touch = crate::boom::BoomTouching::new(level.sectors.len());
     level.buttons.clear();
     level.missiles.clear();
     level.puffs.clear();
@@ -3311,7 +3546,7 @@ pub fn apply_vanilla_staging(
     // Rebuild mobjs in file order; head insertion reproduces LIFO links.
     for (i, rec) in save.mobjs.iter().enumerate() {
         if i == canonical_idx {
-            level.set_player_block_position(new_body.x, new_body.y);
+            level.player_link(&new_body);
             level.thinker_order.push(ThinkerRef::Player(0));
             continue;
         }
@@ -3355,12 +3590,15 @@ pub fn apply_vanilla_staging(
             height: rec.height,
             flags: rec.flags,
             health: rec.health,
+            friction: crate::boom::ORIG_FRICTION,
+            movefactor: crate::boom::ORIG_FRICTION_FACTOR,
             movedir: rec.movedir,
             movecount: rec.movecount,
             reactiontime: rec.reactiontime,
             threshold: rec.threshold,
             lastlook: rec.lastlook,
             target: None,
+            lastenemy: None,
             tracer: None,
             bprev: None,
             bnext: None,
@@ -3455,6 +3693,9 @@ pub const NATIVE_VERSION: u16 = 2;
 /// Legacy native extension version (no DeH identity in `SESS`). Accepted on
 /// decode; the absent DeH identity is interpreted as vanilla (`false`, `0`).
 pub const NATIVE_VERSION_V1: u16 = 1;
+/// Boom (cl9) native extension version: the 9 Vanilla sections plus a `BOOM`
+/// section carrying Boom-only state. Only valid on a `BOOM_BASE` level.
+pub const NATIVE_VERSION_BOOM: u16 = 3;
 pub const NATIVE_HEADER_SIZE: usize = 20;
 pub const NATIVE_FLAGS_NONE: u16 = 0;
 
@@ -3467,8 +3708,10 @@ pub const NATIVE_TAG_SPECIALS: [u8; 4] = *b"SPEC";
 pub const NATIVE_TAG_BUTTONS: [u8; 4] = *b"BTTN";
 pub const NATIVE_TAG_QUEUES: [u8; 4] = *b"QUEU";
 pub const NATIVE_TAG_HYBRIDS: [u8; 4] = *b"HYBR";
+pub const NATIVE_TAG_BOOM: [u8; 4] = *b"BOOM";
 
 const NATIVE_SECTION_COUNT: usize = 9;
+const NATIVE_BOOM_SECTION_COUNT: usize = 10;
 
 fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
@@ -4086,6 +4329,21 @@ pub struct NativeSector {
     pub soundtraversed: i32,
     pub soundtarget: Option<TargetRef>,
     pub thinglist: Option<usize>,
+    // Boom extras (BOOM section only; defaults on Vanilla v1/v2 saves).
+    pub oldspecial: i16,
+    pub stairlock: i32,
+    pub prev_sec: i32,
+    pub next_sec: i32,
+    pub heightsec: Option<usize>,
+    pub floor_xoffs: Fixed,
+    pub floor_yoffs: Fixed,
+    pub ceiling_xoffs: Fixed,
+    pub ceiling_yoffs: Fixed,
+    pub floorlightsec: Option<usize>,
+    pub ceilinglightsec: Option<usize>,
+    pub bottommap: i32,
+    pub midmap: i32,
+    pub topmap: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4095,6 +4353,7 @@ pub struct NativeSide {
     pub top_tex: [u8; 8],
     pub bottom_tex: [u8; 8],
     pub mid_tex: [u8; 8],
+    pub special: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4108,6 +4367,19 @@ pub struct NativeLine {
     pub back_top_tex: [u8; 8],
     pub back_mid_tex: [u8; 8],
     pub back_bot_tex: [u8; 8],
+    pub tranlump: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeBoom {
+    pub state: BoomState,
+    pub onground: bool,
+    pub frag_limit: Option<i32>,
+    pub elevators: Vec<ElevatorThinker>,
+    pub friction_thinkers: Vec<FrictionThinker>,
+    pub scrollers: Vec<ScrollThinker>,
+    pub pushers: Vec<PusherThinker>,
+    pub touch: BoomTouching,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4142,6 +4414,7 @@ pub struct NativeExtension {
     pub missiles: Vec<Missile>,
     pub puffs: Vec<Puff>,
     pub teleport_fogs: Vec<TeleportFog>,
+    pub boom: Option<NativeBoom>,
 }
 
 #[derive(Debug, Clone)]
@@ -4322,8 +4595,59 @@ fn build_native_extension(
     didsecret: bool,
 ) -> SaveResult<NativeExtension> {
     validate_singleplayer(level, body)?;
+    let boom_base = level.compat.contains(CompatFlags::BOOM_BASE);
     let mut sectors = Vec::with_capacity(level.sectors.len());
     for sec in &level.sectors {
+        let (
+            oldspecial,
+            stairlock,
+            prev_sec,
+            next_sec,
+            heightsec,
+            floor_xoffs,
+            floor_yoffs,
+            ceiling_xoffs,
+            ceiling_yoffs,
+            floorlightsec,
+            ceilinglightsec,
+            bottommap,
+            midmap,
+            topmap,
+        ) = if boom_base {
+            (
+                sec.oldspecial,
+                sec.stairlock,
+                sec.prev_sec,
+                sec.next_sec,
+                sec.heightsec,
+                sec.floor_xoffs,
+                sec.floor_yoffs,
+                sec.ceiling_xoffs,
+                sec.ceiling_yoffs,
+                sec.floorlightsec,
+                sec.ceilinglightsec,
+                sec.bottommap,
+                sec.midmap,
+                sec.topmap,
+            )
+        } else {
+            (
+                0,
+                0,
+                -1,
+                -1,
+                None,
+                Fixed::ZERO,
+                Fixed::ZERO,
+                Fixed::ZERO,
+                Fixed::ZERO,
+                None,
+                None,
+                0,
+                0,
+                0,
+            )
+        };
         sectors.push(NativeSector {
             floor_height: sec.floor_height,
             ceiling_height: sec.ceiling_height,
@@ -4337,6 +4661,20 @@ fn build_native_extension(
             soundtraversed: sec.soundtraversed,
             soundtarget: sec.soundtarget,
             thinglist: sec.thinglist,
+            oldspecial,
+            stairlock,
+            prev_sec,
+            next_sec,
+            heightsec,
+            floor_xoffs,
+            floor_yoffs,
+            ceiling_xoffs,
+            ceiling_yoffs,
+            floorlightsec,
+            ceilinglightsec,
+            bottommap,
+            midmap,
+            topmap,
         });
     }
     let mut sides = Vec::with_capacity(level.sides.len());
@@ -4347,6 +4685,7 @@ fn build_native_extension(
             top_tex: side.top_tex,
             bottom_tex: side.bottom_tex,
             mid_tex: side.mid_tex,
+            special: if boom_base { side.special } else { 0 },
         });
     }
     let mut lines = Vec::with_capacity(level.lines.len());
@@ -4361,6 +4700,7 @@ fn build_native_extension(
             back_top_tex: line.back_top_tex,
             back_mid_tex: line.back_mid_tex,
             back_bot_tex: line.back_bot_tex,
+            tranlump: if boom_base { line.tranlump } else { -1 },
         });
     }
     let mut mirror_mobj = [None; MAXPLAYERS];
@@ -4399,6 +4739,20 @@ fn build_native_extension(
         deh_active: level.tables.deh_active,
         deh_fingerprint: level.tables.deh_fingerprint,
     };
+    let boom = if boom_base {
+        Some(NativeBoom {
+            state: level.boom,
+            onground: level.boom_onground,
+            frag_limit: level.boom_level_frag_limit,
+            elevators: level.elevators.clone(),
+            friction_thinkers: level.friction_thinkers.clone(),
+            scrollers: level.scrollers.clone(),
+            pushers: level.pushers.clone(),
+            touch: level.boom_touch.clone(),
+        })
+    } else {
+        None
+    };
     Ok(NativeExtension {
         session,
         sectors,
@@ -4430,6 +4784,7 @@ fn build_native_extension(
         missiles: level.missiles.clone(),
         puffs: level.puffs.clone(),
         teleport_fogs: level.teleport_fogs.clone(),
+        boom,
     })
 }
 
@@ -4617,7 +4972,7 @@ fn write_player_section(w: &mut Writer, p: &PlayerBody) -> SaveResult<()> {
     Ok(())
 }
 
-fn write_thinkers_section(w: &mut Writer, order: &[ThinkerRef]) -> SaveResult<()> {
+fn write_thinkers_section(w: &mut Writer, order: &[ThinkerRef], allow_boom: bool) -> SaveResult<()> {
     w.write_u32(checked_usize_to_u32(order.len(), "thinkers.count")?)?;
     for &t in order {
         let (tag, idx) = match t {
@@ -4629,6 +4984,19 @@ fn write_thinkers_section(w: &mut Writer, order: &[ThinkerRef]) -> SaveResult<()
             ThinkerRef::Ceiling(i) => (5, i),
             ThinkerRef::Light(i) => (6, i),
             ThinkerRef::Missile(i) => (7, i),
+            ThinkerRef::Friction(i) if allow_boom => (8, i),
+            ThinkerRef::Scroll(i) if allow_boom => (9, i),
+            ThinkerRef::Pusher(i) if allow_boom => (10, i),
+            ThinkerRef::Elevator(i) if allow_boom => (11, i),
+            ThinkerRef::Friction(_)
+            | ThinkerRef::Scroll(_)
+            | ThinkerRef::Pusher(_)
+            | ThinkerRef::Elevator(_) => {
+                return fail(
+                    "thinkers.tag",
+                    "Boom thinkers require the Phase 9.5 Boom save section",
+                );
+            }
         };
         w.write_u8(tag)?;
         w.write_u32(checked_usize_to_u32(idx, "thinker.index")?)?;
@@ -4872,6 +5240,230 @@ fn write_hybrids_section(w: &mut Writer, ext: &NativeExtension) -> SaveResult<()
     Ok(())
 }
 
+fn scroll_type_to_wire(t: ScrollType) -> u8 {
+    match t {
+        ScrollType::Side => 0,
+        ScrollType::Floor => 1,
+        ScrollType::Ceiling => 2,
+        ScrollType::Carry => 3,
+        ScrollType::CarryCeiling => 4,
+    }
+}
+
+fn scroll_type_from_wire(v: u8, context: &'static str) -> SaveResult<ScrollType> {
+    Ok(match v {
+        0 => ScrollType::Side,
+        1 => ScrollType::Floor,
+        2 => ScrollType::Ceiling,
+        3 => ScrollType::Carry,
+        4 => ScrollType::CarryCeiling,
+        _ => return fail(context, format!("unknown scroll type {}", v)),
+    })
+}
+
+fn pusher_type_to_wire(t: PusherType) -> u8 {
+    match t {
+        PusherType::Push => 0,
+        PusherType::Pull => 1,
+        PusherType::Wind => 2,
+        PusherType::Current => 3,
+    }
+}
+
+fn pusher_type_from_wire(v: u8, context: &'static str) -> SaveResult<PusherType> {
+    Ok(match v {
+        0 => PusherType::Push,
+        1 => PusherType::Pull,
+        2 => PusherType::Wind,
+        3 => PusherType::Current,
+        _ => return fail(context, format!("unknown pusher type {}", v)),
+    })
+}
+
+fn serialize_boom_actor(w: &mut Writer, actor: BoomSecActor) -> SaveResult<()> {
+    match actor {
+        BoomSecActor::Mobj(idx) => {
+            w.write_u8(0)?;
+            w.write_u32(checked_usize_to_u32(idx, "boom.touch.actor")?)
+        }
+        BoomSecActor::Player(pi) => {
+            w.write_u8(1)?;
+            w.write_u32(checked_usize_to_u32(pi, "boom.touch.actor")?)
+        }
+    }
+}
+
+fn read_boom_actor(r: &mut Reader<'_>, context: &'static str) -> SaveResult<BoomSecActor> {
+    let tag = r.read_u8(context)?;
+    let idx = r.read_u32(context)? as usize;
+    match tag {
+        0 => Ok(BoomSecActor::Mobj(idx)),
+        1 => Ok(BoomSecActor::Player(idx)),
+        other => fail(context, format!("unknown boom touch actor tag {}", other)),
+    }
+}
+
+fn write_boom_section(w: &mut Writer, ext: &NativeExtension) -> SaveResult<()> {
+    let boom = ext
+        .boom
+        .as_ref()
+        .ok_or_else(|| SaveError::new("boom.section", "missing NativeBoom"))?;
+    let st = &boom.state;
+    for &seed in &st.rng.seeds {
+        w.write_u32(seed)?;
+    }
+    w.write_i32(st.rng.rndindex)?;
+    w.write_i32(st.rng.prndindex)?;
+    write_bool(w, st.compatibility)?;
+    w.write_bytes(&st.options.encode())?;
+    w.write_i32(st.levelstarttic)?;
+    write_bool(w, st.general_translucency)?;
+    write_bool(w, st.pitched_sounds)?;
+    write_bool(w, st.autodetect_hom)?;
+    w.write_i32(st.idmusnum)?;
+    w.write_i32(st.max_player_corpse)?;
+    write_bool(w, st.is_shareware)?;
+    write_bool(w, boom.onground)?;
+    match boom.frag_limit {
+        None => {
+            write_bool(w, false)?;
+            w.write_i32(0)?;
+        }
+        Some(v) => {
+            write_bool(w, true)?;
+            w.write_i32(v)?;
+        }
+    }
+
+    w.write_u32(checked_usize_to_u32(ext.sectors.len(), "boom.sectors")?)?;
+    for sec in &ext.sectors {
+        w.write_i16(sec.oldspecial)?;
+        w.write_i32(sec.stairlock)?;
+        w.write_i32(sec.prev_sec)?;
+        w.write_i32(sec.next_sec)?;
+        serialize_opt_index_u32(w, sec.heightsec, "boom.sector.heightsec")?;
+        w.write_i32(sec.floor_xoffs.0)?;
+        w.write_i32(sec.floor_yoffs.0)?;
+        w.write_i32(sec.ceiling_xoffs.0)?;
+        w.write_i32(sec.ceiling_yoffs.0)?;
+        serialize_opt_index_u32(w, sec.floorlightsec, "boom.sector.floorlightsec")?;
+        serialize_opt_index_u32(w, sec.ceilinglightsec, "boom.sector.ceilinglightsec")?;
+        w.write_i32(sec.bottommap)?;
+        w.write_i32(sec.midmap)?;
+        w.write_i32(sec.topmap)?;
+    }
+    w.write_u32(checked_usize_to_u32(ext.sides.len(), "boom.sides")?)?;
+    for side in &ext.sides {
+        w.write_i32(side.special)?;
+    }
+    w.write_u32(checked_usize_to_u32(ext.lines.len(), "boom.lines")?)?;
+    for line in &ext.lines {
+        w.write_i32(line.tranlump)?;
+    }
+    w.write_u32(checked_usize_to_u32(ext.doors.len(), "boom.doors")?)?;
+    for door in &ext.doors {
+        serialize_opt_index_u32(w, door.line, "boom.door.line")?;
+    }
+    w.write_u32(checked_usize_to_u32(ext.mobjs.len(), "boom.mobjs")?)?;
+    for m in &ext.mobjs {
+        w.write_i32(m.friction.0)?;
+        w.write_i32(m.movefactor)?;
+        serialize_target_ref(w, m.lastenemy)?;
+    }
+    w.write_i32(ext.player.friction.0)?;
+    w.write_i32(ext.player.movefactor)?;
+    w.write_u32(state_to_index(ext.player.state))?;
+    w.write_i32(ext.player.tics)?;
+    w.write_u32(checked_usize_to_u32(ext.floors.len(), "boom.floors")?)?;
+    for f in &ext.floors {
+        w.write_i16(f.new_oldspecial)?;
+    }
+    w.write_u32(checked_usize_to_u32(ext.ceilings.len(), "boom.ceilings")?)?;
+    for c in &ext.ceilings {
+        w.write_i32(c.old_speed.0)?;
+        w.write_i16(c.new_special)?;
+        w.write_i16(c.new_oldspecial)?;
+        serialize_name8(w, &c.texture)?;
+    }
+    w.write_u32(checked_usize_to_u32(boom.elevators.len(), "boom.elevators")?)?;
+    for e in &boom.elevators {
+        w.write_u32(checked_usize_to_u32(e.sector, "boom.elevator.sector")?)?;
+        w.write_i32(e.direction)?;
+        w.write_i32(e.speed.0)?;
+        w.write_i32(e.floor_dest.0)?;
+        w.write_i32(e.ceiling_dest.0)?;
+        write_bool(w, e.active)?;
+    }
+    w.write_u32(checked_usize_to_u32(
+        boom.friction_thinkers.len(),
+        "boom.friction",
+    )?)?;
+    for f in &boom.friction_thinkers {
+        w.write_u32(checked_usize_to_u32(f.sector, "boom.friction.sector")?)?;
+        w.write_i32(f.friction.0)?;
+        w.write_i32(f.movefactor)?;
+    }
+    w.write_u32(checked_usize_to_u32(boom.scrollers.len(), "boom.scrollers")?)?;
+    for s in &boom.scrollers {
+        w.write_u8(scroll_type_to_wire(s.scroll_type))?;
+        w.write_i32(s.dx.0)?;
+        w.write_i32(s.dy.0)?;
+        w.write_u32(checked_usize_to_u32(s.affectee, "boom.scroll.affectee")?)?;
+        serialize_opt_index_u32(w, s.control, "boom.scroll.control")?;
+        w.write_i32(s.last_height.0)?;
+        w.write_i32(s.vdx.0)?;
+        w.write_i32(s.vdy.0)?;
+        write_bool(w, s.accel)?;
+    }
+    w.write_u32(checked_usize_to_u32(boom.pushers.len(), "boom.pushers")?)?;
+    for p in &boom.pushers {
+        w.write_u8(pusher_type_to_wire(p.pusher_type))?;
+        serialize_opt_index_u32(w, p.source, "boom.pusher.source")?;
+        w.write_i32(p.x_mag)?;
+        w.write_i32(p.y_mag)?;
+        w.write_i32(p.magnitude)?;
+        w.write_i32(p.radius)?;
+        w.write_i32(p.x.0)?;
+        w.write_i32(p.y.0)?;
+        w.write_u32(checked_usize_to_u32(p.sector, "boom.pusher.sector")?)?;
+    }
+
+    let touch = &boom.touch;
+    w.write_u32(checked_usize_to_u32(touch.nodes.len(), "boom.touch.nodes")?)?;
+    for n in &touch.nodes {
+        w.write_u32(checked_usize_to_u32(n.sector, "boom.touch.node.sector")?)?;
+        serialize_boom_actor(w, n.actor)?;
+        write_bool(w, n.present)?;
+        write_bool(w, n.visited)?;
+        serialize_opt_index_u32(w, n.tprev, "boom.touch.tprev")?;
+        serialize_opt_index_u32(w, n.tnext, "boom.touch.tnext")?;
+        serialize_opt_index_u32(w, n.sprev, "boom.touch.sprev")?;
+        serialize_opt_index_u32(w, n.snext, "boom.touch.snext")?;
+    }
+    w.write_u32(checked_usize_to_u32(touch.free.len(), "boom.touch.free")?)?;
+    for &idx in &touch.free {
+        w.write_u32(checked_usize_to_u32(idx, "boom.touch.free.index")?)?;
+    }
+    w.write_u32(checked_usize_to_u32(
+        touch.thing_heads.len(),
+        "boom.touch.thing_heads",
+    )?)?;
+    for &head in &touch.thing_heads {
+        serialize_opt_index_u32(w, head, "boom.touch.thing_head")?;
+    }
+    for &head in &touch.player_heads {
+        serialize_opt_index_u32(w, head, "boom.touch.player_head")?;
+    }
+    w.write_u32(checked_usize_to_u32(
+        touch.sector_heads.len(),
+        "boom.touch.sector_heads",
+    )?)?;
+    for &head in &touch.sector_heads {
+        serialize_opt_index_u32(w, head, "boom.touch.sector_head")?;
+    }
+    Ok(())
+}
+
 fn write_native_section(w: &mut Writer, tag: [u8; 4], payload: &[u8]) -> SaveResult<()> {
     w.write_bytes(&tag)?;
     w.write_u32(checked_usize_to_u32(payload.len(), "native.section")?)?;
@@ -4880,11 +5472,12 @@ fn write_native_section(w: &mut Writer, tag: [u8; 4], payload: &[u8]) -> SaveRes
 
 fn encode_native_extension(ext: &NativeExtension) -> SaveResult<Vec<u8>> {
     let mut body = Writer::new(MAX_NATIVE_SAVE_SIZE);
+    let allow_boom = ext.boom.is_some();
     for (tag, writer_fn) in [
         (NATIVE_TAG_SESSION, (|w: &mut Writer, e: &NativeExtension| write_session_section(w, &e.session)) as fn(&mut Writer, &NativeExtension) -> SaveResult<()>),
         (NATIVE_TAG_WORLD, write_world_section),
         (NATIVE_TAG_PLAYER, |w: &mut Writer, e: &NativeExtension| write_player_section(w, &e.player)),
-        (NATIVE_TAG_THINKERS, |w: &mut Writer, e: &NativeExtension| write_thinkers_section(w, &e.thinker_order)),
+        (NATIVE_TAG_THINKERS, |w: &mut Writer, e: &NativeExtension| write_thinkers_section(w, &e.thinker_order, e.boom.is_some())),
         (NATIVE_TAG_MOBJS, write_mobjs_section),
         (NATIVE_TAG_SPECIALS, write_specials_section),
         (NATIVE_TAG_BUTTONS, write_buttons_section),
@@ -4896,10 +5489,20 @@ fn encode_native_extension(ext: &NativeExtension) -> SaveResult<Vec<u8>> {
         let bytes = sec.into_bytes();
         write_native_section(&mut body, tag, &bytes)?;
     }
+    if allow_boom {
+        let mut sec = Writer::new(MAX_NATIVE_SAVE_SIZE);
+        write_boom_section(&mut sec, ext)?;
+        let bytes = sec.into_bytes();
+        write_native_section(&mut body, NATIVE_TAG_BOOM, &bytes)?;
+    }
     let payload = body.into_bytes();
     let mut out = Writer::new(MAX_NATIVE_SAVE_SIZE);
     out.write_bytes(&NATIVE_MAGIC)?;
-    out.write_u16(NATIVE_VERSION)?;
+    out.write_u16(if allow_boom {
+        NATIVE_VERSION_BOOM
+    } else {
+        NATIVE_VERSION
+    })?;
     out.write_u16(NATIVE_FLAGS_NONE)?;
     out.write_u32(checked_usize_to_u32(payload.len(), "native.payload")?)?;
     out.write_u32(crc32_ieee(&payload))?;
@@ -4943,7 +5546,7 @@ fn read_session_section(r: &mut Reader<'_>, version: u16) -> SaveResult<NativeSe
     for b in &mut has_pbody {
         *b = read_bool_u8(r, "session.has_pbody")?;
     }
-    let (deh_active, deh_fingerprint) = if version == NATIVE_VERSION {
+    let (deh_active, deh_fingerprint) = if version >= NATIVE_VERSION {
         (
             read_bool_u8(r, "session.deh_active")?,
             r.read_u64("session.deh_fingerprint")?,
@@ -5013,6 +5616,20 @@ fn read_world_section(r: &mut Reader<'_>) -> SaveResult<(Vec<NativeSector>, Vec<
             soundtraversed,
             soundtarget,
             thinglist,
+            oldspecial: 0,
+            stairlock: 0,
+            prev_sec: -1,
+            next_sec: -1,
+            heightsec: None,
+            floor_xoffs: Fixed::ZERO,
+            floor_yoffs: Fixed::ZERO,
+            ceiling_xoffs: Fixed::ZERO,
+            ceiling_yoffs: Fixed::ZERO,
+            floorlightsec: None,
+            ceilinglightsec: None,
+            bottommap: 0,
+            midmap: 0,
+            topmap: 0,
         });
     }
     let side_count = read_u32_count(r, 24, "world.side_count")?;
@@ -5024,6 +5641,7 @@ fn read_world_section(r: &mut Reader<'_>) -> SaveResult<(Vec<NativeSector>, Vec<
             top_tex: read_name8_ext(r, "world.side.top_tex")?,
             bottom_tex: read_name8_ext(r, "world.side.bottom_tex")?,
             mid_tex: read_name8_ext(r, "world.side.mid_tex")?,
+            special: 0,
         });
     }
     let line_count = read_u32_count(r, 48, "world.line_count")?;
@@ -5039,6 +5657,7 @@ fn read_world_section(r: &mut Reader<'_>) -> SaveResult<(Vec<NativeSector>, Vec<
             back_top_tex: read_name8_ext(r, "world.line.back_top")?,
             back_mid_tex: read_name8_ext(r, "world.line.back_mid")?,
             back_bot_tex: read_name8_ext(r, "world.line.back_bot")?,
+            tranlump: -1,
         });
     }
     Ok((sectors, sides, lines))
@@ -5242,7 +5861,7 @@ fn read_player_section(r: &mut Reader<'_>, tables: &GameTables) -> SaveResult<Pl
     Ok(body)
 }
 
-fn read_thinkers_section(r: &mut Reader<'_>) -> SaveResult<Vec<ThinkerRef>> {
+fn read_thinkers_section(r: &mut Reader<'_>, allow_boom: bool) -> SaveResult<Vec<ThinkerRef>> {
     let count = read_u32_count(r, 5, "thinkers.count")?;
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
@@ -5257,6 +5876,16 @@ fn read_thinkers_section(r: &mut Reader<'_>) -> SaveResult<Vec<ThinkerRef>> {
             5 => ThinkerRef::Ceiling(idx),
             6 => ThinkerRef::Light(idx),
             7 => ThinkerRef::Missile(idx),
+            8 if allow_boom => ThinkerRef::Friction(idx),
+            9 if allow_boom => ThinkerRef::Scroll(idx),
+            10 if allow_boom => ThinkerRef::Pusher(idx),
+            11 if allow_boom => ThinkerRef::Elevator(idx),
+            8..=11 => {
+                return fail(
+                    "thinkers.tag",
+                    "Boom thinkers require the Phase 9.5 Boom save section",
+                )
+            }
             _ => return fail("thinkers.tag", format!("unknown thinker tag {}", tag)),
         };
         out.push(t);
@@ -5343,12 +5972,15 @@ fn read_mobjs_section(r: &mut Reader<'_>) -> SaveResult<ParsedMobjs> {
             height,
             flags,
             health,
+            friction: crate::boom::ORIG_FRICTION,
+            movefactor: crate::boom::ORIG_FRICTION_FACTOR,
             movedir,
             movecount,
             reactiontime,
             threshold,
             lastlook,
             target,
+            lastenemy: None,
             tracer,
             bprev,
             bnext,
@@ -5387,19 +6019,20 @@ struct ParsedSpecials {
     lights: Vec<LightThinker>,
 }
 
-fn read_specials_section(r: &mut Reader<'_>) -> SaveResult<ParsedSpecials> {
+fn read_specials_section(r: &mut Reader<'_>, allow_boom: bool) -> SaveResult<ParsedSpecials> {
     let door_count = read_u32_count(r, 20, "specials.doors")?;
     let mut doors = Vec::with_capacity(door_count);
     for _ in 0..door_count {
         doors.push(DoorThinker {
             sector: r.read_u32("door.sector")? as usize,
-            door_type: door_type_from_wire(r.read_u32("door.type")? as i32)?,
+            door_type: door_type_from_wire(r.read_u32("door.type")? as i32, allow_boom)?,
             top_height: Fixed(r.read_i32("door.top_height")?),
             speed: Fixed(r.read_i32("door.speed")?),
             direction: r.read_i32("door.direction")?,
             top_wait: r.read_i32("door.top_wait")?,
             top_countdown: r.read_i32("door.top_countdown")?,
             active: read_bool_u8(r, "door.active")?,
+            line: None,
         });
     }
     let floor_count = read_u32_count(r, 20, "specials.floors")?;
@@ -5407,12 +6040,13 @@ fn read_specials_section(r: &mut Reader<'_>) -> SaveResult<ParsedSpecials> {
     for _ in 0..floor_count {
         floors.push(FloorThinker {
             sector: r.read_u32("floor.sector")? as usize,
-            floor_type: floor_type_from_wire(r.read_u32("floor.type")? as i32)?,
+            floor_type: floor_type_from_wire(r.read_u32("floor.type")? as i32, allow_boom)?,
             crush: crush_native_from_wire(r.read_u8("floor.crush")?, "floor.crush")?,
             direction: r.read_i32("floor.direction")?,
             speed: Fixed(r.read_i32("floor.speed")?),
             dest_height: Fixed(r.read_i32("floor.dest_height")?),
             new_special: r.read_i16("floor.new_special")?,
+            new_oldspecial: 0,
             texture: read_name8_ext(r, "floor.texture")?,
             active: read_bool_u8(r, "floor.active")?,
         });
@@ -5422,7 +6056,7 @@ fn read_specials_section(r: &mut Reader<'_>) -> SaveResult<ParsedSpecials> {
     for _ in 0..plat_count {
         plats.push(PlatThinker {
             sector: r.read_u32("plat.sector")? as usize,
-            plat_type: plat_type_from_wire(r.read_u32("plat.type")? as i32)?,
+            plat_type: plat_type_from_wire(r.read_u32("plat.type")? as i32, allow_boom)?,
             status: plat_status_from_wire(r.read_u32("plat.status")? as i32, "plat.status")?,
             old_status: plat_status_from_wire(r.read_u32("plat.old_status")? as i32, "plat.old_status")?,
             speed: Fixed(r.read_i32("plat.speed")?),
@@ -5438,15 +6072,27 @@ fn read_specials_section(r: &mut Reader<'_>) -> SaveResult<ParsedSpecials> {
     let ceiling_count = read_u32_count(r, 20, "specials.ceilings")?;
     let mut ceilings = Vec::with_capacity(ceiling_count);
     for _ in 0..ceiling_count {
+        let sector = r.read_u32("ceiling.sector")? as usize;
+        let ceiling_type = ceiling_type_from_wire(r.read_u32("ceiling.type")? as i32, allow_boom)?;
+        let bottom_height = Fixed(r.read_i32("ceiling.bottom_height")?);
+        let top_height = Fixed(r.read_i32("ceiling.top_height")?);
+        let speed = Fixed(r.read_i32("ceiling.speed")?);
+        let crush = read_bool_u8(r, "ceiling.crush")?;
+        let direction = r.read_i32("ceiling.direction")?;
+        let old_direction = r.read_i32("ceiling.old_direction")?;
         ceilings.push(CeilingThinker {
-            sector: r.read_u32("ceiling.sector")? as usize,
-            ceiling_type: ceiling_type_from_wire(r.read_u32("ceiling.type")? as i32)?,
-            bottom_height: Fixed(r.read_i32("ceiling.bottom_height")?),
-            top_height: Fixed(r.read_i32("ceiling.top_height")?),
-            speed: Fixed(r.read_i32("ceiling.speed")?),
-            crush: read_bool_u8(r, "ceiling.crush")?,
-            direction: r.read_i32("ceiling.direction")?,
-            old_direction: r.read_i32("ceiling.old_direction")?,
+            sector,
+            ceiling_type,
+            bottom_height,
+            top_height,
+            speed,
+            old_speed: speed,
+            crush,
+            direction,
+            old_direction,
+            new_special: 0,
+            new_oldspecial: 0,
+            texture: [0; 8],
             tag: r.read_i16("ceiling.tag")?,
             active: read_bool_u8(r, "ceiling.active")?,
         });
@@ -5687,6 +6333,236 @@ fn light_sector(l: &LightThinker) -> usize {
     }
 }
 
+fn validate_boom_touch(
+    touch: &BoomTouching,
+    n_sectors: usize,
+    n_mobjs: usize,
+) -> SaveResult<()> {
+    if touch.sector_heads.len() != n_sectors {
+        return fail(
+            "native.boom.touch.sector_heads",
+            format!(
+                "sector_heads length {} does not match sectors {}",
+                touch.sector_heads.len(),
+                n_sectors
+            ),
+        );
+    }
+    if touch.thing_heads.len() > n_mobjs {
+        return fail(
+            "native.boom.touch.thing_heads",
+            format!(
+                "thing_heads length {} exceeds mobjs {}",
+                touch.thing_heads.len(),
+                n_mobjs
+            ),
+        );
+    }
+    let n_nodes = touch.nodes.len();
+    let mut is_free = vec![false; n_nodes];
+    let mut free_seen = vec![false; n_nodes];
+    for &ni in &touch.free {
+        if ni >= n_nodes {
+            return fail(
+                "native.boom.touch.free",
+                format!("free node index {} out of range {}", ni, n_nodes),
+            );
+        }
+        if free_seen[ni] {
+            return fail(
+                "native.boom.touch.free",
+                format!("duplicate free node index {}", ni),
+            );
+        }
+        free_seen[ni] = true;
+        is_free[ni] = true;
+    }
+
+    let mut in_actor_list = vec![false; n_nodes];
+    let mut in_sector_list = vec![false; n_nodes];
+
+    let check_node_common = |ni: usize, want_actor: Option<BoomSecActor>| -> SaveResult<()> {
+        if ni >= n_nodes {
+            return fail(
+                "native.boom.touch.nodes",
+                format!("node index {} out of range {}", ni, n_nodes),
+            );
+        }
+        let node = &touch.nodes[ni];
+        if node.sector >= n_sectors {
+            return fail(
+                "native.boom.touch.nodes",
+                format!(
+                    "node {} sector {} out of range {}",
+                    ni, node.sector, n_sectors
+                ),
+            );
+        }
+        match node.actor {
+            BoomSecActor::Mobj(idx) => {
+                if idx >= n_mobjs {
+                    return fail(
+                        "native.boom.touch.nodes",
+                        format!("node {} mobj actor {} out of range {}", ni, idx, n_mobjs),
+                    );
+                }
+            }
+            BoomSecActor::Player(pi) => {
+                if pi != 0 {
+                    return fail(
+                        "native.boom.touch.nodes",
+                        format!("node {} unsupported player actor {}", ni, pi),
+                    );
+                }
+            }
+        }
+        if let Some(want) = want_actor {
+            if node.actor != want {
+                return fail(
+                    "native.boom.touch.nodes",
+                    format!("node {} actor does not match its actor list head", ni),
+                );
+            }
+        }
+        Ok(())
+    };
+
+    // Walk every actor thread (thing_heads + player_heads).
+    let mut walk_actor = |actor: BoomSecActor, head: Option<usize>| -> SaveResult<()> {
+        let mut prev: Option<usize> = None;
+        let mut cur = head;
+        let mut steps = 0usize;
+        while let Some(ni) = cur {
+            check_node_common(ni, Some(actor))?;
+            if is_free[ni] {
+                return fail(
+                    "native.boom.touch.nodes",
+                    format!("free node {} is linked in actor list", ni),
+                );
+            }
+            if in_actor_list[ni] {
+                return fail(
+                    "native.boom.touch.nodes",
+                    format!("node {} appears more than once in actor lists", ni),
+                );
+            }
+            let node = &touch.nodes[ni];
+            if node.tprev != prev {
+                return fail(
+                    "native.boom.touch.nodes",
+                    format!("node {} tprev mismatch", ni),
+                );
+            }
+            in_actor_list[ni] = true;
+            prev = Some(ni);
+            cur = node.tnext;
+            steps += 1;
+            if steps > n_nodes {
+                return fail(
+                    "native.boom.touch.nodes",
+                    "cycle in boom touch actor list",
+                );
+            }
+        }
+        Ok(())
+    };
+    for (idx, &head) in touch.thing_heads.iter().enumerate() {
+        if let Some(ni) = head {
+            if ni >= n_nodes {
+                return fail(
+                    "native.boom.touch.thing_heads",
+                    format!("thing head {} node {} out of range", idx, ni),
+                );
+            }
+            walk_actor(BoomSecActor::Mobj(idx), Some(ni))?;
+        }
+    }
+    for (pi, &head) in touch.player_heads.iter().enumerate() {
+        if pi != 0 && head.is_some() {
+            return fail(
+                "native.boom.touch.player_heads",
+                format!("unsupported player {} touch head", pi),
+            );
+        }
+        if let Some(ni) = head {
+            if ni >= n_nodes {
+                return fail(
+                    "native.boom.touch.player_heads",
+                    format!("player head {} node {} out of range", pi, ni),
+                );
+            }
+            walk_actor(BoomSecActor::Player(pi), Some(ni))?;
+        }
+    }
+    for (sec, &head) in touch.sector_heads.iter().enumerate() {
+        let mut prev: Option<usize> = None;
+        let mut cur = head;
+        let mut steps = 0usize;
+        while let Some(ni) = cur {
+            if ni >= n_nodes {
+                return fail(
+                    "native.boom.touch.sector_heads",
+                    format!("sector {} head node {} out of range", sec, ni),
+                );
+            }
+            if is_free[ni] {
+                return fail(
+                    "native.boom.touch.nodes",
+                    format!("free node {} is linked in sector list", ni),
+                );
+            }
+            if in_sector_list[ni] {
+                return fail(
+                    "native.boom.touch.nodes",
+                    format!("node {} appears more than once in sector lists", ni),
+                );
+            }
+            let node = &touch.nodes[ni];
+            if node.sector != sec {
+                return fail(
+                    "native.boom.touch.nodes",
+                    format!(
+                        "node {} sector {} linked in sector {} list",
+                        ni, node.sector, sec
+                    ),
+                );
+            }
+            if node.sprev != prev {
+                return fail(
+                    "native.boom.touch.nodes",
+                    format!("node {} sprev mismatch", ni),
+                );
+            }
+            in_sector_list[ni] = true;
+            prev = Some(ni);
+            cur = node.snext;
+            steps += 1;
+            if steps > n_nodes {
+                return fail(
+                    "native.boom.touch.nodes",
+                    "cycle in boom touch sector list",
+                );
+            }
+        }
+    }
+    for ni in 0..n_nodes {
+        if is_free[ni] {
+            if in_actor_list[ni] || in_sector_list[ni] {
+                return fail(
+                    "native.boom.touch.nodes",
+                    format!("free node {} is still linked", ni),
+                );
+            }
+        } else if !in_actor_list[ni] || !in_sector_list[ni] {
+            return fail(
+                "native.boom.touch.nodes",
+                format!("allocated node {} is not linked on both threads", ni),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Validate a native extension structurally before encoding or applying it.
 /// `base` is either the live level (encode) or the freshly loaded base map
 /// (decode/apply); immutable map geometry is cross-checked by fingerprint.
@@ -5857,6 +6733,165 @@ fn validate_native_extension(
                 base.blocklinks.len()
             ),
         );
+    }
+    let boom_base = base.compat.contains(CompatFlags::BOOM_BASE);
+    if boom_base != ext.boom.is_some() {
+        return fail(
+            "native.version",
+            if boom_base {
+                "Boom (cl9) native save is missing the BOOM section"
+            } else {
+                "BOOM section present on non-Boom base"
+            },
+        );
+    }
+    if let Some(boom) = &ext.boom {
+        if boom.state.is_shareware != base.boom.is_shareware {
+            return fail(
+                "native.boom.shareware",
+                format!(
+                    "Boom shareware flag {} disagrees with host base {}",
+                    boom.state.is_shareware, base.boom.is_shareware
+                ),
+            );
+        }
+        if !(0..=255).contains(&boom.state.rng.rndindex)
+            || !(0..=255).contains(&boom.state.rng.prndindex)
+        {
+            return fail(
+                "native.boom.rng",
+                format!(
+                    "Boom RNG indices out of range ({}, {})",
+                    boom.state.rng.rndindex, boom.state.rng.prndindex
+                ),
+            );
+        }
+        let n_sectors_i32 = i32::try_from(n_sectors).unwrap_or(i32::MAX);
+        for (i, sec) in ext.sectors.iter().enumerate() {
+            if sec.prev_sec < -1 || sec.prev_sec >= n_sectors_i32 {
+                return fail(
+                    "native.boom.sector.prev_sec",
+                    format!("sector {} prev_sec {} out of range", i, sec.prev_sec),
+                );
+            }
+            if sec.next_sec < -1 || sec.next_sec >= n_sectors_i32 {
+                return fail(
+                    "native.boom.sector.next_sec",
+                    format!("sector {} next_sec {} out of range", i, sec.next_sec),
+                );
+            }
+            if let Some(hs) = sec.heightsec {
+                if hs >= n_sectors {
+                    return fail(
+                        "native.boom.sector.heightsec",
+                        format!("sector {} heightsec {} out of range", i, hs),
+                    );
+                }
+            }
+            if let Some(ls) = sec.floorlightsec {
+                if ls >= n_sectors {
+                    return fail(
+                        "native.boom.sector.floorlightsec",
+                        format!("sector {} floorlightsec {} out of range", i, ls),
+                    );
+                }
+            }
+            if let Some(ls) = sec.ceilinglightsec {
+                if ls >= n_sectors {
+                    return fail(
+                        "native.boom.sector.ceilinglightsec",
+                        format!("sector {} ceilinglightsec {} out of range", i, ls),
+                    );
+                }
+            }
+            if sec.bottommap < 0 || sec.midmap < 0 || sec.topmap < 0 {
+                return fail(
+                    "native.boom.sector.colormap",
+                    format!(
+                        "sector {} negative colormap {}/{}/{}",
+                        i, sec.bottommap, sec.midmap, sec.topmap
+                    ),
+                );
+            }
+        }
+        for (i, m) in ext.mobjs.iter().enumerate() {
+            validate_native_target_ref(m.lastenemy, n_mobjs, "native.boom.mobj.lastenemy")?;
+            let _ = i;
+        }
+        for (i, e) in boom.elevators.iter().enumerate() {
+            if e.sector >= n_sectors {
+                return fail(
+                    "native.boom.elevator",
+                    format!("elevator {} sector {} out of range", i, e.sector),
+                );
+            }
+        }
+        for (i, f) in boom.friction_thinkers.iter().enumerate() {
+            if f.sector >= n_sectors {
+                return fail(
+                    "native.boom.friction",
+                    format!("friction thinker {} sector {} out of range", i, f.sector),
+                );
+            }
+        }
+        for (i, s) in boom.scrollers.iter().enumerate() {
+            if let Some(c) = s.control {
+                if c >= n_sectors {
+                    return fail(
+                        "native.boom.scroll",
+                        format!("scroller {} control sector {} out of range", i, c),
+                    );
+                }
+            }
+            let max = match s.scroll_type {
+                ScrollType::Side => base.sides.len(),
+                ScrollType::Floor
+                | ScrollType::Ceiling
+                | ScrollType::Carry
+                | ScrollType::CarryCeiling => n_sectors,
+            };
+            if s.affectee >= max {
+                return fail(
+                    "native.boom.scroll",
+                    format!(
+                        "scroller {} affectee {} out of range {}",
+                        i, s.affectee, max
+                    ),
+                );
+            }
+        }
+        for (i, p) in boom.pushers.iter().enumerate() {
+            if let Some(src) = p.source {
+                if src >= n_mobjs {
+                    return fail(
+                        "native.boom.pusher",
+                        format!("pusher {} source {} out of range", i, src),
+                    );
+                }
+            }
+            if p.sector >= n_sectors {
+                return fail(
+                    "native.boom.pusher",
+                    format!("pusher {} sector {} out of range", i, p.sector),
+                );
+            }
+        }
+        for (i, d) in ext.doors.iter().enumerate() {
+            if let Some(li) = d.line {
+                if li >= base.lines.len() {
+                    return fail(
+                        "native.boom.door_line",
+                        format!(
+                            "door {} activating line {} out of range {}",
+                            i,
+                            li,
+                            base.lines.len()
+                        ),
+                    );
+                }
+            }
+        }
+        validate_boom_touch(&boom.touch, n_sectors, n_mobjs)?;
     }
     for sec in &ext.sectors {
         if sec.ceiling_is_sky != crate::level::is_sky_flat(&sec.ceiling_pic) {
@@ -6315,6 +7350,15 @@ fn validate_native_extension(
             }
         }
     }
+    if let Some(boom) = &ext.boom {
+        for e in &boom.elevators {
+            if e.active {
+                if let Some(slot) = has_active_plane.get_mut(e.sector) {
+                    *slot = true;
+                }
+            }
+        }
+    }
     for (i, sec) in ext.sectors.iter().enumerate() {
         if sec.has_special_data && !has_active_plane[i] {
             return fail(
@@ -6386,6 +7430,11 @@ fn validate_native_extension(
     let mut ceiling_seen = vec![false; ext.ceilings.len()];
     let mut light_seen = vec![false; ext.lights.len()];
     let mut missile_seen = vec![false; ext.missiles.len()];
+    let mut elevator_seen = vec![false; ext.boom.as_ref().map_or(0, |b| b.elevators.len())];
+    let mut friction_seen =
+        vec![false; ext.boom.as_ref().map_or(0, |b| b.friction_thinkers.len())];
+    let mut scroll_seen = vec![false; ext.boom.as_ref().map_or(0, |b| b.scrollers.len())];
+    let mut pusher_seen = vec![false; ext.boom.as_ref().map_or(0, |b| b.pushers.len())];
     for &t in &ext.thinker_order {
         match t {
             ThinkerRef::Player(pi) => {
@@ -6460,6 +7509,60 @@ fn validate_native_extension(
                 }
                 missile_seen[idx] = true;
             }
+            ThinkerRef::Friction(idx) => {
+                if idx >= friction_seen.len() {
+                    return fail(
+                        "native.thinkers",
+                        format!("friction thinker {} out of range", idx),
+                    );
+                }
+                if friction_seen[idx] {
+                    return fail(
+                        "native.thinkers",
+                        format!("duplicate friction thinker {}", idx),
+                    );
+                }
+                friction_seen[idx] = true;
+            }
+            ThinkerRef::Scroll(idx) => {
+                if idx >= scroll_seen.len() {
+                    return fail("native.thinkers", format!("scroll thinker {} out of range", idx));
+                }
+                if scroll_seen[idx] {
+                    return fail(
+                        "native.thinkers",
+                        format!("duplicate scroll thinker {}", idx),
+                    );
+                }
+                scroll_seen[idx] = true;
+            }
+            ThinkerRef::Pusher(idx) => {
+                if idx >= pusher_seen.len() {
+                    return fail("native.thinkers", format!("pusher thinker {} out of range", idx));
+                }
+                if pusher_seen[idx] {
+                    return fail(
+                        "native.thinkers",
+                        format!("duplicate pusher thinker {}", idx),
+                    );
+                }
+                pusher_seen[idx] = true;
+            }
+            ThinkerRef::Elevator(idx) => {
+                if idx >= elevator_seen.len() {
+                    return fail(
+                        "native.thinkers",
+                        format!("elevator thinker {} out of range", idx),
+                    );
+                }
+                if elevator_seen[idx] {
+                    return fail(
+                        "native.thinkers",
+                        format!("duplicate elevator thinker {}", idx),
+                    );
+                }
+                elevator_seen[idx] = true;
+            }
         }
     }
     if !player_seen {
@@ -6498,7 +7601,345 @@ fn validate_native_extension(
             return fail("native.thinkers", format!("light {} omitted from thinker_order", i));
         }
     }
+    if let Some(boom) = &ext.boom {
+        for (i, _) in boom.friction_thinkers.iter().enumerate() {
+            if !friction_seen[i] {
+                return fail(
+                    "native.thinkers",
+                    format!("friction thinker {} omitted from thinker_order", i),
+                );
+            }
+        }
+        for (i, _) in boom.scrollers.iter().enumerate() {
+            if !scroll_seen[i] {
+                return fail(
+                    "native.thinkers",
+                    format!("scroll thinker {} omitted from thinker_order", i),
+                );
+            }
+        }
+        for (i, _) in boom.pushers.iter().enumerate() {
+            if !pusher_seen[i] {
+                return fail(
+                    "native.thinkers",
+                    format!("pusher thinker {} omitted from thinker_order", i),
+                );
+            }
+        }
+        for (i, e) in boom.elevators.iter().enumerate() {
+            if e.active && !elevator_seen[i] {
+                return fail(
+                    "native.thinkers",
+                    format!("active elevator {} omitted from thinker_order", i),
+                );
+            }
+        }
+    }
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BoomSectorExtra {
+    oldspecial: i16,
+    stairlock: i32,
+    prev_sec: i32,
+    next_sec: i32,
+    heightsec: Option<usize>,
+    floor_xoffs: Fixed,
+    floor_yoffs: Fixed,
+    ceiling_xoffs: Fixed,
+    ceiling_yoffs: Fixed,
+    floorlightsec: Option<usize>,
+    ceilinglightsec: Option<usize>,
+    bottommap: i32,
+    midmap: i32,
+    topmap: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BoomMobjExtra {
+    friction: Fixed,
+    movefactor: i32,
+    lastenemy: Option<TargetRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BoomCeilingExtra {
+    old_speed: Fixed,
+    new_special: i16,
+    new_oldspecial: i16,
+    texture: [u8; 8],
+}
+
+struct ParsedBoom {
+    state: BoomState,
+    onground: bool,
+    frag_limit: Option<i32>,
+    sector_extras: Vec<BoomSectorExtra>,
+    side_specials: Vec<i32>,
+    line_tranlumps: Vec<i32>,
+    door_lines: Vec<Option<usize>>,
+    mobj_extras: Vec<BoomMobjExtra>,
+    player_friction: Fixed,
+    player_movefactor: i32,
+    player_state: StateNum,
+    player_tics: i32,
+    floor_new_oldspecial: Vec<i16>,
+    ceiling_extras: Vec<BoomCeilingExtra>,
+    elevators: Vec<ElevatorThinker>,
+    friction_thinkers: Vec<FrictionThinker>,
+    scrollers: Vec<ScrollThinker>,
+    pushers: Vec<PusherThinker>,
+    touch: BoomTouching,
+}
+
+fn read_boom_section(r: &mut Reader<'_>) -> SaveResult<ParsedBoom> {
+    let mut seeds = [0u32; 50];
+    for seed in &mut seeds {
+        *seed = r.read_u32("boom.rng.seed")?;
+    }
+    let rndindex = r.read_i32("boom.rng.rndindex")?;
+    let prndindex = r.read_i32("boom.rng.prndindex")?;
+    if !(0..=255).contains(&rndindex) || !(0..=255).contains(&prndindex) {
+        return fail(
+            "boom.rng",
+            format!("rng indices out of range ({}, {})", rndindex, prndindex),
+        );
+    }
+    let compatibility = read_bool_u8(r, "boom.compatibility")?;
+    let options_raw = r.read_bytes(64, "boom.options")?;
+    let mut options_bytes = [0u8; 64];
+    options_bytes.copy_from_slice(options_raw);
+    let options = BoomOptions::decode(&options_bytes)
+        .ok_or_else(|| SaveError::new("boom.options", "short options block"))?;
+    if options.encode() != options_bytes {
+        return fail("boom.options", "non-canonical Boom options block");
+    }
+    let levelstarttic = r.read_i32("boom.levelstarttic")?;
+    let general_translucency = read_bool_u8(r, "boom.general_translucency")?;
+    let pitched_sounds = read_bool_u8(r, "boom.pitched_sounds")?;
+    let autodetect_hom = read_bool_u8(r, "boom.autodetect_hom")?;
+    let idmusnum = r.read_i32("boom.idmusnum")?;
+    let max_player_corpse = r.read_i32("boom.max_player_corpse")?;
+    let is_shareware = read_bool_u8(r, "boom.is_shareware")?;
+    let state = BoomState {
+        rng: BoomRng {
+            seeds,
+            rndindex,
+            prndindex,
+        },
+        compatibility,
+        options,
+        levelstarttic,
+        general_translucency,
+        pitched_sounds,
+        autodetect_hom,
+        idmusnum,
+        max_player_corpse,
+        is_shareware,
+    };
+    let onground = read_bool_u8(r, "boom.onground")?;
+    let frag_present = read_bool_u8(r, "boom.frag_limit.present")?;
+    let frag_value = r.read_i32("boom.frag_limit.value")?;
+    let frag_limit = if frag_present {
+        Some(frag_value)
+    } else {
+        if frag_value != 0 {
+            return fail(
+                "boom.frag_limit",
+                "absent frag limit must have zero payload",
+            );
+        }
+        None
+    };
+
+    let sector_count = read_u32_count(r, 54, "boom.sector_count")?;
+    let mut sector_extras = Vec::with_capacity(sector_count);
+    for _ in 0..sector_count {
+        sector_extras.push(BoomSectorExtra {
+            oldspecial: r.read_i16("boom.sector.oldspecial")?,
+            stairlock: r.read_i32("boom.sector.stairlock")?,
+            prev_sec: r.read_i32("boom.sector.prev_sec")?,
+            next_sec: r.read_i32("boom.sector.next_sec")?,
+            heightsec: read_opt_index_u32(r, "boom.sector.heightsec")?,
+            floor_xoffs: Fixed(r.read_i32("boom.sector.floor_xoffs")?),
+            floor_yoffs: Fixed(r.read_i32("boom.sector.floor_yoffs")?),
+            ceiling_xoffs: Fixed(r.read_i32("boom.sector.ceiling_xoffs")?),
+            ceiling_yoffs: Fixed(r.read_i32("boom.sector.ceiling_yoffs")?),
+            floorlightsec: read_opt_index_u32(r, "boom.sector.floorlightsec")?,
+            ceilinglightsec: read_opt_index_u32(r, "boom.sector.ceilinglightsec")?,
+            bottommap: r.read_i32("boom.sector.bottommap")?,
+            midmap: r.read_i32("boom.sector.midmap")?,
+            topmap: r.read_i32("boom.sector.topmap")?,
+        });
+    }
+    let side_count = read_u32_count(r, 4, "boom.side_count")?;
+    let mut side_specials = Vec::with_capacity(side_count);
+    for _ in 0..side_count {
+        side_specials.push(r.read_i32("boom.side.special")?);
+    }
+    let line_count = read_u32_count(r, 4, "boom.line_count")?;
+    let mut line_tranlumps = Vec::with_capacity(line_count);
+    for _ in 0..line_count {
+        line_tranlumps.push(r.read_i32("boom.line.tranlump")?);
+    }
+    let door_count = read_u32_count(r, 4, "boom.door_count")?;
+    let mut door_lines = Vec::with_capacity(door_count);
+    for _ in 0..door_count {
+        door_lines.push(read_opt_index_u32(r, "boom.door.line")?);
+    }
+    let mobj_count = read_u32_count(r, 9, "boom.mobj_count")?;
+    let mut mobj_extras = Vec::with_capacity(mobj_count);
+    for _ in 0..mobj_count {
+        mobj_extras.push(BoomMobjExtra {
+            friction: Fixed(r.read_i32("boom.mobj.friction")?),
+            movefactor: r.read_i32("boom.mobj.movefactor")?,
+            lastenemy: read_target_ref(r, "boom.mobj.lastenemy")?,
+        });
+    }
+    let player_friction = Fixed(r.read_i32("boom.player.friction")?);
+    let player_movefactor = r.read_i32("boom.player.movefactor")?;
+    let player_state_raw = r.read_u32("boom.player.state")?;
+    let player_state = state_from_index(player_state_raw).ok_or_else(|| {
+        SaveError::new(
+            "boom.player.state",
+            format!("state index {} out of range", player_state_raw),
+        )
+    })?;
+    let player_tics = r.read_i32("boom.player.tics")?;
+    let floor_count = read_u32_count(r, 2, "boom.floor_count")?;
+    let mut floor_new_oldspecial = Vec::with_capacity(floor_count);
+    for _ in 0..floor_count {
+        floor_new_oldspecial.push(r.read_i16("boom.floor.new_oldspecial")?);
+    }
+    let ceiling_count = read_u32_count(r, 16, "boom.ceiling_count")?;
+    let mut ceiling_extras = Vec::with_capacity(ceiling_count);
+    for _ in 0..ceiling_count {
+        ceiling_extras.push(BoomCeilingExtra {
+            old_speed: Fixed(r.read_i32("boom.ceiling.old_speed")?),
+            new_special: r.read_i16("boom.ceiling.new_special")?,
+            new_oldspecial: r.read_i16("boom.ceiling.new_oldspecial")?,
+            texture: read_name8_ext(r, "boom.ceiling.texture")?,
+        });
+    }
+    let elevator_count = read_u32_count(r, 21, "boom.elevators")?;
+    let mut elevators = Vec::with_capacity(elevator_count);
+    for _ in 0..elevator_count {
+        elevators.push(ElevatorThinker {
+            sector: r.read_u32("boom.elevator.sector")? as usize,
+            direction: r.read_i32("boom.elevator.direction")?,
+            speed: Fixed(r.read_i32("boom.elevator.speed")?),
+            floor_dest: Fixed(r.read_i32("boom.elevator.floor_dest")?),
+            ceiling_dest: Fixed(r.read_i32("boom.elevator.ceiling_dest")?),
+            active: read_bool_u8(r, "boom.elevator.active")?,
+        });
+    }
+    let friction_count = read_u32_count(r, 12, "boom.friction_thinkers")?;
+    let mut friction_thinkers = Vec::with_capacity(friction_count);
+    for _ in 0..friction_count {
+        friction_thinkers.push(FrictionThinker {
+            sector: r.read_u32("boom.friction.sector")? as usize,
+            friction: Fixed(r.read_i32("boom.friction.value")?),
+            movefactor: r.read_i32("boom.friction.movefactor")?,
+        });
+    }
+    let scroll_count = read_u32_count(r, 30, "boom.scrollers")?;
+    let mut scrollers = Vec::with_capacity(scroll_count);
+    for _ in 0..scroll_count {
+        let scroll_type_raw = r.read_u8("boom.scroll.type")?;
+        let scroll_type = scroll_type_from_wire(scroll_type_raw, "boom.scroll.type")?;
+        scrollers.push(ScrollThinker {
+            scroll_type,
+            dx: Fixed(r.read_i32("boom.scroll.dx")?),
+            dy: Fixed(r.read_i32("boom.scroll.dy")?),
+            affectee: r.read_u32("boom.scroll.affectee")? as usize,
+            control: read_opt_index_u32(r, "boom.scroll.control")?,
+            last_height: Fixed(r.read_i32("boom.scroll.last_height")?),
+            vdx: Fixed(r.read_i32("boom.scroll.vdx")?),
+            vdy: Fixed(r.read_i32("boom.scroll.vdy")?),
+            accel: read_bool_u8(r, "boom.scroll.accel")?,
+        });
+    }
+    let pusher_count = read_u32_count(r, 33, "boom.pushers")?;
+    let mut pushers = Vec::with_capacity(pusher_count);
+    for _ in 0..pusher_count {
+        let pusher_type_raw = r.read_u8("boom.pusher.type")?;
+        let pusher_type = pusher_type_from_wire(pusher_type_raw, "boom.pusher.type")?;
+        pushers.push(PusherThinker {
+            pusher_type,
+            source: read_opt_index_u32(r, "boom.pusher.source")?,
+            x_mag: r.read_i32("boom.pusher.x_mag")?,
+            y_mag: r.read_i32("boom.pusher.y_mag")?,
+            magnitude: r.read_i32("boom.pusher.magnitude")?,
+            radius: r.read_i32("boom.pusher.radius")?,
+            x: Fixed(r.read_i32("boom.pusher.x")?),
+            y: Fixed(r.read_i32("boom.pusher.y")?),
+            sector: r.read_u32("boom.pusher.sector")? as usize,
+        });
+    }
+
+    let node_count = read_u32_count(r, 27, "boom.touch.nodes")?;
+    let mut nodes = Vec::with_capacity(node_count);
+    for _ in 0..node_count {
+        nodes.push(BoomSecNode {
+            sector: r.read_u32("boom.touch.node.sector")? as usize,
+            actor: read_boom_actor(r, "boom.touch.node.actor")?,
+            present: read_bool_u8(r, "boom.touch.node.present")?,
+            visited: read_bool_u8(r, "boom.touch.node.visited")?,
+            tprev: read_opt_index_u32(r, "boom.touch.node.tprev")?,
+            tnext: read_opt_index_u32(r, "boom.touch.node.tnext")?,
+            sprev: read_opt_index_u32(r, "boom.touch.node.sprev")?,
+            snext: read_opt_index_u32(r, "boom.touch.node.snext")?,
+        });
+    }
+    let free_count = read_u32_count(r, 4, "boom.touch.free")?;
+    let mut free = Vec::with_capacity(free_count);
+    for _ in 0..free_count {
+        free.push(r.read_u32("boom.touch.free.index")? as usize);
+    }
+    let thing_head_count = read_u32_count(r, 4, "boom.touch.thing_heads")?;
+    let mut thing_heads = Vec::with_capacity(thing_head_count);
+    for _ in 0..thing_head_count {
+        thing_heads.push(read_opt_index_u32(r, "boom.touch.thing_head")?);
+    }
+    let mut player_heads = [None; MAXPLAYERS];
+    for head in &mut player_heads {
+        *head = read_opt_index_u32(r, "boom.touch.player_head")?;
+    }
+    let sector_head_count = read_u32_count(r, 4, "boom.touch.sector_heads")?;
+    let mut sector_heads = Vec::with_capacity(sector_head_count);
+    for _ in 0..sector_head_count {
+        sector_heads.push(read_opt_index_u32(r, "boom.touch.sector_head")?);
+    }
+    let touch = BoomTouching {
+        nodes,
+        free,
+        thing_heads,
+        player_heads,
+        sector_heads,
+    };
+
+    Ok(ParsedBoom {
+        state,
+        onground,
+        frag_limit,
+        sector_extras,
+        side_specials,
+        line_tranlumps,
+        door_lines,
+        mobj_extras,
+        player_friction,
+        player_movefactor,
+        player_state,
+        player_tics,
+        floor_new_oldspecial,
+        ceiling_extras,
+        elevators,
+        friction_thinkers,
+        scrollers,
+        pushers,
+        touch,
+    })
 }
 
 fn parse_native_extension(
@@ -6519,7 +7960,23 @@ fn parse_native_extension(
         return fail("native.magic", "trailing bytes are not a VUDUSAVE extension");
     }
     let version = r.read_u16("native.version")?;
-    if version != NATIVE_VERSION && version != NATIVE_VERSION_V1 {
+    let boom_base = base.compat.contains(CompatFlags::BOOM_BASE);
+    if version == NATIVE_VERSION_BOOM {
+        if !boom_base {
+            return fail(
+                "native.version",
+                "Boom native extension version 3 requires a Boom (cl9) base level",
+            );
+        }
+    } else if boom_base && version != NATIVE_VERSION_BOOM {
+        return fail(
+            "native.version",
+            format!(
+                "Boom (cl9) base requires native extension version {}",
+                NATIVE_VERSION_BOOM
+            ),
+        );
+    } else if version != NATIVE_VERSION && version != NATIVE_VERSION_V1 {
         return fail(
             "native.version",
             format!(
@@ -6528,6 +7985,7 @@ fn parse_native_extension(
             ),
         );
     }
+    let allow_boom = version == NATIVE_VERSION_BOOM;
     let flags = r.read_u16("native.flags")?;
     if flags != NATIVE_FLAGS_NONE {
         return fail("native.flags", format!("unsupported native flags 0x{:04x}", flags));
@@ -6567,6 +8025,7 @@ fn parse_native_extension(
     let mut buttons: Option<Vec<Button>> = None;
     let mut queues: Option<ParsedQueues> = None;
     let mut hybrids: Option<ParsedHybrids> = None;
+    let mut boom: Option<ParsedBoom> = None;
     let mut seen_count = 0usize;
 
     while pr.remaining() > 0 {
@@ -6619,7 +8078,7 @@ fn parse_native_extension(
                 if thinker_order.is_some() {
                     true
                 } else {
-                    thinker_order = Some(read_thinkers_section(&mut sr)?);
+                    thinker_order = Some(read_thinkers_section(&mut sr, allow_boom)?);
                     false
                 }
             }
@@ -6635,7 +8094,7 @@ fn parse_native_extension(
                 if specials.is_some() {
                     true
                 } else {
-                    specials = Some(read_specials_section(&mut sr)?);
+                    specials = Some(read_specials_section(&mut sr, allow_boom)?);
                     false
                 }
             }
@@ -6663,6 +8122,20 @@ fn parse_native_extension(
                     false
                 }
             }
+            NATIVE_TAG_BOOM => {
+                if !allow_boom {
+                    return fail(
+                        "native.section.tag",
+                        "BOOM section is only valid in native extension version 3",
+                    );
+                }
+                if boom.is_some() {
+                    true
+                } else {
+                    boom = Some(read_boom_section(&mut sr)?);
+                    false
+                }
+            }
             _ => {
                 return fail(
                     "native.section.tag",
@@ -6679,26 +8152,167 @@ fn parse_native_extension(
         sr.expect_eof("native.section.trailing")?;
         seen_count += 1;
     }
-    if seen_count != NATIVE_SECTION_COUNT {
+    let expected_sections = if allow_boom {
+        NATIVE_BOOM_SECTION_COUNT
+    } else {
+        NATIVE_SECTION_COUNT
+    };
+    if seen_count != expected_sections {
         return fail(
             "native.sections",
-            format!("expected {} native sections, found {}", NATIVE_SECTION_COUNT, seen_count),
+            format!("expected {} native sections, found {}", expected_sections, seen_count),
         );
     }
     let session = session.ok_or_else(|| SaveError::new("native.sections", "missing SESS section"))?;
-    let (sectors, sides, lines) =
+    let (mut sectors, mut sides, mut lines) =
         world.ok_or_else(|| SaveError::new("native.sections", "missing WRLD section"))?;
-    let player = player.ok_or_else(|| SaveError::new("native.sections", "missing PLYR section"))?;
+    let mut player = player.ok_or_else(|| SaveError::new("native.sections", "missing PLYR section"))?;
     let thinker_order =
         thinker_order.ok_or_else(|| SaveError::new("native.sections", "missing THNK section"))?;
-    let mobjs = mobjs.ok_or_else(|| SaveError::new("native.sections", "missing MOBJ section"))?;
-    let specials =
+    let mut mobjs = mobjs.ok_or_else(|| SaveError::new("native.sections", "missing MOBJ section"))?;
+    let mut specials =
         specials.ok_or_else(|| SaveError::new("native.sections", "missing SPEC section"))?;
     let buttons =
         buttons.ok_or_else(|| SaveError::new("native.sections", "missing BTTN section"))?;
     let queues = queues.ok_or_else(|| SaveError::new("native.sections", "missing QUEU section"))?;
     let hybrids =
         hybrids.ok_or_else(|| SaveError::new("native.sections", "missing HYBR section"))?;
+
+    let boom = if let Some(pb) = boom {
+        if pb.sector_extras.len() != sectors.len() {
+            return fail(
+                "native.boom.sector_count",
+                format!(
+                    "BOOM sector extras {} do not match world sectors {}",
+                    pb.sector_extras.len(),
+                    sectors.len()
+                ),
+            );
+        }
+        if pb.side_specials.len() != sides.len() {
+            return fail(
+                "native.boom.side_count",
+                format!(
+                    "BOOM side specials {} do not match world sides {}",
+                    pb.side_specials.len(),
+                    sides.len()
+                ),
+            );
+        }
+        if pb.line_tranlumps.len() != lines.len() {
+            return fail(
+                "native.boom.line_count",
+                format!(
+                    "BOOM line tranlumps {} do not match world lines {}",
+                    pb.line_tranlumps.len(),
+                    lines.len()
+                ),
+            );
+        }
+        if pb.mobj_extras.len() != mobjs.mobjs.len() {
+            return fail(
+                "native.boom.mobj_count",
+                format!(
+                    "BOOM mobj extras {} do not match MOBJ records {}",
+                    pb.mobj_extras.len(),
+                    mobjs.mobjs.len()
+                ),
+            );
+        }
+        if pb.door_lines.len() != specials.doors.len() {
+            return fail(
+                "native.boom.door_count",
+                format!(
+                    "BOOM door lines {} do not match SPECIAL doors {}",
+                    pb.door_lines.len(),
+                    specials.doors.len()
+                ),
+            );
+        }
+        if pb.floor_new_oldspecial.len() != specials.floors.len() {
+            return fail(
+                "native.boom.floor_count",
+                format!(
+                    "BOOM floor extras {} do not match SPECIAL floors {}",
+                    pb.floor_new_oldspecial.len(),
+                    specials.floors.len()
+                ),
+            );
+        }
+        if pb.ceiling_extras.len() != specials.ceilings.len() {
+            return fail(
+                "native.boom.ceiling_count",
+                format!(
+                    "BOOM ceiling extras {} do not match SPECIAL ceilings {}",
+                    pb.ceiling_extras.len(),
+                    specials.ceilings.len()
+                ),
+            );
+        }
+        for (sec, extra) in sectors.iter_mut().zip(pb.sector_extras.into_iter()) {
+            sec.oldspecial = extra.oldspecial;
+            sec.stairlock = extra.stairlock;
+            sec.prev_sec = extra.prev_sec;
+            sec.next_sec = extra.next_sec;
+            sec.heightsec = extra.heightsec;
+            sec.floor_xoffs = extra.floor_xoffs;
+            sec.floor_yoffs = extra.floor_yoffs;
+            sec.ceiling_xoffs = extra.ceiling_xoffs;
+            sec.ceiling_yoffs = extra.ceiling_yoffs;
+            sec.floorlightsec = extra.floorlightsec;
+            sec.ceilinglightsec = extra.ceilinglightsec;
+            sec.bottommap = extra.bottommap;
+            sec.midmap = extra.midmap;
+            sec.topmap = extra.topmap;
+        }
+        for (side, special) in sides.iter_mut().zip(pb.side_specials.into_iter()) {
+            side.special = special;
+        }
+        for (line, tranlump) in lines.iter_mut().zip(pb.line_tranlumps.into_iter()) {
+            line.tranlump = tranlump;
+        }
+        for (door, line) in specials
+            .doors
+            .iter_mut()
+            .zip(pb.door_lines.into_iter())
+        {
+            door.line = line;
+        }
+        for (m, extra) in mobjs.mobjs.iter_mut().zip(pb.mobj_extras.into_iter()) {
+            m.friction = extra.friction;
+            m.movefactor = extra.movefactor;
+            m.lastenemy = extra.lastenemy;
+        }
+        player.friction = pb.player_friction;
+        player.movefactor = pb.player_movefactor;
+        player.state = pb.player_state;
+        player.tics = pb.player_tics;
+        for (f, new_oldspecial) in specials
+            .floors
+            .iter_mut()
+            .zip(pb.floor_new_oldspecial.into_iter())
+        {
+            f.new_oldspecial = new_oldspecial;
+        }
+        for (c, extra) in specials.ceilings.iter_mut().zip(pb.ceiling_extras.into_iter()) {
+            c.old_speed = extra.old_speed;
+            c.new_special = extra.new_special;
+            c.new_oldspecial = extra.new_oldspecial;
+            c.texture = extra.texture;
+        }
+        Some(NativeBoom {
+            state: pb.state,
+            onground: pb.onground,
+            frag_limit: pb.frag_limit,
+            elevators: pb.elevators,
+            friction_thinkers: pb.friction_thinkers,
+            scrollers: pb.scrollers,
+            pushers: pb.pushers,
+            touch: pb.touch,
+        })
+    } else {
+        None
+    };
 
     let ext = NativeExtension {
         session,
@@ -6731,6 +8345,7 @@ fn parse_native_extension(
         missiles: hybrids.missiles,
         puffs: hybrids.puffs,
         teleport_fogs: hybrids.teleport_fogs,
+        boom,
     };
     validate_native_extension(&ext, base, wad, Some(core))?;
     Ok(ext)
@@ -6813,16 +8428,40 @@ pub fn apply_native_staging(
 
     // --- Mutation phase below must not fail. ---
     clear_level_for_load(level, &save.header, rng);
+    if level.compat.contains(CompatFlags::BOOM_BASE) {
+        // Boom `G_DoLoadGame` reads the saved options and then calls
+        // `G_InitNew` -> `G_SetFastParms(fastparm || skill == sk_nightmare)`.
+        // The app supplies staging tables in the non-fast base form.
+        let mut fast_parms = crate::boom::FastParmsState::default();
+        fast_parms.set(
+            &mut level.tables,
+            ext.session.fastparm || ext.session.skill == 4,
+        );
+    }
     for (i, rec) in ext.sectors.iter().enumerate() {
         let sec = &mut level.sectors[i];
         sec.floor_height = rec.floor_height;
         sec.ceiling_height = rec.ceiling_height;
         sec.light_level = rec.light_level;
         sec.special = rec.special;
+        sec.oldspecial = rec.oldspecial;
+        sec.stairlock = rec.stairlock;
+        sec.prev_sec = rec.prev_sec;
+        sec.next_sec = rec.next_sec;
         sec.tag = rec.tag;
         sec.floor_pic = rec.floor_pic;
         sec.ceiling_pic = rec.ceiling_pic;
         sec.ceiling_is_sky = rec.ceiling_is_sky;
+        sec.heightsec = rec.heightsec;
+        sec.floor_xoffs = rec.floor_xoffs;
+        sec.floor_yoffs = rec.floor_yoffs;
+        sec.ceiling_xoffs = rec.ceiling_xoffs;
+        sec.ceiling_yoffs = rec.ceiling_yoffs;
+        sec.floorlightsec = rec.floorlightsec;
+        sec.ceilinglightsec = rec.ceilinglightsec;
+        sec.bottommap = rec.bottommap;
+        sec.midmap = rec.midmap;
+        sec.topmap = rec.topmap;
         sec.has_special_data = rec.has_special_data;
         sec.soundtraversed = rec.soundtraversed;
         sec.soundtarget = rec.soundtarget;
@@ -6835,6 +8474,7 @@ pub fn apply_native_staging(
         side.top_tex = rec.top_tex;
         side.bottom_tex = rec.bottom_tex;
         side.mid_tex = rec.mid_tex;
+        side.special = rec.special;
     }
     for (i, rec) in ext.lines.iter().enumerate() {
         let line = &mut level.lines[i];
@@ -6847,6 +8487,7 @@ pub fn apply_native_staging(
         line.back_top_tex = rec.back_top_tex;
         line.back_mid_tex = rec.back_mid_tex;
         line.back_bot_tex = rec.back_bot_tex;
+        line.tranlump = rec.tranlump;
         line.valid_count = 0;
     }
 
@@ -6897,6 +8538,20 @@ pub fn apply_native_staging(
     level.missiles = ext.missiles.clone();
     level.puffs = ext.puffs.clone();
     level.teleport_fogs = ext.teleport_fogs.clone();
+
+    if let Some(boom) = &ext.boom {
+        let host_shareware = level.boom.is_shareware;
+        let mut state = boom.state;
+        state.is_shareware = host_shareware;
+        level.boom = state;
+        level.boom_onground = boom.onground;
+        level.boom_level_frag_limit = boom.frag_limit;
+        level.elevators = boom.elevators.clone();
+        level.friction_thinkers = boom.friction_thinkers.clone();
+        level.scrollers = boom.scrollers.clone();
+        level.pushers = boom.pushers.clone();
+        level.boom_touch = boom.touch.clone();
+    }
 
     *body = ext.player;
     body.weapons.refresh_tables(&level.tables);
@@ -6955,6 +8610,7 @@ fn verify_native_extensions_equal(
         missiles: _,
         puffs: _,
         teleport_fogs: _,
+        boom: _,
     } = expected;
     cmp_field!("session", expected.session, actual.session);
     cmp_field!("sectors", expected.sectors, actual.sectors);
@@ -6990,6 +8646,7 @@ fn verify_native_extensions_equal(
     cmp_field!("missiles", expected.missiles, actual.missiles);
     cmp_field!("puffs", expected.puffs, actual.puffs);
     cmp_field!("teleport_fogs", expected.teleport_fogs, actual.teleport_fogs);
+    cmp_field!("boom", expected.boom, actual.boom);
 
     let expected_bytes = encode_native_extension(expected)?;
     let actual_bytes = encode_native_extension(actual)?;
@@ -7698,10 +9355,24 @@ fn reset_mutable_for_self_check(level: &mut Level) {
         sec.ceiling_height = Fixed::ZERO;
         sec.light_level = 0;
         sec.special = 0;
+        sec.oldspecial = 0;
+        sec.stairlock = 0;
+        sec.prev_sec = -1;
+        sec.next_sec = -1;
         sec.tag = 0;
         sec.floor_pic = [0u8; 8];
         sec.ceiling_pic = [0u8; 8];
         sec.ceiling_is_sky = false;
+        sec.heightsec = None;
+        sec.floor_xoffs = Fixed::ZERO;
+        sec.floor_yoffs = Fixed::ZERO;
+        sec.ceiling_xoffs = Fixed::ZERO;
+        sec.ceiling_yoffs = Fixed::ZERO;
+        sec.floorlightsec = None;
+        sec.ceilinglightsec = None;
+        sec.bottommap = 0;
+        sec.midmap = 0;
+        sec.topmap = 0;
         sec.has_special_data = false;
         sec.soundtarget = None;
         sec.soundtraversed = 0;
@@ -7714,6 +9385,7 @@ fn reset_mutable_for_self_check(level: &mut Level) {
         side.top_tex = [0u8; 8];
         side.bottom_tex = [0u8; 8];
         side.mid_tex = [0u8; 8];
+        side.special = 0;
     }
     for line in &mut level.lines {
         line.flags = 0;
@@ -7725,6 +9397,7 @@ fn reset_mutable_for_self_check(level: &mut Level) {
         line.back_top_tex = [0u8; 8];
         line.back_mid_tex = [0u8; 8];
         line.back_bot_tex = [0u8; 8];
+        line.tranlump = -1;
         line.valid_count = 0;
     }
     level.things.clear();
@@ -7744,6 +9417,11 @@ fn reset_mutable_for_self_check(level: &mut Level) {
     level.plats.clear();
     level.ceilings.clear();
     level.lights.clear();
+    level.elevators.clear();
+    level.friction_thinkers.clear();
+    level.scrollers.clear();
+    level.pushers.clear();
+    level.boom_touch = crate::boom::BoomTouching::new(level.sectors.len());
     level.buttons.clear();
     level.missiles.clear();
     level.puffs.clear();
@@ -7779,6 +9457,25 @@ fn reset_mutable_for_self_check(level: &mut Level) {
     level.iquehead = 0;
     level.iquetail = 0;
     level.level_timer_tics = None;
+    if level.compat.contains(CompatFlags::BOOM_BASE) {
+        let shareware = level.boom.is_shareware;
+        let mut options = BoomOptions::default();
+        options.rngseed = 0;
+        level.boom = BoomState {
+            rng: BoomRng::new(),
+            compatibility: false,
+            options,
+            levelstarttic: 0,
+            general_translucency: false,
+            pitched_sounds: false,
+            autodetect_hom: false,
+            idmusnum: 0,
+            max_player_corpse: 0,
+            is_shareware: shareware,
+        };
+        level.boom_onground = false;
+        level.boom_level_frag_limit = None;
+    }
     // Preserve geometry, compat/skill/episode/map (needed by pre-apply
     // validation), texture heights, teleport destinations, and player/deathmatch
     // starts (base-map-derived fields validated by the fingerprints).
@@ -7867,6 +9564,22 @@ fn verify_loaded_matches_source(
         chk!("sector.soundtraversed", a.soundtraversed, b.soundtraversed);
         chk!("sector.soundtarget", a.soundtarget, b.soundtarget);
         chk!("sector.thinglist", a.thinglist, b.thinglist);
+        if source_level.compat.contains(CompatFlags::BOOM_BASE) {
+            chk!("sector.oldspecial", a.oldspecial, b.oldspecial);
+            chk!("sector.stairlock", a.stairlock, b.stairlock);
+            chk!("sector.prev_sec", a.prev_sec, b.prev_sec);
+            chk!("sector.next_sec", a.next_sec, b.next_sec);
+            chk!("sector.heightsec", a.heightsec, b.heightsec);
+            chk!("sector.floor_xoffs", a.floor_xoffs, b.floor_xoffs);
+            chk!("sector.floor_yoffs", a.floor_yoffs, b.floor_yoffs);
+            chk!("sector.ceiling_xoffs", a.ceiling_xoffs, b.ceiling_xoffs);
+            chk!("sector.ceiling_yoffs", a.ceiling_yoffs, b.ceiling_yoffs);
+            chk!("sector.floorlightsec", a.floorlightsec, b.floorlightsec);
+            chk!("sector.ceilinglightsec", a.ceilinglightsec, b.ceilinglightsec);
+            chk!("sector.bottommap", a.bottommap, b.bottommap);
+            chk!("sector.midmap", a.midmap, b.midmap);
+            chk!("sector.topmap", a.topmap, b.topmap);
+        }
         let _ = i;
     }
     if loaded_level.sides.len() != source_level.sides.len() {
@@ -7878,6 +9591,9 @@ fn verify_loaded_matches_source(
         chk!("side.top_tex", a.top_tex, b.top_tex);
         chk!("side.bottom_tex", a.bottom_tex, b.bottom_tex);
         chk!("side.mid_tex", a.mid_tex, b.mid_tex);
+        if source_level.compat.contains(CompatFlags::BOOM_BASE) {
+            chk!("side.special", a.special, b.special);
+        }
     }
     if loaded_level.lines.len() != source_level.lines.len() {
         return fail("consistency.encode.source", "line count changed");
@@ -7892,6 +9608,9 @@ fn verify_loaded_matches_source(
         chk!("line.back_top_tex", a.back_top_tex, b.back_top_tex);
         chk!("line.back_mid_tex", a.back_mid_tex, b.back_mid_tex);
         chk!("line.back_bot_tex", a.back_bot_tex, b.back_bot_tex);
+        if source_level.compat.contains(CompatFlags::BOOM_BASE) {
+            chk!("line.tranlump", a.tranlump, b.tranlump);
+        }
     }
 
     // Runtime actors, links, specials, queues, hybrids.
@@ -7948,6 +9667,24 @@ fn verify_loaded_matches_source(
         loaded_level.teleport_fogs,
         source_level.teleport_fogs
     );
+    if source_level.compat.contains(CompatFlags::BOOM_BASE) {
+        chk!("boom.state", loaded_level.boom, source_level.boom);
+        chk!("boom_onground", loaded_level.boom_onground, source_level.boom_onground);
+        chk!(
+            "boom_level_frag_limit",
+            loaded_level.boom_level_frag_limit,
+            source_level.boom_level_frag_limit
+        );
+        chk!("elevators", loaded_level.elevators, source_level.elevators);
+        chk!(
+            "friction_thinkers",
+            loaded_level.friction_thinkers,
+            source_level.friction_thinkers
+        );
+        chk!("scrollers", loaded_level.scrollers, source_level.scrollers);
+        chk!("pushers", loaded_level.pushers, source_level.pushers);
+        chk!("boom_touch", loaded_level.boom_touch, source_level.boom_touch);
+    }
     chk!(
         "teleport_dests",
         loaded_level.teleport_dests,
@@ -8222,7 +9959,7 @@ mod tests {
             angle,
         );
         body.player_index = 0;
-        level.set_player_block_position(body.x, body.y);
+        level.player_link(&body);
         (level, body, rng)
     }
 

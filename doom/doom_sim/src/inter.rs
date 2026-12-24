@@ -1,5 +1,6 @@
 //! Vanilla Doom `p_inter.c` (`P_DamageMobj`, `P_KillMobj`) and `p_map.c` (`P_RadiusAttack`).
 
+use crate::boom::PrClass;
 use crate::compat::CompatFlags;
 use crate::fixed::{Fixed, FRACBITS, FRACUNIT};
 use crate::info::{MobjType, StateNum};
@@ -143,7 +144,7 @@ fn kill_mobj_inner(
                 let _ = crate::mobj::set_player_state(level, body, death_state, rng);
             }
             // `P_KillMobj` (`p_inter.c:726`): `target->tics -= P_Random() & 3;`
-            let r = rng.p_random();
+            let r = level.p_random(rng, PrClass::PrKilltics);
             if body.player_state == PlayerState::Dead {
                 body.tics -= (r & 3) as i32;
                 if body.tics < 1 {
@@ -212,10 +213,11 @@ fn kill_mobj_inner(
             }
 
             if level.things[idx].active {
-                let tics = level.things[idx].tics - (rng.p_random() & 3) as i32;
+                let base_tics = level.things[idx].tics;
+                let tics = base_tics - (level.p_random(rng, PrClass::PrKilltics) & 3) as i32;
                 level.things[idx].tics = tics.max(1);
             } else {
-                let _ = rng.p_random();
+                let _ = level.p_random(rng, PrClass::PrKilltics);
             }
 
             // Drop stuff (`p_inter.c:737-758`)
@@ -315,7 +317,7 @@ fn damage_mobj_inner(
                     if damage < 40
                         && damage > body.mobj_health
                         && body.z.0 - inf_z.0 > 64 * FRACUNIT
-                        && (rng.p_random() & 1) != 0
+                        && (level.p_random(rng, PrClass::PrDamagemobj) & 1) != 0
                     {
                         ang = ang.wrapping_add(ANG180);
                         thrust = Fixed(thrust.0.wrapping_mul(4));
@@ -336,8 +338,18 @@ fn damage_mobj_inner(
                 }
             }
 
-            // Ignore damage < 1000 with god mode or invulnerability
-            if crate::cheats::player_immune_to_damage(body, damage) {
+            // Ignore damage < 1000 with god mode or invulnerability; Boom
+            // non-compatibility god mode blocks all damage (`P_INTER.C:758`).
+            let immune = if level.compat.contains(CompatFlags::BOOM_AI) {
+                crate::cheats::player_immune_to_damage_boom(
+                    body,
+                    damage,
+                    level.boom.compatibility,
+                )
+            } else {
+                crate::cheats::player_immune_to_damage(body, damage)
+            };
+            if immune {
                 return;
             }
 
@@ -372,7 +384,7 @@ fn damage_mobj_inner(
 
             // `P_Random() < target->info->painchance` (player painchance = 255)
             let player_info = level.tables.mobjinfo[MobjType::MT_PLAYER as usize];
-            if (rng.p_random() as i32) < player_info.painchance {
+            if (level.p_random(rng, PrClass::PrPainchance) as i32) < player_info.painchance {
                 // Vanilla `P_DamageMobj` (`p_inter.c:894-900`): enter painstate
                 // via `P_SetMobjState`; `S_PLAY_PAIN` -> `S_PLAY_PAIN2` runs
                 // `A_Pain` -> `sfx_plpain` on `player->mo`.
@@ -419,7 +431,7 @@ fn damage_mobj_inner(
                     if damage < 40
                         && damage > thp
                         && tz.0 - inf_z.0 > 64 * FRACUNIT
-                        && (rng.p_random() & 1) != 0
+                        && (level.p_random(rng, PrClass::PrDamagemobj) & 1) != 0
                     {
                         ang = ang.wrapping_add(ANG180);
                         thrust = Fixed(thrust.0.wrapping_mul(4));
@@ -442,7 +454,16 @@ fn damage_mobj_inner(
                         }
                     }
                 }
-                if crate::cheats::player_immune_to_damage(body, damage) {
+                let immune = if level.compat.contains(CompatFlags::BOOM_AI) {
+                    crate::cheats::player_immune_to_damage_boom(
+                        body,
+                        damage,
+                        level.boom.compatibility,
+                    )
+                } else {
+                    crate::cheats::player_immune_to_damage(body, damage)
+                };
+                if immune {
                     return;
                 }
                 if body.armortype != 0 {
@@ -473,7 +494,7 @@ fn damage_mobj_inner(
 
             // Pain RNG: LHS `P_Random() < painchance` ALWAYS executes even when `painchance == 0`
             // or `MF_SKULLFLY` is set (`p_inter.c:894-900`).
-            let r = rng.p_random() as i32;
+            let r = level.p_random(rng, PrClass::PrPainchance) as i32;
             if r < info.painchance && (level.things[idx].flags & MF_SKULLFLY) == 0 {
                 level.things[idx].flags |= MF_JUSTHIT;
                 set_mobj_state(level, body, idx, info.painstate, rng);
@@ -495,6 +516,38 @@ fn damage_mobj_inner(
                 && source != Some(TargetRef::Mobj(idx))
                 && !source_is_vile
             {
+                if level.compat.contains(CompatFlags::BOOM_AI) {
+                    let lastenemy = level.things[idx].lastenemy;
+                    let remember_old_target = match lastenemy {
+                        None => true,
+                        Some(le) => {
+                            let last_is_player = match le {
+                                TargetRef::Player(_) => true,
+                                TargetRef::Mobj(li) => level
+                                    .player_mobj
+                                    .iter()
+                                    .any(|m| *m == Some(li))
+                                    || level
+                                        .things
+                                        .get(li)
+                                        .is_some_and(|mo| mo.is_voodoo_doll),
+                            };
+                            let last_health = match le {
+                                TargetRef::Player(pi) => {
+                                    crate::player::pbody(level, body, pi).mobj_health
+                                }
+                                TargetRef::Mobj(li) => {
+                                    level.things.get(li).map(|mo| mo.health).unwrap_or(0)
+                                }
+                            };
+                            !last_is_player || last_health <= 0
+                        }
+                    };
+                    if remember_old_target {
+                        let old_target = level.things[idx].target;
+                        level.things[idx].lastenemy = old_target;
+                    }
+                }
                 level.things[idx].target = source;
                 level.things[idx].threshold = BASETHRESHOLD;
                 if level.things[idx].state == info.spawnstate

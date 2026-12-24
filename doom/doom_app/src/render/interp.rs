@@ -83,6 +83,22 @@ struct PspriteKey {
     state: StateNum,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct SectorSnap {
+    floor: f64,
+    ceiling: f64,
+    floor_xoffs: f64,
+    floor_yoffs: f64,
+    ceiling_xoffs: f64,
+    ceiling_yoffs: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct SideSnap {
+    texture_offset: f64,
+    row_offset: f64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct RenderSnapshot {
     level_epoch: u64,
@@ -98,7 +114,8 @@ struct RenderSnapshot {
     ps_sx: f64,
     ps_sy: f64,
     ps_key: PspriteKey,
-    sectors: Vec<(f64, f64)>, // floor, ceiling
+    sectors: Vec<SectorSnap>,
+    sides: Vec<SideSnap>,
     things: Vec<ThingSnap>,
     fogs: Vec<FogSnap>,
 }
@@ -120,6 +137,7 @@ impl Default for RenderSnapshot {
                 state: StateNum::S_NULL,
             },
             sectors: Vec::new(),
+            sides: Vec::new(),
             things: Vec::new(),
             fogs: Vec::new(),
         }
@@ -142,6 +160,7 @@ pub struct RenderFrameState {
     pub ps_sx: f64,
     pub ps_sy: f64,
     pub sectors: Vec<SectorFrame>,
+    pub sides: Vec<SideFrame>,
     pub things: Vec<ThingFrame>,
     /// Teleport fogs matched by stable `origin_id` (compaction-safe).
     pub fogs: Vec<FogFrame>,
@@ -151,6 +170,16 @@ pub struct RenderFrameState {
 pub struct SectorFrame {
     pub floor: f64,
     pub ceiling: f64,
+    pub floor_xoffs: f64,
+    pub floor_yoffs: f64,
+    pub ceiling_xoffs: f64,
+    pub ceiling_yoffs: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SideFrame {
+    pub texture_offset: f64,
+    pub row_offset: f64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -181,6 +210,39 @@ impl RenderFrameState {
     #[inline]
     pub fn sector_ceiling(&self, idx: usize) -> f64 {
         self.sectors.get(idx).map(|s| s.ceiling).unwrap_or(0.0)
+    }
+
+    #[inline]
+    pub fn sector_floor_xoffs(&self, idx: usize) -> f64 {
+        self.sectors.get(idx).map(|s| s.floor_xoffs).unwrap_or(0.0)
+    }
+
+    #[inline]
+    pub fn sector_floor_yoffs(&self, idx: usize) -> f64 {
+        self.sectors.get(idx).map(|s| s.floor_yoffs).unwrap_or(0.0)
+    }
+
+    #[inline]
+    pub fn sector_ceiling_xoffs(&self, idx: usize) -> f64 {
+        self.sectors.get(idx).map(|s| s.ceiling_xoffs).unwrap_or(0.0)
+    }
+
+    #[inline]
+    pub fn sector_ceiling_yoffs(&self, idx: usize) -> f64 {
+        self.sectors.get(idx).map(|s| s.ceiling_yoffs).unwrap_or(0.0)
+    }
+
+    #[inline]
+    pub fn side_texture_offset(&self, idx: usize, fallback: f64) -> f64 {
+        self.sides
+            .get(idx)
+            .map(|s| s.texture_offset)
+            .unwrap_or(fallback)
+    }
+
+    #[inline]
+    pub fn side_row_offset(&self, idx: usize, fallback: f64) -> f64 {
+        self.sides.get(idx).map(|s| s.row_offset).unwrap_or(fallback)
     }
 
     #[inline]
@@ -225,12 +287,25 @@ fn capture_into(snap: &mut RenderSnapshot, body: &PlayerBody, level: &Level, epo
         state: body.weapons.ps_state,
     };
 
-    snap.sectors.resize(level.sectors.len(), (0.0, 0.0));
+    snap.sectors
+        .resize(level.sectors.len(), SectorSnap::default());
     for (dst, sec) in snap.sectors.iter_mut().zip(level.sectors.iter()) {
-        *dst = (
-            fixed_to_f64(sec.floor_height),
-            fixed_to_f64(sec.ceiling_height),
-        );
+        *dst = SectorSnap {
+            floor: fixed_to_f64(sec.floor_height),
+            ceiling: fixed_to_f64(sec.ceiling_height),
+            floor_xoffs: fixed_to_f64(sec.floor_xoffs),
+            floor_yoffs: fixed_to_f64(sec.floor_yoffs),
+            ceiling_xoffs: fixed_to_f64(sec.ceiling_xoffs),
+            ceiling_yoffs: fixed_to_f64(sec.ceiling_yoffs),
+        };
+    }
+
+    snap.sides.resize(level.sides.len(), SideSnap::default());
+    for (dst, side) in snap.sides.iter_mut().zip(level.sides.iter()) {
+        *dst = SideSnap {
+            texture_offset: fixed_to_f64(side.texture_offset),
+            row_offset: fixed_to_f64(side.row_offset),
+        };
     }
 
     snap.things.resize(
@@ -415,19 +490,36 @@ impl RenderInterp {
 
             frame.sectors.resize(curr.sectors.len(), SectorFrame::default());
             for i in 0..curr.sectors.len() {
-                let (cf, cc) = curr.sectors[i];
-                let (pf, pc) = prev.sectors.get(i).copied().unwrap_or((cf, cc));
-                let floor = if (cf - pf).abs() > SECTOR_HEIGHT_SNAP {
-                    cf
+                let c = curr.sectors[i];
+                let p = prev.sectors.get(i).copied().unwrap_or(c);
+                let floor = if (c.floor - p.floor).abs() > SECTOR_HEIGHT_SNAP {
+                    c.floor
                 } else {
-                    lerp(pf, cf, frac)
+                    lerp(p.floor, c.floor, frac)
                 };
-                let ceiling = if (cc - pc).abs() > SECTOR_HEIGHT_SNAP {
-                    cc
+                let ceiling = if (c.ceiling - p.ceiling).abs() > SECTOR_HEIGHT_SNAP {
+                    c.ceiling
                 } else {
-                    lerp(pc, cc, frac)
+                    lerp(p.ceiling, c.ceiling, frac)
                 };
-                frame.sectors[i] = SectorFrame { floor, ceiling };
+                frame.sectors[i] = SectorFrame {
+                    floor,
+                    ceiling,
+                    floor_xoffs: lerp(p.floor_xoffs, c.floor_xoffs, frac),
+                    floor_yoffs: lerp(p.floor_yoffs, c.floor_yoffs, frac),
+                    ceiling_xoffs: lerp(p.ceiling_xoffs, c.ceiling_xoffs, frac),
+                    ceiling_yoffs: lerp(p.ceiling_yoffs, c.ceiling_yoffs, frac),
+                };
+            }
+
+            frame.sides.resize(curr.sides.len(), SideFrame::default());
+            for i in 0..curr.sides.len() {
+                let c = curr.sides[i];
+                let p = prev.sides.get(i).copied().unwrap_or(c);
+                frame.sides[i] = SideFrame {
+                    texture_offset: lerp(p.texture_offset, c.texture_offset, frac),
+                    row_offset: lerp(p.row_offset, c.row_offset, frac),
+                };
             }
 
             frame.things.resize(curr.things.len(), ThingFrame::default());
@@ -547,8 +639,22 @@ fn copy_snapshot_to_frame(snap: &RenderSnapshot, frame: &mut RenderFrameState, f
     frame.ps_sx = snap.ps_sx;
     frame.ps_sy = snap.ps_sy;
     frame.sectors.resize(snap.sectors.len(), SectorFrame::default());
-    for (out, &(floor, ceiling)) in frame.sectors.iter_mut().zip(snap.sectors.iter()) {
-        *out = SectorFrame { floor, ceiling };
+    for (out, s) in frame.sectors.iter_mut().zip(snap.sectors.iter()) {
+        *out = SectorFrame {
+            floor: s.floor,
+            ceiling: s.ceiling,
+            floor_xoffs: s.floor_xoffs,
+            floor_yoffs: s.floor_yoffs,
+            ceiling_xoffs: s.ceiling_xoffs,
+            ceiling_yoffs: s.ceiling_yoffs,
+        };
+    }
+    frame.sides.resize(snap.sides.len(), SideFrame::default());
+    for (out, s) in frame.sides.iter_mut().zip(snap.sides.iter()) {
+        *out = SideFrame {
+            texture_offset: s.texture_offset,
+            row_offset: s.row_offset,
+        };
     }
     frame.things.resize(snap.things.len(), ThingFrame::default());
     for (out, t) in frame.things.iter_mut().zip(snap.things.iter()) {

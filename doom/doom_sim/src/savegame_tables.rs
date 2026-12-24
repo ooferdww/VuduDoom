@@ -970,6 +970,7 @@ pub fn state_from_index(v: u32) -> Option<StateNum> {
         964 => Some(StateNum::S_TECH2LAMP2),
         965 => Some(StateNum::S_TECH2LAMP3),
         966 => Some(StateNum::S_TECH2LAMP4),
+        967 => Some(StateNum::S_TNT1),
         _ => None,
     }
 }
@@ -1942,6 +1943,7 @@ pub fn state_to_index(v: StateNum) -> u32 {
         StateNum::S_TECH2LAMP2 => 964,
         StateNum::S_TECH2LAMP3 => 965,
         StateNum::S_TECH2LAMP4 => 966,
+        StateNum::S_TNT1 => 967,
     }
 }
 pub fn mobj_type_from_index(v: u32) -> Option<MobjType> {
@@ -2083,6 +2085,8 @@ pub fn mobj_type_from_index(v: u32) -> Option<MobjType> {
         134 => Some(MobjType::MT_MISC84),
         135 => Some(MobjType::MT_MISC85),
         136 => Some(MobjType::MT_MISC86),
+        137 => Some(MobjType::MT_PUSH),
+        138 => Some(MobjType::MT_PULL),
         _ => None,
     }
 }
@@ -2225,6 +2229,8 @@ pub fn mobj_type_to_index(v: MobjType) -> u32 {
         MobjType::MT_MISC84 => 134,
         MobjType::MT_MISC85 => 135,
         MobjType::MT_MISC86 => 136,
+        MobjType::MT_PUSH => 137,
+        MobjType::MT_PULL => 138,
     }
 }
 pub fn sprite_from_index(v: u32) -> Option<SpriteNum> {
@@ -2367,6 +2373,7 @@ pub fn sprite_from_index(v: u32) -> Option<SpriteNum> {
         135 => Some(SpriteNum::SPR_BRS1),
         136 => Some(SpriteNum::SPR_TLMP),
         137 => Some(SpriteNum::SPR_TLP2),
+        138 => Some(SpriteNum::SPR_TNT1),
         _ => None,
     }
 }
@@ -2510,5 +2517,6 @@ pub fn sprite_to_index(v: SpriteNum) -> u32 {
         SpriteNum::SPR_BRS1 => 135,
         SpriteNum::SPR_TLMP => 136,
         SpriteNum::SPR_TLP2 => 137,
+        SpriteNum::SPR_TNT1 => 138,
     }
 }

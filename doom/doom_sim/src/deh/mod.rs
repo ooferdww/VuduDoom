@@ -101,6 +101,9 @@ pub struct DehParserOptions {
     /// Use only `+` as the `Bits` mnemonic delimiter instead of DSDA's
     /// default `",+| \t\x0c\r"` set.
     pub boom_bit_delimiters: bool,
+    /// Accept Boom's 32-bit mobj flag bit (`MF_TRANSLUCENT`, bit 31) in
+    /// `Thing Bits` lines. Kept off for vanilla DeH parsing.
+    pub boom_mobj_flags: bool,
     /// Apply `Cheat 0` plaintext replacements unless `false` (`-nocheats`).
     pub apply_cheats: bool,
     /// Permit `INCLUDE` from `DehSourceKind::File` sources when a resolver is
@@ -115,6 +118,7 @@ impl Default for DehParserOptions {
         Self {
             key_case_sensitive: false,
             boom_bit_delimiters: false,
+            boom_mobj_flags: false,
             apply_cheats: true,
             include_files: true,
             max_include_depth: 16,
@@ -202,7 +206,7 @@ pub struct DehState {
     /// Legacy old-style `Text` replacements for strings outside the BEX
     /// registry, updated case-insensitively in patch order.
     pub legacy_text: Vec<DehTextReplacement>,
-    /// Original/current sprite names (Vudu vanilla 0..137 scope).
+    /// Original/current sprite names (vanilla 0..137 plus Boom `SPR_TNT1`).
     pub sprite_original: [[u8; 4]; NUMSPRITES],
     pub sprite_current: [[u8; 4]; NUMSPRITES],
     /// Per-sprite one-time edit flags used by legacy `Text 4 4` lookup.

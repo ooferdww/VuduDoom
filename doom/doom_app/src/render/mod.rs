@@ -9,7 +9,7 @@ pub mod textures;
 pub mod viewport;
 pub mod wipe;
 
-use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use doom_sim::intermission::GameMode;
 use doom_wad::stack::WadStack;
@@ -609,62 +609,51 @@ fn fit_affine_channel(base: &[u32; 256], flash: &[u32; 256], shift: u32) -> (f64
     }
 }
 
-/// True-color palette/lighting tables built from the loaded `PLAYPAL` and
-/// `COLORMAP` lumps. Assets stay 8-bit indexed; these tables resolve an index
-/// to a gamma-baked `0x00RRGGBB` pixel.
-pub struct ColorTables {
-    /// Active gamma level these tables were built for.
-    pub gamma: usize,
-    /// Gamma-baked `PLAYPAL[0]` (base palette, flash index 0).
-    pub pal_u32: [u32; 256],
-    /// Exact gamma-baked `COLORMAP` rows 0..=31.
-    pub source_rows: [[u32; 256]; 32],
-    /// RGB-interpolated 256-row lighting LUT (0 = brightest, 255 = darkest).
-    pub smooth_rows: Box<[[u32; 256]; 256]>,
-    /// Exact gamma-baked `COLORMAP` row 32 (`INVERSECOLORMAP`).
-    pub invuln_row: [u32; 256],
-    /// Exact gamma-baked `COLORMAP` row 6 (Vanilla fuzz row).
-    pub fuzz_row: [u32; 256],
-    /// Gamma-aware affine tints for `PLAYPAL` flash palettes 1..14.
-    pub flash_tints: [FlashTint; NUM_PALETTES],
-    /// Per-channel shifted output LUTs for each flash tint. Entry `c` maps an
-    /// 8-bit source channel directly to its already-shifted `0x00RRGGBB` lane,
-    /// bit-identical to `FlashTint::apply` but without per-pixel multiply/clamp.
-    flash_luts: Vec<[[u32; 256]; 3]>,
-    /// Deterministic `pal_u32` -> lowest source index map, used by parity fuzz.
-    reverse_pal: HashMap<u32, u8>,
+/// Gamma-baked lighting tables for one Boom custom colormap.
+struct BoomColorTables {
+    source_rows: [[u32; 256]; 32],
+    smooth_rows: Box<[[u32; 256]; 256]>,
+    invuln_row: [u32; 256],
+    fuzz_row: [u32; 256],
+    /// Base palette index for each exact colormap row entry (rows 0..=31).
+    index_source_rows: [[u8; 256]; 32],
+    /// Base palette index for `INVERSECOLORMAP` row 32.
+    index_invuln_row: [u8; 256],
+    /// Lazily resolved nearest base palette indices for the smooth lighting
+    /// rows, matching `palette_index_fast` on each interpolated RGB value.
+    index_smooth_rows: OnceLock<Box<[[u8; 256]; 256]>>,
 }
 
-impl ColorTables {
-    /// Build all tables for `gamma` from `PLAYPAL` (through `pal`) and the raw
-    /// loaded `COLORMAP` lump. Missing/short colormap entries fall back to the
-    /// identity mapping (`c -> pal_u32[c]`), matching the old `shade()` safety.
-    pub fn build(pal: &Palette, colormap: &[u8], gamma: usize) -> Self {
-        let gamma = gamma.min(NUM_GAMMA_LEVELS - 1);
-        let pal_u32 = pal.palettes[gamma][0];
-
+impl BoomColorTables {
+    fn build(pal_u32: &[u32; 256], colormap: &[u8]) -> Self {
         let exact_row = |row: usize| -> [u32; 256] {
             let mut out = [0u32; 256];
             let base = row.saturating_mul(256);
             for (c, slot) in out.iter_mut().enumerate() {
-                let mapped = colormap
-                    .get(base + c)
-                    .copied()
-                    .unwrap_or(c as u8);
+                let mapped = colormap.get(base + c).copied().unwrap_or(c as u8);
                 *slot = pal_u32[mapped as usize];
             }
             out
         };
-
+        let index_row = |row: usize| -> [u8; 256] {
+            let mut out = [0u8; 256];
+            let base = row.saturating_mul(256);
+            for (c, slot) in out.iter_mut().enumerate() {
+                *slot = colormap.get(base + c).copied().unwrap_or(c as u8);
+            }
+            out
+        };
         let mut source_rows = [[0u32; 256]; 32];
         for (row, slot) in source_rows.iter_mut().enumerate() {
             *slot = exact_row(row);
         }
         let invuln_row = exact_row(32);
         let fuzz_row = source_rows[6];
-
-        // 256-row RGB-interpolated LUT from the exact 32 lighting rows.
-        // Level 0 -> source row 0, level 255 -> source row 31.
+        let mut index_source_rows = [[0u8; 256]; 32];
+        for (row, slot) in index_source_rows.iter_mut().enumerate() {
+            *slot = index_row(row);
+        }
+        let index_invuln_row = index_row(32);
         let mut smooth_vec = vec![[0u32; 256]; 256];
         for (lvl, out_row) in smooth_vec.iter_mut().enumerate() {
             let t = lvl as f64 * 31.0 / 255.0;
@@ -682,12 +671,168 @@ impl ColorTables {
             .into_boxed_slice()
             .try_into()
             .expect("smooth lighting table must have 256 rows");
+        Self {
+            source_rows,
+            smooth_rows,
+            invuln_row,
+            fuzz_row,
+            index_source_rows,
+            index_invuln_row,
+            index_smooth_rows: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    fn row(&self, shade: ShadeRow) -> &[u32; 256] {
+        match shade {
+            ShadeRow::Smooth(level) => &self.smooth_rows[level as usize],
+            ShadeRow::Fixed(row) => &self.source_rows[(row as usize).min(31)],
+            ShadeRow::Invulnerable => &self.invuln_row,
+        }
+    }
+}
+
+const PAL_HASH_SIZE: usize = 1024;
+const PAL_HASH_EMPTY: u32 = u32::MAX;
+const NEAREST_PAL_5BIT_SIZE: usize = 32 * 32 * 32;
+
+/// Fast deterministic open-addressing hash slot for a packed `0x00RRGGBB`
+/// palette color. Used instead of `HashMap` on the per-pixel translucent
+/// blend path.
+#[inline(always)]
+fn pal_hash_slot(color: u32) -> usize {
+    let x = color.wrapping_mul(0x9E37_79B1);
+    ((x ^ (x >> 16)) as usize) & (PAL_HASH_SIZE - 1)
+}
+
+/// Precompute a 5-bit-per-channel RGB nearest-palette LUT for fast Boom
+/// translucency destination-index recovery. Exact palette colors are still
+/// resolved exactly through the open-addressing table; this only covers
+/// smooth-shaded/interpolated framebuffer colors that cannot be mapped back
+/// byte-for-byte.
+fn build_nearest_pal_5bit(pal_u32: &[u32; 256]) -> Box<[u8; NEAREST_PAL_5BIT_SIZE]> {
+    let mut pal_rgb = [(0i32, 0i32, 0i32); 256];
+    for (slot, &color) in pal_rgb.iter_mut().zip(pal_u32.iter()) {
+        *slot = (
+            ((color >> 16) & 0xFF) as i32,
+            ((color >> 8) & 0xFF) as i32,
+            (color & 0xFF) as i32,
+        );
+    }
+    let mut lut = Box::new([0u8; NEAREST_PAL_5BIT_SIZE]);
+    let mut out_idx = 0usize;
+    for rb in 0..32i32 {
+        let r = (rb << 3) + 4;
+        for gb in 0..32i32 {
+            let g = (gb << 3) + 4;
+            for bb in 0..32i32 {
+                let b = (bb << 3) + 4;
+                let mut best = 0usize;
+                let mut best_dist = u32::MAX;
+                for (idx, &(pr, pg, pb)) in pal_rgb.iter().enumerate() {
+                    let dr = r - pr;
+                    let dg = g - pg;
+                    let db = b - pb;
+                    let dist = (dr * dr + dg * dg + db * db) as u32;
+                    if dist < best_dist {
+                        best_dist = dist;
+                        best = idx;
+                        if dist == 0 {
+                            break;
+                        }
+                    }
+                }
+                lut[out_idx] = best as u8;
+                out_idx += 1;
+            }
+        }
+    }
+    lut
+}
+
+/// True-color palette/lighting tables built from the loaded `PLAYPAL` and
+/// `COLORMAP` lumps. Assets stay 8-bit indexed; these tables resolve an index
+/// to a gamma-baked `0x00RRGGBB` pixel.
+pub struct ColorTables {
+    /// Active gamma level these tables were built for.
+    pub gamma: usize,
+    /// Gamma-baked `PLAYPAL[0]` (base palette, flash index 0).
+    pub pal_u32: [u32; 256],
+    /// Exact gamma-baked `COLORMAP` rows 0..=31.
+    pub source_rows: [[u32; 256]; 32],
+    /// RGB-interpolated 256-row lighting LUT (0 = brightest, 255 = darkest).
+    pub smooth_rows: Box<[[u32; 256]; 256]>,
+    /// Exact gamma-baked `COLORMAP` row 32 (`INVERSECOLORMAP`).
+    pub invuln_row: [u32; 256],
+    /// Exact gamma-baked `COLORMAP` row 6 (Vanilla fuzz row).
+    pub fuzz_row: [u32; 256],
+    /// Base palette index for each primary-colormap exact row entry.
+    index_source_rows: [[u8; 256]; 32],
+    /// Base palette index for primary `INVERSECOLORMAP` row 32.
+    index_invuln_row: [u8; 256],
+    /// Lazily resolved nearest base palette indices for the primary smooth
+    /// lighting rows, matching `palette_index_fast` on each interpolated RGB.
+    primary_index_smooth: OnceLock<Box<[[u8; 256]; 256]>>,
+    /// Gamma-aware affine tints for `PLAYPAL` flash palettes 1..14.
+    pub flash_tints: [FlashTint; NUM_PALETTES],
+    /// Per-channel shifted output LUTs for each flash tint. Entry `c` maps an
+    /// 8-bit source channel directly to its already-shifted `0x00RRGGBB` lane,
+    /// bit-identical to `FlashTint::apply` but without per-pixel multiply/clamp.
+    flash_luts: Vec<[[u32; 256]; 3]>,
+    /// Deterministic `pal_u32` -> lowest source index map, used by parity fuzz
+    /// and exact translucent destination-index recovery.
+    pal_hash_keys: [u32; PAL_HASH_SIZE],
+    pal_hash_vals: [u8; PAL_HASH_SIZE],
+    /// Lazily built 5-bit-per-channel RGB nearest-palette LUT for smooth
+    /// framebuffer colors during Boom translucency.
+    nearest_pal_5bit: OnceLock<Box<[u8; NEAREST_PAL_5BIT_SIZE]>>,
+    /// Boom custom colormap lighting tables (`colormap` indices `1..`).
+    extra_colormaps: Vec<BoomColorTables>,
+    /// Raw colormaps in Boom index order: primary `COLORMAP` at 0, then
+    /// `C_START`..`C_END` customs. Used for index-space translucency.
+    raw_colormaps: Vec<Vec<u8>>,
+}
+
+impl ColorTables {
+    /// Build all tables for `gamma` from `PLAYPAL` (through `pal`) and the raw
+    /// loaded `COLORMAP` lump. Missing/short colormap entries fall back to the
+    /// identity mapping (`c -> pal_u32[c]`), matching the old `shade()` safety.
+    pub fn build(pal: &Palette, colormap: &[u8], gamma: usize) -> Self {
+        Self::build_with_extra_colormaps(pal, colormap, &[], gamma)
+    }
+
+    /// Build tables including Boom custom colormaps (`C_START`..`C_END`).
+    pub fn build_with_extra_colormaps(
+        pal: &Palette,
+        colormap: &[u8],
+        extra_colormaps: &[Vec<u8>],
+        gamma: usize,
+    ) -> Self {
+        let gamma = gamma.min(NUM_GAMMA_LEVELS - 1);
+        let pal_u32 = pal.palettes[gamma][0];
+        let primary = BoomColorTables::build(&pal_u32, colormap);
+        let extra: Vec<BoomColorTables> = extra_colormaps
+            .iter()
+            .map(|raw| BoomColorTables::build(&pal_u32, raw))
+            .collect();
 
         // Lowest source index wins when gamma/PLAYPAL produce duplicate RGB
         // values (deterministic parity fallback; see COLOR32_AUDIT.md §6).
-        let mut reverse_pal = HashMap::with_capacity(256);
+        let mut pal_hash_keys = [PAL_HASH_EMPTY; PAL_HASH_SIZE];
+        let mut pal_hash_vals = [0u8; PAL_HASH_SIZE];
         for (index, &color) in pal_u32.iter().enumerate() {
-            reverse_pal.entry(color).or_insert(index as u8);
+            let mut slot = pal_hash_slot(color);
+            loop {
+                if pal_hash_keys[slot] == PAL_HASH_EMPTY {
+                    pal_hash_keys[slot] = color;
+                    pal_hash_vals[slot] = index as u8;
+                    break;
+                }
+                if pal_hash_keys[slot] == color {
+                    break;
+                }
+                slot = (slot + 1) & (PAL_HASH_SIZE - 1);
+            }
         }
 
         let mut flash_tints = [FlashTint::IDENTITY; NUM_PALETTES];
@@ -699,16 +844,27 @@ impl ColorTables {
             .map(|tint| tint.channel_luts())
             .collect();
 
+        let mut raw_colormaps = Vec::with_capacity(1 + extra_colormaps.len());
+        raw_colormaps.push(colormap.to_vec());
+        raw_colormaps.extend(extra_colormaps.iter().cloned());
+
         Self {
             gamma,
             pal_u32,
-            source_rows,
-            smooth_rows,
-            invuln_row,
-            fuzz_row,
+            source_rows: primary.source_rows,
+            smooth_rows: primary.smooth_rows,
+            invuln_row: primary.invuln_row,
+            fuzz_row: primary.fuzz_row,
+            index_source_rows: primary.index_source_rows,
+            index_invuln_row: primary.index_invuln_row,
+            primary_index_smooth: OnceLock::new(),
             flash_tints,
             flash_luts,
-            reverse_pal,
+            pal_hash_keys,
+            pal_hash_vals,
+            nearest_pal_5bit: OnceLock::new(),
+            extra_colormaps: extra,
+            raw_colormaps,
         }
     }
 
@@ -719,7 +875,24 @@ impl ColorTables {
         if self.gamma == gamma {
             return false;
         }
-        *self = Self::build(pal, colormap, gamma);
+        let extras: Vec<Vec<u8>> = self.raw_colormaps.iter().skip(1).cloned().collect();
+        *self = Self::build_with_extra_colormaps(pal, colormap, &extras, gamma);
+        true
+    }
+
+    /// Boom gamma sync preserving custom colormap tables.
+    pub fn sync_gamma_with_extra_colormaps(
+        &mut self,
+        pal: &Palette,
+        colormap: &[u8],
+        extra_colormaps: &[Vec<u8>],
+        gamma: usize,
+    ) -> bool {
+        let gamma = gamma.min(NUM_GAMMA_LEVELS - 1);
+        if self.gamma == gamma {
+            return false;
+        }
+        *self = Self::build_with_extra_colormaps(pal, colormap, extra_colormaps, gamma);
         true
     }
 
@@ -746,27 +919,127 @@ impl ColorTables {
         }
     }
 
-    /// Vanilla parity fuzz through exact `COLORMAP[6]`. Base-palette RGB
-    /// pixels recover their already-lightened palette index via `reverse_pal`;
-    /// interpolated smooth-row and other 24-bit colors deterministically snap
-    /// to the nearest base palette color before indexing `fuzz_row` (the
-    /// sampled framebuffer already represents the darkened scene pixel, not
-    /// the unlit source index). Colors with nonzero high bits are returned
-    /// unchanged.
+    /// Select a lighting row from Boom colormap index `cm` (`0` = primary).
     #[inline]
-    pub fn fuzz_shade(&self, color: u32) -> u32 {
-        if let Some(&index) = self.reverse_pal.get(&color) {
-            return self.fuzz_row[index as usize];
+    pub fn row_for_colormap(&self, cm: usize, shade: ShadeRow) -> &[u32; 256] {
+        if cm == 0 {
+            return self.row(shade);
         }
-        if color & 0xFF00_0000 != 0 {
-            return color;
+        match self.extra_colormaps.get(cm - 1) {
+            Some(extra) => extra.row(shade),
+            None => self.row(shade),
+        }
+    }
+
+    /// Build the per-shade-row base-palette indices for smooth lighting rows,
+    /// using the same deterministic resolution as `palette_index_fast`.
+    fn build_smooth_index_rows(
+        &self,
+        smooth_rows: &[[u32; 256]; 256],
+    ) -> Box<[[u8; 256]; 256]> {
+        let mut rows = vec![[0u8; 256]; 256];
+        for (lvl, out_row) in rows.iter_mut().enumerate() {
+            let src_row = &smooth_rows[lvl];
+            for c in 0..256 {
+                out_row[c] = self.palette_index_fast(src_row[c]);
+            }
+        }
+        rows.into_boxed_slice()
+            .try_into()
+            .expect("smooth index table must have 256 rows")
+    }
+
+    #[inline]
+    fn primary_index_row(&self, shade: ShadeRow) -> &[u8; 256] {
+        match shade {
+            ShadeRow::Smooth(level) => {
+                let rows = self
+                    .primary_index_smooth
+                    .get_or_init(|| self.build_smooth_index_rows(&self.smooth_rows));
+                &rows[level as usize]
+            }
+            ShadeRow::Fixed(row) => &self.index_source_rows[(row as usize).min(31)],
+            ShadeRow::Invulnerable => &self.index_invuln_row,
+        }
+    }
+
+    #[inline]
+    fn extra_index_row<'a>(
+        &'a self,
+        extra: &'a BoomColorTables,
+        shade: ShadeRow,
+    ) -> &'a [u8; 256] {
+        match shade {
+            ShadeRow::Smooth(level) => {
+                let rows = extra
+                    .index_smooth_rows
+                    .get_or_init(|| self.build_smooth_index_rows(&extra.smooth_rows));
+                &rows[level as usize]
+            }
+            ShadeRow::Fixed(row) => &extra.index_source_rows[(row as usize).min(31)],
+            ShadeRow::Invulnerable => &extra.index_invuln_row,
+        }
+    }
+
+    /// Base-palette index for each source palette entry under the selected
+    /// colormap/shade pair. Parallels `row_for_colormap`: for exact rows the
+    /// index is the raw colormap mapping; for smooth rows it is the nearest
+    /// base palette index of the interpolated RGB.
+    #[inline]
+    pub fn index_row_for_colormap(&self, cm: usize, shade: ShadeRow) -> &[u8; 256] {
+        if cm == 0 {
+            return self.primary_index_row(shade);
+        }
+        match self.extra_colormaps.get(cm - 1) {
+            Some(extra) => self.extra_index_row(extra, shade),
+            None => self.primary_index_row(shade),
+        }
+    }
+
+    /// Raw 256-byte selected-colormap row for index-space translucency.
+    #[inline]
+    pub fn raw_colormap_row(&self, cm: usize, shade: ShadeRow) -> Option<&[u8]> {
+        let row = match shade {
+            ShadeRow::Smooth(level) => ((level as usize) * 31 + 127) / 255,
+            ShadeRow::Fixed(row) => (row as usize).min(31),
+            ShadeRow::Invulnerable => 32,
+        };
+        let raw = self.raw_colormaps.get(cm).or_else(|| self.raw_colormaps.first())?;
+        let base = row.saturating_mul(256);
+        raw.get(base..base + 256)
+    }
+
+    /// Exact base-palette lookup in the open-addressing table.
+    #[inline(always)]
+    fn lookup_exact_pal(&self, color: u32) -> Option<u8> {
+        let mut slot = pal_hash_slot(color);
+        loop {
+            let key = self.pal_hash_keys[slot];
+            if key == color {
+                return Some(self.pal_hash_vals[slot]);
+            }
+            if key == PAL_HASH_EMPTY {
+                return None;
+            }
+            slot = (slot + 1) & (PAL_HASH_SIZE - 1);
+        }
+    }
+
+    /// Deterministic base-palette index for a framebuffer RGB pixel.
+    #[inline]
+    pub fn palette_index(&self, color: u32) -> u8 {
+        if let Some(index) = self.lookup_exact_pal(color) {
+            return index;
         }
         let mut best = 0usize;
         let mut best_dist = u32::MAX;
+        let cr = ((color >> 16) & 0xFF) as i32;
+        let cg = ((color >> 8) & 0xFF) as i32;
+        let cb = (color & 0xFF) as i32;
         for (idx, &candidate) in self.pal_u32.iter().enumerate() {
-            let dr = ((color >> 16) & 0xFF) as i32 - ((candidate >> 16) & 0xFF) as i32;
-            let dg = ((color >> 8) & 0xFF) as i32 - ((candidate >> 8) & 0xFF) as i32;
-            let db = (color & 0xFF) as i32 - (candidate & 0xFF) as i32;
+            let dr = cr - ((candidate >> 16) & 0xFF) as i32;
+            let dg = cg - ((candidate >> 8) & 0xFF) as i32;
+            let db = cb - (candidate & 0xFF) as i32;
             let dist = (dr * dr + dg * dg + db * db) as u32;
             if dist < best_dist {
                 best_dist = dist;
@@ -776,7 +1049,62 @@ impl ColorTables {
                 }
             }
         }
-        self.fuzz_row[best]
+        best as u8
+    }
+
+    /// Fast base-palette index for per-pixel Boom translucency. Exact palette
+    /// colors still map exactly; smooth/interpolated colors use a lazily
+    /// built 5-bit RGB nearest-palette table instead of scanning all 256
+    /// entries for every pixel.
+    #[inline(always)]
+    pub fn palette_index_fast(&self, color: u32) -> u8 {
+        if let Some(index) = self.lookup_exact_pal(color) {
+            return index;
+        }
+        let lut = self
+            .nearest_pal_5bit
+            .get_or_init(|| build_nearest_pal_5bit(&self.pal_u32));
+        let r = ((color >> 19) & 0x1F) as usize;
+        let g = ((color >> 11) & 0x1F) as usize;
+        let b = ((color >> 3) & 0x1F) as usize;
+        lut[(r << 10) | (g << 5) | b]
+    }
+
+    #[inline]
+    fn fuzz_shade_with_row(&self, fuzz_row: &[u32; 256], color: u32) -> u32 {
+        if let Some(index) = self.lookup_exact_pal(color) {
+            return fuzz_row[index as usize];
+        }
+        if color & 0xFF00_0000 != 0 {
+            return color;
+        }
+        fuzz_row[self.palette_index(color) as usize]
+    }
+
+    /// Vanilla parity fuzz through exact `COLORMAP[6]`. Base-palette RGB
+    /// pixels recover their already-lightened palette index via the exact
+    /// palette table; interpolated smooth-row and other 24-bit colors deterministically snap
+    /// to the nearest base palette color before indexing `fuzz_row` (the
+    /// sampled framebuffer already represents the darkened scene pixel, not
+    /// the unlit source index). Colors with nonzero high bits are returned
+    /// unchanged.
+    #[inline]
+    pub fn fuzz_shade(&self, color: u32) -> u32 {
+        self.fuzz_shade_with_row(&self.fuzz_row, color)
+    }
+
+    /// Boom selected-colormap fuzz (`fullcolormap[6*256 + bg]`).
+    #[inline]
+    pub fn fuzz_shade_for_colormap(&self, cm: usize, color: u32) -> u32 {
+        if cm == 0 {
+            return self.fuzz_shade(color);
+        }
+        let row = self
+            .extra_colormaps
+            .get(cm - 1)
+            .map(|e| &e.fuzz_row)
+            .unwrap_or(&self.fuzz_row);
+        self.fuzz_shade_with_row(row, color)
     }
 
     #[inline]
@@ -1048,6 +1376,12 @@ pub struct Framebuffer {
     pub width: usize,
     pub height: usize,
     pub pixels: Vec<u32>,
+    /// Parallel base-palette index for each `pixels` entry, maintained by the
+    /// 3D viewport renderer so Boom translucency can index `TRANMAP` directly
+    /// without recovering palette indices from gamma-baked RGB. Only the 3D
+    /// viewport region is authoritative; 2D overlays written afterwards do
+    /// not need it.
+    pub(crate) palette_indices: Vec<u8>,
     profile_2d_enabled: bool,
     profile_2d: Framebuffer2dStats,
     maps: FramebufferMaps,
@@ -1063,6 +1397,7 @@ impl Framebuffer {
             width,
             height,
             pixels: vec![0u32; width * height],
+            palette_indices: vec![0u8; width * height],
             profile_2d_enabled: false,
             profile_2d: Framebuffer2dStats::default(),
             maps: FramebufferMaps::default(),

@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use doom_wad::map::{normalize_name8, MapLumps, ML_TWOSIDED, NF_SUBSECTOR};
 use doom_wad::stack::WadStack;
 
+use crate::boom::{BoomState, BoomTouching, FrictionThinker, PrClass};
 use crate::compat::{CompatFlags, ULTIMATE_DOOM_BASE};
 use crate::doors::DoorThinker;
 use crate::fixed::{Fixed, FRACBITS, FRACUNIT};
@@ -11,7 +12,7 @@ use crate::info::MobjType;
 use crate::intermission::ExitKind;
 use crate::lights::{spawn_sector_light_specials, LightThinker};
 use crate::rng::DoomRng;
-use crate::specials::{CeilingThinker, FloorThinker, PlatThinker};
+use crate::specials::{CeilingThinker, ElevatorThinker, FloorThinker, PlatThinker};
 use crate::switches::Button;
 use crate::weapons::{Missile, Puff};
 use crate::things::{
@@ -50,11 +51,36 @@ pub struct Sector {
     pub ceiling_height: Fixed,
     pub light_level: i16,
     pub special: i16,
+    /// Boom `sector_t.oldspecial`: cached at map load and transferred by
+    /// type-changing movers for `P_IsSecret`/`P_WasSecret`.
+    pub oldspecial: i16,
+    /// Boom stair retrigger lockout (`sector_t.stairlock`): -2 while a
+    /// generalized stair step is still building, -1 when that thinker is done
+    /// but the chain is not, 0 normally.
+    pub stairlock: i32,
+    /// Boom generalized-stair chain links (`sector_t.prevsec`/`nextsec`).
+    pub prev_sec: i32,
+    pub next_sec: i32,
     pub tag: i16,
     pub floor_pic: [u8; 8],
     /// Actual ceiling flat name (Vanilla `sector_t.ceilingpic` identity).
     pub ceiling_pic: [u8; 8],
     pub ceiling_is_sky: bool,
+    /// Boom `heightsec` (`P_SPEC.C` line special 242): fake floor/ceiling sector.
+    pub heightsec: Option<usize>,
+    /// Boom smooth-scrolling flat offsets (`R_DEFS.H:119-120`).
+    pub floor_xoffs: Fixed,
+    pub floor_yoffs: Fixed,
+    pub ceiling_xoffs: Fixed,
+    pub ceiling_yoffs: Fixed,
+    /// Boom independent floor/ceiling light sources (213/261).
+    pub floorlightsec: Option<usize>,
+    pub ceilinglightsec: Option<usize>,
+    /// Boom sector colormap indices loaded through sidedef overloading (242).
+    /// 0 = default COLORMAP; positive = index within the C_START/C_END block.
+    pub bottommap: i32,
+    pub midmap: i32,
+    pub topmap: i32,
     pub has_special_data: bool,
     pub lines: Vec<usize>,
     pub soundtarget: Option<TargetRef>,
@@ -73,8 +99,12 @@ pub enum ThinkerRef {
     Floor(usize),
     Plat(usize),
     Ceiling(usize),
+    Elevator(usize),
     Light(usize),
     Missile(usize),
+    Friction(usize),
+    Scroll(usize),
+    Pusher(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +115,10 @@ pub struct SideDef {
     pub bottom_tex: [u8; 8],
     pub mid_tex: [u8; 8],
     pub sector: usize,
+    /// Boom `side_t.special`: copied from the first line whose front sidedef
+    /// is this side and whose special is nonzero (`P_LoadLineDefs`). After
+    /// `P_LoadSideDefs2`, 260 becomes 0 (main TRANMAP) or custom lump index+1.
+    pub special: i32,
 }
 
 /// Vanilla `skyflatnum`/`R_FlatNumForName("F_SKY1")` match: WAD flat names are
@@ -116,6 +150,9 @@ pub struct LineDef {
     pub back_bot_tex: [u8; 8],
     /// Vanilla `linedef_t.sidenum[2]` (`-1` = absent side).
     pub sidenum: [i16; 2],
+    /// Boom translucent 2s normal filter (`P_LoadLineDefs2` special 260):
+    /// -1 = opaque, 0 = main TRANMAP, >0 = custom translucency lump + 1.
+    pub tranlump: i32,
     pub valid_count: u32,
 }
 
@@ -257,9 +294,21 @@ pub struct Level {
     pub thinker_order: Vec<ThinkerRef>,
     pub doors: Vec<DoorThinker>,
     pub floors: Vec<FloorThinker>,
+    pub elevators: Vec<ElevatorThinker>,
     pub plats: Vec<PlatThinker>,
     pub ceilings: Vec<CeilingThinker>,
     pub lights: Vec<LightThinker>,
+    /// Boom `friction_t` thinkers (`P_SPEC.C:710-715`), spawned after sector
+    /// specials in cl9 and ticked in `thinker_order`.
+    pub friction_thinkers: Vec<FrictionThinker>,
+    /// Boom `scroll_t` thinkers (`P_SPEC.H:690-706`), spawned in cl9 after
+    /// sector specials and ticked in `thinker_order`.
+    pub scrollers: Vec<crate::boom::ScrollThinker>,
+    /// Boom `pusher_t` thinkers (`P_SPEC.H:719-736`), spawned in cl9 after
+    /// friction and ticked in `thinker_order`.
+    pub pushers: Vec<crate::boom::PusherThinker>,
+    /// Boom `msecnode_t` touching-sector lists; empty/unused on vanilla cl2-4.
+    pub boom_touch: BoomTouching,
     pub buttons: Vec<Button>,
     pub missiles: Vec<Missile>,
     pub puffs: Vec<Puff>,
@@ -287,6 +336,10 @@ pub struct Level {
     pub overrun_intercept_emulate: bool,
     pub texture_heights: HashMap<[u8; 8], Fixed>,
     pub texture0_height: Fixed,
+    /// cl9 `P_InitSwitchList` table loaded from the `SWITCHES` lump (or Boom's
+    /// built-in default list) filtered for the active WAD episode. `None` until
+    /// the app/loader calls [`Level::load_boom_switches`].
+    pub boom_switch_pairs: Option<Vec<([u8; 8], [u8; 8])>>,
     pub total_secrets: u32,
     pub totalkills: u32,
     pub killcount: u32,
@@ -321,8 +374,17 @@ pub struct Level {
     pub iquetail: usize,
     /// Optional `-timer` / `-avg` deathmatch level timer in tics (`p_spec.c`).
     pub level_timer_tics: Option<i32>,
+    /// Boom `-frags` deathmatch frag limit count (`P_SPAWN`/`P_UPDATE`).
+    pub boom_level_frag_limit: Option<i32>,
     /// Active mutable game tables (Vanilla defaults or DeH/BEX patched).
     pub tables: GameTables,
+    /// Boom v2.02 state (RNG/options/compatibility); only consulted when
+    /// `compat.contains(CompatFlags::BOOM_BASE)`.
+    pub boom: BoomState,
+    /// Boom `P_USER.C` global `onground` (last value set by `P_MovePlayer` /
+    /// `P_DeathThink`; shared across players and consulted by `P_CalcHeight`
+    /// and `P_HitSlideLine`).
+    pub boom_onground: bool,
 }
 
 impl Level {
@@ -331,10 +393,57 @@ impl Level {
         Self::from_map_lumps_with_options(lumps, 3, false)
     }
 
+    /// cl9 `P_Random(pr_class)` dispatch: uses the Boom per-class RNG when
+    /// `BOOM_RNG` is active, otherwise the exact Vanilla `DoomRng` path.
+    ///
+    /// `rng.trace` is the transient telemetry flag shared by both paths; in
+    /// cl9 it prints DSDA-compatible `[RNG]` lines for non-`pr_misc` classes.
+    #[inline]
+    #[track_caller]
+    pub fn p_random(&mut self, rng: &mut DoomRng, class: crate::boom::PrClass) -> u8 {
+        if self.compat.contains(CompatFlags::BOOM_RNG) {
+            let demo_insurance = self.boom.options.demo_insurance;
+            let gametic = self.game_time;
+            let levelstarttic = self.boom.levelstarttic;
+            let trace = rng.trace;
+            let value =
+                self.boom
+                    .rng
+                    .p_random(class, demo_insurance, gametic, levelstarttic);
+            if trace && class != crate::boom::PrClass::PrMisc {
+                // Match DSDA `P_Random_Traced` telemetry formatting.
+                let index = self.boom.rng.rnd_index();
+                let legacytable = crate::rng::RNDTABLE[index as usize];
+                let loc = std::panic::Location::caller();
+                let path = loc.file();
+                let base = path.rsplit(|c| c == '/' || c == '\\').next().unwrap_or(path);
+                eprintln!(
+                    "[RNG] prnd={} val={} class={} @ {}:{}",
+                    index,
+                    legacytable,
+                    class as u32,
+                    base,
+                    loc.line()
+                );
+            }
+            value
+        } else {
+            rng.p_random()
+        }
+    }
+
     /// Parse `TEXTURE1` and optional `TEXTURE2` heights for Vanilla `raiseToTexture` (`r_data.c`).
     pub fn apply_overrun_config(&mut self, cfg: crate::demo::DemoOverrunConfig) {
-        self.overrun_spechit_emulate = cfg.spechit_emulate;
-        self.overrun_intercept_emulate = cfg.intercept_emulate;
+        if self.compat.contains(CompatFlags::BOOM_BASE) {
+            // DSDA applies `overrun_*_emulate` only when `demo_compatibility`
+            // is true; cl9 has no demo_compatibility and Boom v2.02 uses
+            // dynamic spechit/intercept lists.
+            self.overrun_spechit_emulate = false;
+            self.overrun_intercept_emulate = false;
+        } else {
+            self.overrun_spechit_emulate = cfg.spechit_emulate;
+            self.overrun_intercept_emulate = cfg.intercept_emulate;
+        }
     }
 
     pub fn load_texture_heights(&mut self, stack: &WadStack) {
@@ -372,6 +481,157 @@ impl Level {
                     first_set = true;
                 }
                 self.texture_heights.insert(name, fixed_h);
+            }
+        }
+    }
+
+    /// Boom `P_InitSwitchList` (`P_SWITCH.C:68`): parse the last `SWITCHES`
+    /// lump in the stack, or fall back to Boom's built-in default switch list
+    /// when no lump exists. `episode` is 1 shareware, 2 registered/retail DOOM,
+    /// or 3 commercial.
+    pub fn load_boom_switches(&mut self, stack: &WadStack, episode: i16) {
+        self.boom_switch_pairs = Some(crate::switches::load_boom_switch_pairs(stack, episode));
+    }
+
+    /// Boom cl9 sidedef overloading (`P_LoadLineDefs`, `P_LoadSideDefs2`,
+    /// `P_LoadLineDefs2`; `P_SETUP.C:496-606`):
+    /// - copy each nonzero linedef special to its front sidedef;
+    /// - resolve 242 sidedefs as colormap indices on the side's sector and
+    ///   clear the consumed side texture;
+    /// - resolve 260 sidedefs as a translucency filter lump name and record
+    ///   the line's `tranlump` (0 = main TRANMAP, >0 = custom stack lump+1);
+    /// - sync the duplicated LineDef texture names from the resolved sidedefs.
+    ///
+    /// Only runs for cl9 (`BOOM_LOADING`); cl2-4 must retain raw texture names.
+    pub fn load_boom_side_specials(&mut self, stack: &WadStack) {
+        if !self.compat.contains(CompatFlags::BOOM_LOADING) {
+            return;
+        }
+        let lumps = crate::boom::BoomLumpIndex::new(stack);
+
+        // `P_LoadLineDefs`: only the front sidedef is ever overloaded.
+        for line in &self.lines {
+            if line.special != 0 {
+                let front = line.sidenum[0];
+                if front >= 0 {
+                    if let Some(side) = self.sides.get_mut(front as usize) {
+                        side.special = line.special as i32;
+                    }
+                }
+            }
+        }
+
+        // `P_LoadSideDefs2`: process sidedefs in map order, since each 242
+        // sidedef unconditionally overwrites its sector's map fields.
+        for side_idx in 0..self.sides.len() {
+            let special = self.sides[side_idx].special;
+            match special {
+                242 => {
+                    let sector_idx = self.sides[side_idx].sector;
+                    let bottom = self.sides[side_idx].bottom_tex;
+                    let middle = self.sides[side_idx].mid_tex;
+                    let top = self.sides[side_idx].top_tex;
+                    let bottom_map = lumps.colormap_num_for_name(&bottom);
+                    let mid_map = lumps.colormap_num_for_name(&middle);
+                    let top_map = lumps.colormap_num_for_name(&top);
+                    if let Some(sec) = self.sectors.get_mut(sector_idx) {
+                        sec.bottommap = if bottom_map < 0 { 0 } else { bottom_map };
+                        sec.midmap = if mid_map < 0 { 0 } else { mid_map };
+                        sec.topmap = if top_map < 0 { 0 } else { top_map };
+                    }
+                    let side = &mut self.sides[side_idx];
+                    if bottom_map >= 0 {
+                        side.bottom_tex = [0; 8];
+                    }
+                    if mid_map >= 0 {
+                        side.mid_tex = [0; 8];
+                    }
+                    if top_map >= 0 {
+                        side.top_tex = [0; 8];
+                    }
+                }
+                260 => {
+                    let middle = self.sides[side_idx].mid_tex;
+                    if middle == crate::boom::BOOM_TRANMAP_NAME {
+                        self.sides[side_idx].special = 0;
+                        self.sides[side_idx].mid_tex = [0; 8];
+                    } else if let Some(lump) = lumps.global_lump(&middle) {
+                        if lump.size == 65536 {
+                            let encoded = lump
+                                .stack_index
+                                .and_then(|idx| i32::try_from(idx).ok())
+                                .and_then(|idx| idx.checked_add(1));
+                            if let Some(encoded) = encoded {
+                                self.sides[side_idx].special = encoded;
+                                self.sides[side_idx].mid_tex = [0; 8];
+                            } else {
+                                self.sides[side_idx].special = 0;
+                            }
+                        } else {
+                            self.sides[side_idx].special = 0;
+                        }
+                    } else {
+                        self.sides[side_idx].special = 0;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // LineDefs mirror sidedef textures in this engine; refresh them after
+        // overloading so switches/height lookups use the resolved textures.
+        for line_idx in 0..self.lines.len() {
+            let front = self.lines[line_idx].sidenum[0];
+            let back = self.lines[line_idx].sidenum[1];
+            let front_tex = if front >= 0 {
+                self.sides
+                    .get(front as usize)
+                    .map(|s| (s.top_tex, s.mid_tex, s.bottom_tex))
+                    .unwrap_or(([0; 8], [0; 8], [0; 8]))
+            } else {
+                ([0; 8], [0; 8], [0; 8])
+            };
+            let back_tex = if back >= 0 {
+                self.sides
+                    .get(back as usize)
+                    .map(|s| (s.top_tex, s.mid_tex, s.bottom_tex))
+                    .unwrap_or(([0; 8], [0; 8], [0; 8]))
+            } else {
+                ([0; 8], [0; 8], [0; 8])
+            };
+            let line = &mut self.lines[line_idx];
+            line.front_top_tex = front_tex.0;
+            line.front_mid_tex = front_tex.1;
+            line.front_bot_tex = front_tex.2;
+            line.back_top_tex = back_tex.0;
+            line.back_mid_tex = back_tex.1;
+            line.back_bot_tex = back_tex.2;
+        }
+
+        // `P_LoadLineDefs2` special 260: tag 0 affects only this line, while
+        // a nonzero tag assigns `tranlump` to every line sharing that tag.
+        for line_idx in 0..self.lines.len() {
+            if self.lines[line_idx].special != 260 {
+                continue;
+            }
+            let front = self.lines[line_idx].sidenum[0];
+            let lump = if front >= 0 {
+                self.sides
+                    .get(front as usize)
+                    .map(|s| s.special)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            if self.lines[line_idx].tag == 0 {
+                self.lines[line_idx].tranlump = lump;
+            } else {
+                let tag = self.lines[line_idx].tag;
+                for line in &mut self.lines {
+                    if line.tag == tag {
+                        line.tranlump = lump;
+                    }
+                }
             }
         }
     }
@@ -443,6 +703,31 @@ impl Level {
         tables: GameTables,
         rng: &mut DoomRng,
     ) -> Option<Self> {
+        Self::from_map_lumps_with_netgame_tables_boom(
+            lumps,
+            skill,
+            nomonsters,
+            net,
+            compat,
+            tables,
+            BoomState::default(),
+            rng,
+        )
+    }
+
+    /// cl9 loader variant: install the Boom state (options/RNG/levelstarttic)
+    /// before `P_LoadThings` consumes any RNG during map thing/player spawn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_map_lumps_with_netgame_tables_boom(
+        lumps: &MapLumps,
+        skill: u8,
+        nomonsters: bool,
+        net: crate::player::NetGameConfig,
+        compat: CompatFlags,
+        tables: GameTables,
+        boom: BoomState,
+        rng: &mut DoomRng,
+    ) -> Option<Self> {
         let blockmap = Blockmap::parse(&lumps.blockmap)?;
 
         let vertexes: Vec<Vertex> = lumps
@@ -462,10 +747,24 @@ impl Level {
                 ceiling_height: Fixed::from_int(s.ceiling_height as i32),
                 light_level: s.light_level,
                 special: s.special,
+                oldspecial: s.special,
+                stairlock: 0,
+                prev_sec: -1,
+                next_sec: -1,
                 tag: s.tag,
                 floor_pic: s.floor_pic,
                 ceiling_pic: s.ceiling_pic,
                 ceiling_is_sky: is_sky_flat(&s.ceiling_pic),
+                heightsec: None,
+                floor_xoffs: Fixed::ZERO,
+                floor_yoffs: Fixed::ZERO,
+                ceiling_xoffs: Fixed::ZERO,
+                ceiling_yoffs: Fixed::ZERO,
+                floorlightsec: None,
+                ceilinglightsec: None,
+                bottommap: 0,
+                midmap: 0,
+                topmap: 0,
                 has_special_data: false,
                 lines: Vec::new(),
                 soundtarget: None,
@@ -488,6 +787,7 @@ impl Level {
                     bottom_tex: s.bottom_texture,
                     mid_tex: s.mid_texture,
                     sector,
+                    special: 0,
                 }
             })
             .collect();
@@ -574,6 +874,7 @@ impl Level {
                 back_mid_tex,
                 back_bot_tex,
                 sidenum: mld.sidenum,
+                tranlump: -1,
                 valid_count: 0,
             });
         }
@@ -696,8 +997,24 @@ impl Level {
         }
 
         let num_blocks = (blockmap.width as usize).saturating_mul(blockmap.height as usize);
-        let fast_monsters = skill == 4;
-        let totalsecret = sectors.iter().filter(|s| s.special == 9).count() as u32;
+        // cl9: Boom `G_SetFastParms` mutates table state tics before map load;
+        // the dynamic vanilla multiplier must not be applied a second time.
+        let fast_monsters = skill == 4 && !compat.contains(CompatFlags::BOOM_BASE);
+        let num_sectors = sectors.len();
+        let totalsecret = if compat.contains(CompatFlags::BOOM_LOADING) {
+            // Boom `P_SpawnSpecials` (`P_SPEC.C:2409-2447`): extended
+            // `SECRET_MASK` sectors count, and ordinary sector type 9 counts
+            // only when no generalized high bits are present.
+            sectors
+                .iter()
+                .filter(|s| {
+                    (s.special & crate::boom::SECRET_MASK) != 0
+                        || ((s.special & 31) == 9 && s.special < 32)
+                })
+                .count() as u32
+        } else {
+            sectors.iter().filter(|s| s.special == 9).count() as u32
+        };
         let mut level = Self {
             vertexes,
             sectors,
@@ -720,9 +1037,14 @@ impl Level {
             thinker_order: Vec::new(),
             doors: Vec::new(),
             floors: Vec::new(),
+            elevators: Vec::new(),
             plats: Vec::new(),
             ceilings: Vec::new(),
             lights: Vec::new(),
+            friction_thinkers: Vec::new(),
+            scrollers: Vec::new(),
+            pushers: Vec::new(),
+            boom_touch: BoomTouching::new(num_sectors),
             buttons: Vec::new(),
             missiles: Vec::new(),
             puffs: Vec::new(),
@@ -733,13 +1055,18 @@ impl Level {
             exit_requested: None,
             valid_count: 1,
             level_time: 0,
-            game_time: 0,
+            game_time: if compat.contains(CompatFlags::BOOM_BASE) {
+                boom.levelstarttic
+            } else {
+                0
+            },
             floatok: false,
             spechit_reset: false,
             overrun_spechit_emulate: true,
             overrun_intercept_emulate: true,
             texture_heights: HashMap::new(),
             texture0_height: Fixed::from_int(64),
+            boom_switch_pairs: None,
             total_secrets: 0,
             totalkills: 0,
             killcount: 0,
@@ -769,7 +1096,10 @@ impl Level {
             iquehead: 0,
             iquetail: 0,
             level_timer_tics: None,
+            boom_level_frag_limit: None,
             tables,
+            boom,
+            boom_onground: false,
         };
 
         let skill_bit: i16 = match skill {
@@ -801,7 +1131,11 @@ impl Level {
                 }
             }
             if mt.thing_type == 11 {
-                if level.deathmatchstarts.len() < MAX_DEATHMATCH_STARTS {
+                // Boom `P_SpawnMapThing` (`P_MOBJ.C:811-835`) removed the
+                // fixed 10-start cap; Vanilla keeps the original limit.
+                if compat.contains(CompatFlags::BOOM_LOADING)
+                    || level.deathmatchstarts.len() < MAX_DEATHMATCH_STARTS
+                {
                     level.deathmatchstarts.push(MapThingSpawn {
                         x: mt.x,
                         y: mt.y,
@@ -819,7 +1153,7 @@ impl Level {
                 if !level.playeringame[p_idx] {
                     continue;
                 }
-                let lastlook = (rng.p_random() % 4) as u8;
+                let lastlook = (level.p_random(rng, PrClass::PrLastlook) % 4) as u8;
                 let is_last = lumps.things.iter().rposition(|t| t.thing_type == mt.thing_type) == Some(mt_idx);
                 if !is_last || p_idx != console_idx {
                     let x = Fixed::from_int(mt.x as i32);
@@ -853,12 +1187,15 @@ impl Level {
                         height: Fixed(info.height),
                         flags: info.flags,
                         health: info.spawnhealth,
+                        friction: crate::boom::ORIG_FRICTION,
+                        movefactor: crate::boom::ORIG_FRICTION_FACTOR,
                         movedir: 0,
                         movecount: 0,
                         reactiontime: if skill == 4 { 0 } else { info.reactiontime },
                         threshold: 0,
                         lastlook,
                         target: None,
+                        lastenemy: None,
                         tracer: None,
                         bprev: None,
                         bnext: None,
@@ -915,6 +1252,16 @@ impl Level {
             if !level.netgame && (mt.options & 16) != 0 {
                 continue;
             }
+            if compat.contains(CompatFlags::BOOM_LOADING) {
+                // Boom `P_SpawnMapThing` (`P_MOBJ.C:855-863`): "not
+                // deathmatch" (32) and "not cooperative" (64) flags.
+                if level.netgame && level.deathmatch != 0 && (mt.options & 32) != 0 {
+                    continue;
+                }
+                if level.netgame && level.deathmatch == 0 && (mt.options & 64) != 0 {
+                    continue;
+                }
+            }
             // Skill filter
             if (mt.options & skill_bit) == 0 {
                 continue;
@@ -927,7 +1274,7 @@ impl Level {
 
             // Teleport destination (`MT_TELEPORTMAN`, doomednum 14)
             if mt.thing_type == 14 {
-                let _ = rng.p_random(); // `P_SpawnMobj` `lastlook`
+                let _ = level.p_random(rng, PrClass::PrLastlook); // `P_SpawnMobj` `lastlook`
                 let deg = mt.angle.rem_euclid(360) as u32;
                 let angle = ANG45.wrapping_mul(deg / 45);
                 level.teleport_dests.push(TeleportDest { x, y, angle, sector: sec_idx });
@@ -937,15 +1284,36 @@ impl Level {
             let Some(mobj_type) = level.tables.mobj_type_by_doomednum(mt.thing_type) else {
                 continue;
             };
-            let info = &level.tables.mobjinfo[mobj_type as usize];
-            // Vanilla `p_mobj.c:764`: suppress `MF_NOTDMATCH` (keys) in deathmatch
-            if level.deathmatch != 0 && (info.flags & crate::things::MF_NOTDMATCH) != 0 {
+            // Boom's MT_PUSH/MT_PULL tail entries are visible to the shared
+            // doomednum lookup; never spawn them on vanilla levels.
+            if matches!(mobj_type, MobjType::MT_PUSH | MobjType::MT_PULL)
+                && !level.compat.contains(CompatFlags::BOOM_LOADING)
+            {
                 continue;
             }
-            if nomonsters && (mobj_type == MobjType::MT_SKULL || (info.flags & MF_COUNTKILL) != 0) {
+            let info_idx = mobj_type as usize;
+            let info_flags = level.tables.mobjinfo[info_idx].flags;
+            // Vanilla `p_mobj.c:764`: suppress `MF_NOTDMATCH` (keys) in deathmatch
+            if level.deathmatch != 0 && (info_flags & crate::things::MF_NOTDMATCH) != 0 {
+                continue;
+            }
+            if nomonsters && (mobj_type == MobjType::MT_SKULL || (info_flags & MF_COUNTKILL) != 0) {
                 continue;
             }
 
+            let thing_idx = level.things.len();
+            // `P_SpawnMobj` consumes `lastlook`; `P_SpawnMapThing` then randomizes tics.
+            let lastlook = (level.p_random(rng, PrClass::PrLastlook) % 4) as u8;
+            let spawnstate = level.tables.mobjinfo[info_idx].spawnstate;
+            let base_tics = level.tables.state_tics(spawnstate, fast_monsters);
+            let tics = if base_tics > 0 {
+                1 + (level.p_random(rng, PrClass::PrSpawnthing) as i32 % base_tics)
+            } else {
+                base_tics
+            };
+
+            let info = &level.tables.mobjinfo[info_idx];
+            let st = &level.tables.states[spawnstate as usize];
             let sec = &level.sectors[sec_idx];
             let floorz = sec.floor_height;
             let ceilingz = sec.ceiling_height;
@@ -953,16 +1321,6 @@ impl Level {
                 ceilingz - Fixed(info.height)
             } else {
                 floorz
-            };
-
-            let thing_idx = level.things.len();
-            let lastlook = (rng.p_random() % 4) as u8; // `P_SpawnMobj` `lastlook = P_Random() % MAXPLAYERS`
-            let st = &level.tables.states[info.spawnstate as usize];
-            let base_tics = level.tables.state_tics(info.spawnstate, fast_monsters);
-            let tics = if base_tics > 0 {
-                1 + (rng.p_random() as i32 % base_tics) // `P_SpawnMapThing` (`p_mobj.c:788`)
-            } else {
-                base_tics
             };
             let mut flags = info.flags;
             if (flags & MF_COUNTKILL) != 0 {
@@ -998,12 +1356,15 @@ impl Level {
                 height: Fixed(info.height),
                 flags,
                 health: info.spawnhealth,
+                friction: crate::boom::ORIG_FRICTION,
+                movefactor: crate::boom::ORIG_FRICTION_FACTOR,
                 movedir: 0,
                 movecount: 0,
                 reactiontime: if skill == 4 { 0 } else { info.reactiontime },
                 threshold: 0,
                 lastlook,
                 target: None,
+                lastenemy: None,
                 tracer: None,
                 bprev: None,
                 bnext: None,
@@ -1034,6 +1395,18 @@ impl Level {
         }
 
         spawn_sector_light_specials(&mut level, rng);
+        if level.compat.contains(CompatFlags::BOOM_SCROLLERS) {
+            crate::boom::spawn_boom_scrollers(&mut level);
+        }
+        if level.compat.contains(CompatFlags::BOOM_MOVE) {
+            crate::boom::spawn_boom_friction(&mut level);
+        }
+        if level.compat.contains(CompatFlags::BOOM_PUSHERS) {
+            crate::boom::spawn_boom_pushers(&mut level);
+        }
+        if level.compat.contains(CompatFlags::BOOM_LOADING) {
+            crate::boom::spawn_boom_property_lines(&mut level);
+        }
         Some(level)
     }
 
@@ -1057,6 +1430,11 @@ impl Level {
                 self.things[next_idx].sprev = Some(thing_idx);
             }
             self.sectors[sec_idx].thinglist = Some(thing_idx);
+            if self.compat.contains(CompatFlags::BOOM_MOVE) {
+                // Boom `P_SetThingPosition` -> `P_CreateSecNodeList`
+                // (`P_MAP.C:265-295`); vanilla leaves touching lists unused.
+                crate::boom::boom_touch_set_mobj(self, thing_idx);
+            }
         }
 
         if (flags & MF_NOBLOCKMAP) == 0 {
@@ -1169,6 +1547,8 @@ impl Level {
         mo.height = body.height;
         mo.radius = body.radius;
         mo.health = body.mobj_health;
+        mo.friction = body.friction;
+        mo.movefactor = body.movefactor;
         if crate::cheats::player_noclip(body) {
             mo.flags |= crate::things::MF_NOCLIP;
         } else {
@@ -1233,6 +1613,9 @@ impl Level {
         let pi = body.player_index;
         if pi == self.consoleplayer {
             self.set_player_block_position(body.x, body.y);
+            if self.compat.contains(CompatFlags::BOOM_MOVE) {
+                crate::boom::boom_touch_set_player(self, body);
+            }
         } else if let Some(mi) = self.player_mobj.get(pi).copied().flatten() {
             self.refresh_player_mirror(mi, body);
             self.set_thing_position(mi);
@@ -1358,20 +1741,59 @@ impl Level {
         }
     }
 
-    /// Vanilla `P_FindLowestCeilingSurrounding` (`p_spec.c`).
-    pub fn find_lowest_ceiling_surrounding(&self, sector_idx: usize) -> Fixed {
-        let mut height = Fixed(i32::MAX);
-        for &line_idx in &self.sectors[sector_idx].lines {
-            let ld = &self.lines[line_idx];
+    /// Boom cl9 uses `compatibility` (runtime header/cheat flag) to choose
+    /// between Vanilla and Boom height sentinels/two-sidedness rules.
+    #[inline]
+    fn boom_surrounding_heights(&self) -> bool {
+        self.compat.contains(CompatFlags::BOOM_SPECIALS) && !self.boom.compatibility
+    }
+
+    /// Boom `twoSided` (`P_SPEC.C:225-236`): cl9 without `compatibility`
+    /// checks the actual second sidedef instead of the `ML_TWOSIDED` flag.
+    #[inline]
+    fn line_two_sided_for_search(&self, ld: &LineDef) -> bool {
+        if self.boom_surrounding_heights() {
+            ld.sidenum[1] >= 0
+        } else {
+            (ld.flags & ML_TWOSIDED) != 0
+        }
+    }
+
+    /// Boom `getNextSector` (`P_SPEC.C:246-266`).
+    #[inline]
+    fn next_sector_across(&self, ld: &LineDef, sector_idx: usize) -> Option<usize> {
+        if !self.boom_surrounding_heights() {
             if (ld.flags & ML_TWOSIDED) == 0 {
-                continue;
+                return None;
             }
-            let other_idx = if ld.front_sector == Some(sector_idx) {
+            return if ld.front_sector == Some(sector_idx) {
                 ld.back_sector
             } else {
                 ld.front_sector
             };
-            if let Some(oi) = other_idx {
+        }
+        if ld.front_sector == Some(sector_idx) {
+            if ld.back_sector != Some(sector_idx) {
+                ld.back_sector
+            } else {
+                None
+            }
+        } else {
+            ld.front_sector
+        }
+    }
+
+    /// Vanilla `P_FindLowestCeilingSurrounding` (`p_spec.c`); Boom cl9 uses
+    /// `32000*FRACUNIT` when `compatibility` is false.
+    pub fn find_lowest_ceiling_surrounding(&self, sector_idx: usize) -> Fixed {
+        let mut height = if self.boom_surrounding_heights() {
+            Fixed(32000 * FRACUNIT)
+        } else {
+            Fixed(i32::MAX)
+        };
+        for &line_idx in &self.sectors[sector_idx].lines {
+            let ld = &self.lines[line_idx];
+            if let Some(oi) = self.next_sector_across(ld, sector_idx) {
                 if self.sectors[oi].ceiling_height < height {
                     height = self.sectors[oi].ceiling_height;
                 }
@@ -1380,20 +1802,17 @@ impl Level {
         height
     }
 
-    /// Vanilla `P_FindHighestCeilingSurrounding` (`p_spec.c`).
+    /// Vanilla `P_FindHighestCeilingSurrounding` (`p_spec.c`); Boom cl9 uses
+    /// `-32000*FRACUNIT` when `compatibility` is false.
     pub fn find_highest_ceiling_surrounding(&self, sector_idx: usize) -> Fixed {
-        let mut height = Fixed::ZERO;
+        let mut height = if self.boom_surrounding_heights() {
+            Fixed(-32000 * FRACUNIT)
+        } else {
+            Fixed::ZERO
+        };
         for &line_idx in &self.sectors[sector_idx].lines {
             let ld = &self.lines[line_idx];
-            if (ld.flags & ML_TWOSIDED) == 0 {
-                continue;
-            }
-            let other_idx = if ld.front_sector == Some(sector_idx) {
-                ld.back_sector
-            } else {
-                ld.front_sector
-            };
-            if let Some(oi) = other_idx {
+            if let Some(oi) = self.next_sector_across(ld, sector_idx) {
                 if self.sectors[oi].ceiling_height > height {
                     height = self.sectors[oi].ceiling_height;
                 }
@@ -1407,15 +1826,7 @@ impl Level {
         let mut floor = self.sectors[sector_idx].floor_height;
         for &line_idx in &self.sectors[sector_idx].lines {
             let ld = &self.lines[line_idx];
-            if (ld.flags & ML_TWOSIDED) == 0 {
-                continue;
-            }
-            let other_idx = if ld.front_sector == Some(sector_idx) {
-                ld.back_sector
-            } else {
-                ld.front_sector
-            };
-            if let Some(oi) = other_idx {
+            if let Some(oi) = self.next_sector_across(ld, sector_idx) {
                 if self.sectors[oi].floor_height < floor {
                     floor = self.sectors[oi].floor_height;
                 }
@@ -1424,20 +1835,17 @@ impl Level {
         floor
     }
 
-    /// Vanilla `P_FindHighestFloorSurrounding` (`p_spec.c`).
+    /// Vanilla `P_FindHighestFloorSurrounding` (`p_spec.c`); Boom cl9 uses
+    /// `-32000*FRACUNIT` when `compatibility` is false.
     pub fn find_highest_floor_surrounding(&self, sector_idx: usize) -> Fixed {
-        let mut floor = Fixed(-500 * FRACUNIT);
+        let mut floor = if self.boom_surrounding_heights() {
+            Fixed(-32000 * FRACUNIT)
+        } else {
+            Fixed(-500 * FRACUNIT)
+        };
         for &line_idx in &self.sectors[sector_idx].lines {
             let ld = &self.lines[line_idx];
-            if (ld.flags & ML_TWOSIDED) == 0 {
-                continue;
-            }
-            let other_idx = if ld.front_sector == Some(sector_idx) {
-                ld.back_sector
-            } else {
-                ld.front_sector
-            };
-            if let Some(oi) = other_idx {
+            if let Some(oi) = self.next_sector_across(ld, sector_idx) {
                 if self.sectors[oi].floor_height > floor {
                     floor = self.sectors[oi].floor_height;
                 }
@@ -1455,6 +1863,21 @@ impl Level {
     /// minimum searches all 22 stored entries. Vudu previously broke at 20
     /// entries, which picked the wrong target height on PRCP MAP25 sector 383.
     pub fn find_next_highest_floor(&self, sector_idx: usize, current_height: Fixed) -> Fixed {
+        if self.compat.contains(CompatFlags::BOOM_SPECIALS) {
+            // Boom `P_FindNextHighestFloor` (`P_SPEC.C:343-363`): Killough's
+            // dynamic scan replaces the Vanilla fixed-array overflow behavior.
+            let mut best: Option<Fixed> = None;
+            for &line_idx in &self.sectors[sector_idx].lines {
+                let ld = &self.lines[line_idx];
+                if let Some(oi) = self.next_sector_across(ld, sector_idx) {
+                    let h = self.sectors[oi].floor_height;
+                    if h > current_height && best.map_or(true, |b| h < b) {
+                        best = Some(h);
+                    }
+                }
+            }
+            return best.unwrap_or(current_height);
+        }
         const MAX_ADJOINING_SECTORS: usize = 20;
         let mut heights = Vec::new();
         let mut height = current_height;
@@ -1487,12 +1910,165 @@ impl Level {
         heights.into_iter().min().unwrap_or(current_height)
     }
 
-    /// Vanilla `P_FindSectorFromLineTag` (`p_spec.c`).
+    /// Boom `P_FindNextLowestFloor` (`P_SPEC.C:374`).
+    pub fn find_next_lowest_floor(&self, sector_idx: usize, current_height: Fixed) -> Fixed {
+        let mut best: Option<Fixed> = None;
+        for &line_idx in &self.sectors[sector_idx].lines {
+            let ld = &self.lines[line_idx];
+            if let Some(oi) = self.next_sector_across(ld, sector_idx) {
+                let h = self.sectors[oi].floor_height;
+                if h < current_height && best.map_or(true, |b| h > b) {
+                    best = Some(h);
+                }
+            }
+        }
+        best.unwrap_or(current_height)
+    }
+
+    /// Boom `P_FindNextLowestCeiling` (`P_SPEC.C:405`).
+    pub fn find_next_lowest_ceiling(&self, sector_idx: usize, current_height: Fixed) -> Fixed {
+        let mut best: Option<Fixed> = None;
+        for &line_idx in &self.sectors[sector_idx].lines {
+            let ld = &self.lines[line_idx];
+            if let Some(oi) = self.next_sector_across(ld, sector_idx) {
+                let h = self.sectors[oi].ceiling_height;
+                if h < current_height && best.map_or(true, |b| h > b) {
+                    best = Some(h);
+                }
+            }
+        }
+        best.unwrap_or(current_height)
+    }
+
+    /// Boom `P_FindNextHighestCeiling` (`P_SPEC.C:436`).
+    pub fn find_next_highest_ceiling(&self, sector_idx: usize, current_height: Fixed) -> Fixed {
+        let mut best: Option<Fixed> = None;
+        for &line_idx in &self.sectors[sector_idx].lines {
+            let ld = &self.lines[line_idx];
+            if let Some(oi) = self.next_sector_across(ld, sector_idx) {
+                let h = self.sectors[oi].ceiling_height;
+                if h > current_height && best.map_or(true, |b| h < b) {
+                    best = Some(h);
+                }
+            }
+        }
+        best.unwrap_or(current_height)
+    }
+
+    #[inline]
+    fn empty_side_texture(raw: &[u8; 8]) -> bool {
+        raw[0] == 0 || raw[0] == b'-'
+    }
+
+    /// Boom `P_FindShortestTextureAround` (`P_SPEC.C:536`): texture 0
+    /// (`-`) is a placeholder and skipped.
+    pub fn find_shortest_texture_around(&self, sector_idx: usize) -> Fixed {
+        let mut minsize = if self.boom_surrounding_heights() {
+            Fixed(32000 * FRACUNIT)
+        } else {
+            Fixed(i32::MAX)
+        };
+        for &line_idx in &self.sectors[sector_idx].lines {
+            let ld = &self.lines[line_idx];
+            if !self.line_two_sided_for_search(ld) {
+                continue;
+            }
+            for raw in [&ld.front_bot_tex, &ld.back_bot_tex] {
+                if !Self::empty_side_texture(raw) {
+                    let h = self.texture_height(raw);
+                    if h < minsize {
+                        minsize = h;
+                    }
+                }
+            }
+        }
+        minsize
+    }
+
+    /// Boom `P_FindShortestUpperAround` (`P_SPEC.C:575`): texture 0 (`-`)
+    /// is a placeholder and skipped.
+    pub fn find_shortest_upper_around(&self, sector_idx: usize) -> Fixed {
+        let mut minsize = if self.boom_surrounding_heights() {
+            Fixed(32000 * FRACUNIT)
+        } else {
+            Fixed(i32::MAX)
+        };
+        for &line_idx in &self.sectors[sector_idx].lines {
+            let ld = &self.lines[line_idx];
+            if !self.line_two_sided_for_search(ld) {
+                continue;
+            }
+            for raw in [&ld.front_top_tex, &ld.back_top_tex] {
+                if !Self::empty_side_texture(raw) {
+                    let h = self.texture_height(raw);
+                    if h < minsize {
+                        minsize = h;
+                    }
+                }
+            }
+        }
+        minsize
+    }
+
+    /// Boom `P_FindModelFloorSector` (`P_SPEC.C:617`): first adjacent sector
+    /// in sector line order whose floor matches `floordestheight`.
+    pub fn find_model_floor_sector(
+        &self,
+        floordestheight: Fixed,
+        sector_idx: usize,
+    ) -> Option<usize> {
+        for &line_idx in &self.sectors[sector_idx].lines {
+            let ld = &self.lines[line_idx];
+            if !self.line_two_sided_for_search(ld) {
+                continue;
+            }
+            if let Some(sec) = self.next_sector_across(ld, sector_idx) {
+                if self.sectors[sec].floor_height == floordestheight {
+                    return Some(sec);
+                }
+            }
+        }
+        None
+    }
+
+    /// Boom `P_FindModelCeilingSector` (`P_SPEC.C:660`): first adjacent
+    /// sector in sector line order whose ceiling matches `ceildestheight`.
+    pub fn find_model_ceiling_sector(
+        &self,
+        ceildestheight: Fixed,
+        sector_idx: usize,
+    ) -> Option<usize> {
+        for &line_idx in &self.sectors[sector_idx].lines {
+            let ld = &self.lines[line_idx];
+            if !self.line_two_sided_for_search(ld) {
+                continue;
+            }
+            if let Some(sec) = self.next_sector_across(ld, sector_idx) {
+                if self.sectors[sec].ceiling_height == ceildestheight {
+                    return Some(sec);
+                }
+            }
+        }
+        None
+    }
+
+    /// Vanilla `P_FindSectorFromLineTag` (`p_spec.c`). Boom's tag hash chains
+    /// preserve ascending sector index order for equal tags.
     pub fn find_sectors_by_tag(&self, tag: i16) -> Vec<usize> {
         self.sectors
             .iter()
             .enumerate()
             .filter_map(|(i, s)| (s.tag == tag).then_some(i))
+            .collect()
+    }
+
+    /// Boom `P_FindLineFromLineTag` (`P_SPEC.C:705`): ascending line index
+    /// order matching Boom's prepended tag chains.
+    pub fn find_lines_by_tag(&self, tag: i16) -> Vec<usize> {
+        self.lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| (l.tag == tag).then_some(i))
             .collect()
     }
 
@@ -1511,6 +2087,13 @@ impl Level {
             return true;
         };
         let mut pos = (offset_raw as u16) as usize;
+        // Boom `P_BlockLinesIterator` (`P_MAPUTL.C:385-390`): cl9 has
+        // `demo_compatibility == false`, so skip the list's starting 0
+        // delimiter instead of treating it as linedef 0. Vanilla keeps the
+        // old behavior bit-identically.
+        if self.compat.contains(CompatFlags::BOOM_MOVE) {
+            pos = pos.wrapping_add(1);
+        }
 
         while let Some(&raw_line_idx) = self.blockmap.lump.get(pos) {
             pos += 1;
@@ -1708,14 +2291,7 @@ impl Level {
             self.retarget_player_references(players, p_idx, corpse_idx);
             // Vanilla `G_CheckSpot` (`doom_og/g_game.c:871-875`) moves the
             // detached old player mobj into `bodyque`.
-            let slot = self.bodyqueslot % BODYQUESIZE;
-            if self.bodyqueslot >= BODYQUESIZE {
-                if let Some(evict) = self.bodyque[slot] {
-                    crate::mobj::remove_mobj(self, evict);
-                }
-            }
-            self.bodyque[slot] = Some(corpse_idx);
-            self.bodyqueslot += 1;
+            self.queue_player_corpse(corpse_idx);
             players[p_idx].reborn_with_tables(&self.tables);
             // Vanilla `G_DoReborn` leaves the old `MT_PLAYER` mobj in its
             // original thinker slot; it keeps sliding, cycling its death
@@ -1746,7 +2322,7 @@ impl Level {
         let floorz = self.sectors[sec_idx].floor_height;
         let ceilingz = self.sectors[sec_idx].ceiling_height;
         let angle = ANG45.wrapping_mul((mthing.angle / 45) as u32);
-        let lastlook = (rng.p_random() % 4) as u8; // `P_SpawnMobj` `lastlook`
+        let lastlook = (self.p_random(rng, PrClass::PrLastlook) % 4) as u8; // `P_SpawnMobj` `lastlook`
 
         let p = &mut players[p_idx];
         p.x = x;
@@ -1766,6 +2342,9 @@ impl Level {
         p.health = 100;
         // `P_SpawnPlayer` (`p_mobj.c:673`): `mobj->health = p->health`.
         p.mobj_health = p.health;
+        // `P_SpawnMobj` initializes a fresh mobj's friction/movefactor.
+        p.friction = crate::boom::ORIG_FRICTION;
+        p.movefactor = crate::boom::ORIG_FRICTION_FACTOR;
         p.player_state = crate::player::PlayerState::Live;
         // Vanilla `P_SpawnPlayer` creates a fresh `MT_PLAYER` via `P_SpawnMobj`,
         // which initializes state/tics from `mobjinfo[MT_PLAYER].spawnstate`.
@@ -1807,12 +2386,15 @@ impl Level {
                 height: Fixed(info.height),
                 flags: info.flags,
                 health: info.spawnhealth,
+                friction: crate::boom::ORIG_FRICTION,
+                movefactor: crate::boom::ORIG_FRICTION_FACTOR,
                 movedir: 0,
                 movecount: 0,
                 reactiontime: if self.skill == 4 { 0 } else { info.reactiontime },
                 threshold: 0,
                 lastlook,
                 target: None,
+                lastenemy: None,
                 tracer: None,
                 bprev: None,
                 bnext: None,
@@ -1871,12 +2453,15 @@ impl Level {
             height: old_body.height,
             flags,
             health: old_body.mobj_health,
+            friction: old_body.friction,
+            movefactor: old_body.movefactor,
             movedir: 0,
             movecount: 0,
             reactiontime: info.reactiontime,
             threshold: 0,
             lastlook: 0,
             target: None,
+            lastenemy: None,
             tracer: None,
             bprev: None,
             bnext: None,
@@ -1925,6 +2510,42 @@ impl Level {
         }
     }
 
+    /// Queue/retire a replaced player body (`G_CheckSpot` bodyqueue logic).
+    /// Vanilla uses a fixed 32-slot ring; cl9 uses Boom's `bodyquesize`
+    /// (`max_player_corpse`): 0 removes the body immediately, negative means no
+    /// limit (keep it, no eviction), positive limits the ring.
+    fn queue_player_corpse(&mut self, corpse_idx: usize) {
+        if self.compat.contains(CompatFlags::BOOM_BASE) {
+            let limit = self.boom.max_player_corpse;
+            if limit > 0 {
+                let cap = limit as usize;
+                if cap <= BODYQUESIZE {
+                    let slot = self.bodyqueslot % cap;
+                    // Boom evicts whatever currently occupies the ring slot
+                    // before storing the new corpse.
+                    if let Some(evict) = self.bodyque[slot] {
+                        crate::mobj::remove_mobj(self, evict);
+                    }
+                    self.bodyque[slot] = Some(corpse_idx);
+                    self.bodyqueslot = (slot + 1) % cap;
+                }
+                // `cap > BODYQUESIZE`: keep all bodies (no eviction in arena).
+            } else if limit == 0 {
+                crate::mobj::remove_mobj(self, corpse_idx);
+            }
+            // Negative limit: unlimited, keep the body without queueing it.
+            return;
+        }
+        let slot = self.bodyqueslot % BODYQUESIZE;
+        if self.bodyqueslot >= BODYQUESIZE {
+            if let Some(evict) = self.bodyque[slot] {
+                crate::mobj::remove_mobj(self, evict);
+            }
+        }
+        self.bodyque[slot] = Some(corpse_idx);
+        self.bodyqueslot += 1;
+    }
+
     /// Vanilla `G_CheckSpot` (`doom_og/g_game.c:844-889`).
     pub fn check_spot(
         &mut self,
@@ -1949,9 +2570,19 @@ impl Level {
             self.pbodies[console] = Some(players[console]);
         }
         let radius = players[p_idx].radius;
-        let spot_free =
+        let spot_free = if self.compat.contains(CompatFlags::BOOM_MOVE) {
+            crate::collision::check_position_forced_solid(
+                self,
+                Some(&mut players[p_idx]),
+                x,
+                y,
+                radius,
+            )
+            .is_some()
+        } else {
             crate::collision::check_position(self, Some(&mut players[p_idx]), x, y, radius)
-                .is_some();
+                .is_some()
+        };
         if stash_console {
             self.pbodies[console] = None;
         }
@@ -1961,14 +2592,7 @@ impl Level {
 
         // Queue old corpse into `bodyque` if respawning
         if let Some(old_idx) = players[p_idx].thing_idx.take() {
-            let slot = self.bodyqueslot % BODYQUESIZE;
-            if self.bodyqueslot >= BODYQUESIZE {
-                if let Some(evict) = self.bodyque[slot] {
-                    crate::mobj::remove_mobj(self, evict);
-                }
-            }
-            self.bodyque[slot] = Some(old_idx);
-            self.bodyqueslot += 1;
+            self.queue_player_corpse(old_idx);
         }
 
         // Spawn teleport fog (`MT_TFOG`) 20 units ahead of spawn point
@@ -2009,7 +2633,7 @@ impl Level {
             let mut chosen: Option<MapThingSpawn> = None;
             if selections >= 4 {
                 for _ in 0..20 {
-                    let i = (rng.p_random() as usize) % selections;
+                    let i = (self.p_random(rng, PrClass::PrDmspawn) as usize) % selections;
                     let spot = self.deathmatchstarts[i];
                     let sx = Fixed::from_int(spot.x as i32);
                     let sy = Fixed::from_int(spot.y as i32);
@@ -2064,12 +2688,15 @@ impl Level {
                     height: Fixed(info.height),
                     flags: info.flags,
                     health: info.spawnhealth,
+                    friction: crate::boom::ORIG_FRICTION,
+                    movefactor: crate::boom::ORIG_FRICTION_FACTOR,
                     movedir: 0,
                     movecount: 0,
                     reactiontime: if self.skill == 4 { 0 } else { info.reactiontime },
                     threshold: 0,
                     lastlook,
                     target: None,
+                    lastenemy: None,
                     tracer: None,
                     bprev: None,
                     bnext: None,
@@ -2105,7 +2732,7 @@ impl Level {
         let selections = self.deathmatchstarts.len();
         if selections >= 4 {
             for _ in 0..20 {
-                let i = (rng.p_random() as usize) % selections;
+                let i = (self.p_random(rng, PrClass::PrDmspawn) as usize) % selections;
                 let spot = self.deathmatchstarts[i];
                 if self.check_spot(players, p_idx, &spot, rng) {
                     let _ = self.spawn_player_at_start(players, p_idx, &spot, rng);

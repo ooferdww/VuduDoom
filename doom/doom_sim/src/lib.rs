@@ -1,3 +1,4 @@
+pub mod boom;
 pub mod cheats;
 pub mod collision;
 pub mod compat;

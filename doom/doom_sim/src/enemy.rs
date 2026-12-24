@@ -2,6 +2,7 @@
 
 use doom_wad::map::{ML_SOUNDBLOCK, ML_TWOSIDED};
 
+use crate::boom::PrClass;
 use crate::collision::{
     aim_line_attack_from, check_position_mobj, line_attack_from, spawn_puff, try_move_mobj,
     MELEERANGE, MISSILERANGE,
@@ -121,7 +122,7 @@ fn target_is_shootable(level: &Level, body: &PlayerBody, t: TargetRef) -> bool {
 #[inline]
 fn target_has_shadow(level: &Level, body: &PlayerBody, t: TargetRef) -> bool {
     match t {
-        TargetRef::Player(pi) => crate::player::pbody(level, body, pi).invisibility_tics > 0,
+        TargetRef::Player(pi) => crate::player::pbody(level, body, pi).invisibility_tics != 0,
         TargetRef::Mobj(i) => (level.things[i].flags & MF_SHADOW) != 0,
     }
 }
@@ -296,7 +297,7 @@ pub fn check_missile_range(
         dist = 160;
     }
 
-    if (rng.p_random() as i32) < dist {
+    if (level.p_random(rng, PrClass::PrMissrange) as i32) < dist {
         return false;
     }
 
@@ -327,7 +328,7 @@ pub fn p_move(
     let tryx = Fixed(x.0.wrapping_add(speed.wrapping_mul(XSPEED[movedir as usize])));
     let tryy = Fixed(y.0.wrapping_add(speed.wrapping_mul(YSPEED[movedir as usize])));
 
-    let res = try_move_mobj(level, body, actor_idx, tryx, tryy, rng);
+    let res = try_move_mobj(level, body, actor_idx, tryx, tryy, false, rng);
     if !res.moved {
         let flags = level.things[actor_idx].flags;
         // Vanilla global `floatok` (`doom_og/p_map.c:55`; `P_Move` tests it at
@@ -359,9 +360,16 @@ pub fn p_move(
             let special = level.lines[line_idx].special;
             let flags = level.lines[line_idx].flags;
             let _ = (special, flags);
-            if crate::doors::use_special_line_mobj(level, line_idx) {
+            if crate::doors::use_special_line_mobj(level, body, actor_idx, line_idx, rng) {
                 good = true;
             }
+        }
+        if level.compat.contains(CompatFlags::BOOM_AI) {
+            // Boom `P_Move` (`P_ENEMY.C:271`): after opening a special line,
+            // 3/4 of the time retry a different direction unless compatibility.
+            return good
+                && (level.boom.compatibility
+                    || (level.p_random(rng, PrClass::PrTrywalk) & 3) != 0);
         }
         return good;
     } else {
@@ -384,7 +392,8 @@ pub fn try_walk(
     if !p_move(level, body, actor_idx, rng) {
         return false;
     }
-    level.things[actor_idx].movecount = (rng.p_random() & 15) as i32;
+    level.things[actor_idx].movecount =
+        (level.p_random(rng, PrClass::PrTrywalk) & 15) as i32;
     true
 }
 
@@ -434,7 +443,9 @@ pub fn new_chase_dir(
     }
 
     // Try other directions (P_Random() > 200 is ALWAYS evaluated first!)
-    if rng.p_random() > 200 || deltay.wrapping_abs() > deltax.wrapping_abs() {
+    if level.p_random(rng, PrClass::PrNewchase) > 200
+        || deltay.wrapping_abs() > deltax.wrapping_abs()
+    {
         d.swap(1, 2);
     }
 
@@ -467,7 +478,7 @@ pub fn new_chase_dir(
     }
 
     // Randomly determine direction of search
-    if (rng.p_random() & 1) != 0 {
+    if (level.p_random(rng, PrClass::PrNewchasedir) & 1) != 0 {
         for tdir in DI_EAST..=DI_SOUTHEAST {
             if tdir != turnaround {
                 level.things[actor_idx].movedir = tdir;
@@ -505,7 +516,14 @@ pub fn look_for_players(
     actor_idx: usize,
     allaround: bool,
 ) -> bool {
+    let smartypants = level.compat.contains(CompatFlags::BOOM_AI)
+        && level.boom.options.monsters_remember;
     let stop = level.things[actor_idx].lastlook.wrapping_sub(1) & 3;
+    let look_limit = if smartypants {
+        crate::player::MAXPLAYERS
+    } else {
+        2
+    };
     let mut c = 0;
 
     loop {
@@ -514,8 +532,8 @@ pub fn look_for_players(
             let pi = ll as usize;
             let prev_c = c;
             c += 1;
-            if prev_c == 2 || ll == stop {
-                return false;
+            if prev_c == look_limit || ll == stop {
+                break;
             }
             let pb = *crate::player::pbody(level, body, pi);
 
@@ -542,6 +560,25 @@ pub fn look_for_players(
         }
         level.things[actor_idx].lastlook = (ll + 1) & 3;
     }
+
+    // Boom `P_LookForPlayers` (`P_ENEMY.C:469-475`): if no player is visible
+    // and `monsters_remember` is enabled, fall back to the last known enemy.
+    if smartypants {
+        if let Some(le) = level.things[actor_idx].lastenemy {
+            let health = match le {
+                TargetRef::Player(pi) => crate::player::pbody(level, body, pi).mobj_health,
+                TargetRef::Mobj(li) => {
+                    level.things.get(li).map(|mo| mo.health).unwrap_or(0)
+                }
+            };
+            if health > 0 {
+                level.things[actor_idx].target = Some(le);
+                level.things[actor_idx].lastenemy = None;
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -581,12 +618,14 @@ pub fn a_look(level: &mut Level, body: &mut PlayerBody, actor_idx: usize, rng: &
     let info = level.tables.mobjinfo[mobj_type as usize];
     if info.seesound != SfxId::None {
         let sound = match info.seesound {
-            SfxId::Posit1 | SfxId::Posit2 | SfxId::Posit3 => match rng.p_random() % 3 {
-                0 => SfxId::Posit1,
-                1 => SfxId::Posit2,
-                _ => SfxId::Posit3,
-            },
-            SfxId::Bgsit1 | SfxId::Bgsit2 => match rng.p_random() % 2 {
+            SfxId::Posit1 | SfxId::Posit2 | SfxId::Posit3 => {
+                match level.p_random(rng, PrClass::PrSee) % 3 {
+                    0 => SfxId::Posit1,
+                    1 => SfxId::Posit2,
+                    _ => SfxId::Posit3,
+                }
+            }
+            SfxId::Bgsit1 | SfxId::Bgsit2 => match level.p_random(rng, PrClass::PrSee) % 2 {
                 0 => SfxId::Bgsit1,
                 _ => SfxId::Bgsit2,
             },
@@ -700,7 +739,7 @@ pub fn a_chase(level: &mut Level, body: &mut PlayerBody, actor_idx: usize, rng: 
     }
 
     // Make active sound
-    if info.activesound != SfxId::None && rng.p_random() < 3 {
+    if info.activesound != SfxId::None && level.p_random(rng, PrClass::PrSee) < 3 {
         emit_mobj_sound(level, actor_idx, info.activesound);
     }
 }
@@ -718,8 +757,8 @@ pub fn a_face_target(level: &mut Level, body: &PlayerBody, actor_idx: usize, rng
     let mut an = point_to_angle2(ax, ay, tx, ty);
 
     if target_has_shadow(level, body, target) {
-        let r1 = rng.p_random() as i32;
-        let r2 = rng.p_random() as i32;
+        let r1 = level.p_random(rng, PrClass::PrFacetarget) as i32;
+        let r2 = level.p_random(rng, PrClass::PrFacetarget) as i32;
         an = an.wrapping_add(((r1 - r2) << 21) as u32);
     }
 
@@ -747,10 +786,10 @@ pub fn a_pos_attack(level: &mut Level, body: &mut PlayerBody, actor_idx: usize, 
     );
 
     emit_mobj_sound(level, actor_idx, SfxId::Pistol);
-    let r1 = rng.p_random() as i32;
-    let r2 = rng.p_random() as i32;
+    let r1 = level.p_random(rng, PrClass::PrPosattack) as i32;
+    let r2 = level.p_random(rng, PrClass::PrPosattack) as i32;
     angle = angle.wrapping_add(((r1 - r2) << 20) as u32);
-    let damage = ((rng.p_random() as i32 % 5) + 1) * 3;
+    let damage = ((level.p_random(rng, PrClass::PrPosattack) as i32 % 5) + 1) * 3;
     line_attack_from(
         TargetRef::Mobj(actor_idx),
         body,
@@ -786,10 +825,10 @@ pub fn a_spos_attack(
     );
 
     for _ in 0..3 {
-        let r1 = rng.p_random() as i32;
-        let r2 = rng.p_random() as i32;
+        let r1 = level.p_random(rng, PrClass::PrSposattack) as i32;
+        let r2 = level.p_random(rng, PrClass::PrSposattack) as i32;
         let angle = bangle.wrapping_add(((r1 - r2) << 20) as u32);
-        let damage = ((rng.p_random() as i32 % 5) + 1) * 3;
+        let damage = ((level.p_random(rng, PrClass::PrSposattack) as i32 % 5) + 1) * 3;
         line_attack_from(
             TargetRef::Mobj(actor_idx),
             body,
@@ -825,10 +864,10 @@ pub fn a_cpos_attack(
         MISSILERANGE,
     );
 
-    let r1 = rng.p_random() as i32;
-    let r2 = rng.p_random() as i32;
+    let r1 = level.p_random(rng, PrClass::PrCposattack) as i32;
+    let r2 = level.p_random(rng, PrClass::PrCposattack) as i32;
     let angle = bangle.wrapping_add(((r1 - r2) << 20) as u32);
-    let damage = ((rng.p_random() as i32 % 5) + 1) * 3;
+    let damage = ((level.p_random(rng, PrClass::PrCposattack) as i32 % 5) + 1) * 3;
     line_attack_from(
         TargetRef::Mobj(actor_idx),
         body,
@@ -850,7 +889,7 @@ pub fn a_cpos_refire(
 ) {
     a_face_target(level, body, actor_idx, rng);
 
-    if rng.p_random() < 40 {
+    if level.p_random(rng, PrClass::PrCposrefire) < 40 {
         return;
     }
 
@@ -876,7 +915,7 @@ pub fn a_spid_refire(
 ) {
     a_face_target(level, body, actor_idx, rng);
 
-    if rng.p_random() < 10 {
+    if level.p_random(rng, PrClass::PrSpidrefire) < 10 {
         return;
     }
 
@@ -931,7 +970,7 @@ pub fn a_troop_attack(
     a_face_target(level, body, actor_idx, rng);
     if check_melee_range(level, body, actor_idx) {
         emit_mobj_sound(level, actor_idx, SfxId::Claw);
-        let damage = ((rng.p_random() as i32 % 8) + 1) * 3;
+        let damage = ((level.p_random(rng, PrClass::PrTroopattack) as i32 % 8) + 1) * 3;
         damage_mobj(
             level,
             body,
@@ -965,7 +1004,7 @@ pub fn a_sarg_attack(
     };
     a_face_target(level, body, actor_idx, rng);
     if check_melee_range(level, body, actor_idx) {
-        let damage = ((rng.p_random() as i32 % 10) + 1) * 4;
+        let damage = ((level.p_random(rng, PrClass::PrSargattack) as i32 % 10) + 1) * 4;
         damage_mobj(
             level,
             body,
@@ -990,7 +1029,7 @@ pub fn a_head_attack(
     };
     a_face_target(level, body, actor_idx, rng);
     if check_melee_range(level, body, actor_idx) {
-        let damage = ((rng.p_random() as i32 % 6) + 1) * 10;
+        let damage = ((level.p_random(rng, PrClass::PrHeadattack) as i32 % 6) + 1) * 10;
         damage_mobj(
             level,
             body,
@@ -1045,7 +1084,7 @@ pub fn a_bruis_attack(
     };
     if check_melee_range(level, body, actor_idx) {
         emit_mobj_sound(level, actor_idx, SfxId::Claw);
-        let damage = ((rng.p_random() as i32 % 8) + 1) * 10;
+        let damage = ((level.p_random(rng, PrClass::PrBruisattack) as i32 % 8) + 1) * 10;
         damage_mobj(
             level,
             body,
@@ -1121,7 +1160,8 @@ pub fn a_tracer(level: &mut Level, body: &PlayerBody, actor_idx: usize, rng: &mu
         rng,
     );
     level.things[th_idx].momz = Fixed(FRACUNIT);
-    let tics = level.things[th_idx].tics - (rng.p_random() & 3) as i32;
+    let base_tics = level.things[th_idx].tics;
+    let tics = base_tics - (level.p_random(rng, PrClass::PrTracer) & 3) as i32;
     level.things[th_idx].tics = tics.max(1);
 
     // Adjust direction
@@ -1188,7 +1228,7 @@ pub fn a_skel_fist(
     };
     a_face_target(level, body, actor_idx, rng);
     if check_melee_range(level, body, actor_idx) {
-        let damage = ((rng.p_random() as i32 % 10) + 1) * 6;
+        let damage = ((level.p_random(rng, PrClass::PrSkelfist) as i32 % 10) + 1) * 6;
         emit_mobj_sound(level, actor_idx, SfxId::Skepch);
         damage_mobj(
             level,
@@ -1369,14 +1409,19 @@ pub fn a_pain_shoot_skull(
     angle: u32,
     rng: &mut DoomRng,
 ) {
-    // Count total active MT_SKULL on the level (Vanilla limit: `count > 20` -> abort)
-    let count = level
-        .things
-        .iter()
-        .filter(|m| m.active && m.mobj_type == MobjType::MT_SKULL)
-        .count();
-    if count > 20 {
-        return;
+    let boom_ai = level.compat.contains(CompatFlags::BOOM_AI);
+    let boom_compat = boom_ai && level.boom.compatibility;
+    // Count total active MT_SKULL on the level (Vanilla/Boom compatibility
+    // limit: `count > 20` -> abort; non-compatibility Boom removes the cap).
+    if !boom_ai || boom_compat {
+        let count = level
+            .things
+            .iter()
+            .filter(|m| m.active && m.mobj_type == MobjType::MT_SKULL)
+            .count();
+        if count > 20 {
+            return;
+        }
     }
 
     let actor_radius = level.tables.mobjinfo[level.things[actor_idx].mobj_type as usize].radius;
@@ -1391,9 +1436,40 @@ pub fn a_pain_shoot_skull(
     let y = ay + prestep.mul(fine_sine(angle));
     let z = Fixed(az.0 + 8 * FRACUNIT);
 
+    if boom_ai && !boom_compat && crate::boom::check_sides(level, ax, ay, x, y) {
+        return;
+    }
+
     let new_idx = spawn_mobj(level, x, y, z, MobjType::MT_SKULL, rng);
 
-    if !try_move_mobj(level, body, new_idx, x, y, rng).moved {
+    if boom_ai && !boom_compat {
+        let (nz, nh, ss_idx) = {
+            let skull = &level.things[new_idx];
+            (skull.z, skull.height, skull.subsector)
+        };
+        let sec_idx = level
+            .subsectors
+            .get(ss_idx)
+            .map(|ss| ss.sector)
+            .unwrap_or(0);
+        let ceiling = level.sectors[sec_idx].ceiling_height;
+        let floor = level.sectors[sec_idx].floor_height;
+        if nz.0 > ceiling.0.wrapping_sub(nh.0) || nz.0 < floor.0 {
+            // Boom `A_PainShootSkull`: kill a skull spawned outside its sector.
+            damage_mobj(
+                level,
+                body,
+                TargetRef::Mobj(new_idx),
+                Some(TargetRef::Mobj(actor_idx)),
+                Some(TargetRef::Mobj(actor_idx)),
+                10000,
+                rng,
+            );
+            return;
+        }
+    }
+
+    if !try_move_mobj(level, body, new_idx, x, y, false, rng).moved {
         damage_mobj(
             level,
             body,
@@ -1447,6 +1523,8 @@ pub fn a_vile_chase(
     actor_idx: usize,
     rng: &mut DoomRng,
 ) {
+    let boom_ai = level.compat.contains(CompatFlags::BOOM_AI);
+    let boom_compat = boom_ai && level.boom.compatibility;
     let movedir = level.things[actor_idx].movedir;
     if movedir != DI_NODIR && movedir < 8 {
         let (ax, ay, speed) = {
@@ -1493,12 +1571,31 @@ pub fn a_vile_chase(
                         continue;
                     }
 
-                    // Vanilla `PIT_VileCheck`: zero momentum before P_CheckPosition, restore height unconditionally
+                    // `PIT_VileCheck`: zero momentum before P_CheckPosition.
+                    // Boom `!compatibility` tests the raised monster's real
+                    // size with MF_SOLID set; compatibility/vanilla restore
+                    // the crushed height only temporarily.
                     level.things[ti].momx = Fixed::ZERO;
                     level.things[ti].momy = Fixed::ZERO;
-                    level.things[ti].height = Fixed(level.things[ti].height.0 << 2);
-                    let fits = check_position_mobj(level, body, ti, tx, ty, rng).is_some();
-                    level.things[ti].height = Fixed(level.things[ti].height.0 >> 2);
+                    let fits = if boom_ai && !boom_compat {
+                        let saved_height = level.things[ti].height;
+                        let saved_radius = level.things[ti].radius;
+                        level.things[ti].height = Fixed(tinfo.height);
+                        level.things[ti].radius = Fixed(tinfo.radius);
+                        level.things[ti].flags |= MF_SOLID;
+                        let fits =
+                            check_position_mobj(level, body, ti, tx, ty, rng).is_some();
+                        level.things[ti].height = saved_height;
+                        level.things[ti].radius = saved_radius;
+                        level.things[ti].flags &= !MF_SOLID;
+                        fits
+                    } else {
+                        level.things[ti].height = Fixed(level.things[ti].height.0 << 2);
+                        let fits =
+                            check_position_mobj(level, body, ti, tx, ty, rng).is_some();
+                        level.things[ti].height = Fixed(level.things[ti].height.0 >> 2);
+                        fits
+                    };
 
                     if !fits {
                         continue;
@@ -1515,7 +1612,13 @@ pub fn a_vile_chase(
 
                     let info = level.tables.mobjinfo[level.things[ti].mobj_type as usize];
                     set_mobj_state(level, body, ti, info.raisestate, rng);
-                    level.things[ti].height = Fixed(level.things[ti].height.0 << 2);
+                    if boom_ai && !boom_compat {
+                        // Boom ghost bug fix: restore full info dimensions.
+                        level.things[ti].height = Fixed(info.height);
+                        level.things[ti].radius = Fixed(info.radius);
+                    } else {
+                        level.things[ti].height = Fixed(level.things[ti].height.0 << 2);
+                    }
                     level.things[ti].flags = info.flags;
                     level.things[ti].health = info.spawnhealth;
                     level.things[ti].target = None;
@@ -1666,12 +1769,14 @@ pub fn a_scream(level: &mut Level, actor_idx: usize, rng: &mut DoomRng) {
     let info = level.tables.mobjinfo[mobj_type as usize];
     let sound = match info.deathsound {
         SfxId::None => return,
-        SfxId::Podth1 | SfxId::Podth2 | SfxId::Podth3 => match rng.p_random() % 3 {
-            0 => SfxId::Podth1,
-            1 => SfxId::Podth2,
-            _ => SfxId::Podth3,
-        },
-        SfxId::Bgdth1 | SfxId::Bgdth2 => match rng.p_random() % 2 {
+        SfxId::Podth1 | SfxId::Podth2 | SfxId::Podth3 => {
+            match level.p_random(rng, PrClass::PrScream) % 3 {
+                0 => SfxId::Podth1,
+                1 => SfxId::Podth2,
+                _ => SfxId::Podth3,
+            }
+        }
+        SfxId::Bgdth1 | SfxId::Bgdth2 => match level.p_random(rng, PrClass::PrScream) % 2 {
             0 => SfxId::Bgdth1,
             _ => SfxId::Bgdth2,
         },
@@ -1836,6 +1941,12 @@ pub fn a_boss_death(level: &mut Level, body: &PlayerBody, actor_idx: usize) {
 
 /// Vanilla `A_BrainAwake` (`doom_og/p_enemy.c:1813-1840`).
 pub fn a_brain_awake(level: &mut Level) {
+    if level.compat.contains(CompatFlags::BOOM_AI) {
+        // Boom v2.02 (`P_ENEMY.C:1626-1669`): targets are initialized at
+        // level setup/save load; `A_BrainAwake` only plays the wakeup sound.
+        level.emit_sound(SfxId::Bossit, SoundOrigin::Global);
+        return;
+    }
     level.brain_targets.clear();
     level.brain_target_on = 0;
 
@@ -1865,11 +1976,14 @@ pub fn a_brain_scream(
     let end_x = mx + 320 * FRACUNIT;
     while x < end_x {
         let y = my - 320 * FRACUNIT;
-        let z = 128 + (rng.p_random() as i32) * 2 * FRACUNIT;
+        let z = 128 + (level.p_random(rng, PrClass::PrBrainscream) as i32) * 2 * FRACUNIT;
         let th_idx = spawn_mobj(level, Fixed(x), Fixed(y), Fixed(z), MobjType::MT_ROCKET, rng);
-        level.things[th_idx].momz = Fixed((rng.p_random() as i32) * 512);
+        let momz = (level.p_random(rng, PrClass::PrBrainscream) as i32) * 512;
+        level.things[th_idx].momz = Fixed(momz);
         set_mobj_state(level, body, th_idx, StateNum::S_BRAINEXPLODE1, rng);
-        let tics = level.things[th_idx].tics - (rng.p_random() & 7) as i32;
+        let base_tics = level.things[th_idx].tics;
+        let tics =
+            base_tics - (level.p_random(rng, PrClass::PrBrainscream) & 7) as i32;
         level.things[th_idx].tics = tics.max(1);
         x += FRACUNIT * 8;
     }
@@ -1885,15 +1999,17 @@ pub fn a_brain_explode(
     rng: &mut DoomRng,
 ) {
     let (mx, my) = (level.things[actor_idx].x.0, level.things[actor_idx].y.0);
-    let r1 = rng.p_random() as i32;
-    let r2 = rng.p_random() as i32;
+    let r1 = level.p_random(rng, PrClass::PrBrainexp) as i32;
+    let r2 = level.p_random(rng, PrClass::PrBrainexp) as i32;
     let x = mx + (r1 - r2) * 2048;
     let y = my;
-    let z = 128 + (rng.p_random() as i32) * 2 * FRACUNIT;
+    let z = 128 + (level.p_random(rng, PrClass::PrBrainexp) as i32) * 2 * FRACUNIT;
     let th_idx = spawn_mobj(level, Fixed(x), Fixed(y), Fixed(z), MobjType::MT_ROCKET, rng);
-    level.things[th_idx].momz = Fixed((rng.p_random() as i32) * 512);
+    let momz = (level.p_random(rng, PrClass::PrBrainexp) as i32) * 512;
+    level.things[th_idx].momz = Fixed(momz);
     set_mobj_state(level, body, th_idx, StateNum::S_BRAINEXPLODE1, rng);
-    let tics = level.things[th_idx].tics - (rng.p_random() & 7) as i32;
+    let base_tics = level.things[th_idx].tics;
+    let tics = base_tics - (level.p_random(rng, PrClass::PrBrainexp) & 7) as i32;
     level.things[th_idx].tics = tics.max(1);
 }
 
@@ -1909,6 +2025,11 @@ pub fn a_brain_spit(
     actor_idx: usize,
     rng: &mut DoomRng,
 ) {
+    if level.compat.contains(CompatFlags::BOOM_AI) && level.brain_targets.is_empty() {
+        // Boom `A_BrainSpit` (`P_ENEMY.C:1712-1715`) checks for targets
+        // before toggling the easy-skill spit parity.
+        return;
+    }
     level.brain_easy = !level.brain_easy;
     if level.skill <= 1 && !level.brain_easy {
         return;
@@ -1977,7 +2098,7 @@ pub fn a_spawn_fly(
     emit_mobj_sound(level, fog_idx, SfxId::Telept);
 
     // Randomly select monster to spawn
-    let r = rng.p_random();
+    let r = level.p_random(rng, PrClass::PrSpawnfly);
     let mtype = if r < 50 {
         MobjType::MT_TROOP
     } else if r < 90 {

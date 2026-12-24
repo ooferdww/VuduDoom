@@ -129,6 +129,32 @@ pub fn music_for_level(mode: GameMode, episode: u8, map: u8) -> MusicId {
     }
 }
 
+/// Boom `musicenum_t` index (`S_SOUND.H:104-172`) to `MusicId`. Indices
+/// 1..=67 match `MusicId`'s declaration order (`mus_None` = 0 is excluded).
+pub fn music_for_boom_idmusnum(idmusnum: i32) -> Option<MusicId> {
+    const BOOM_MUSIC: [MusicId; 67] = [
+        MusicId::E1m1, MusicId::E1m2, MusicId::E1m3, MusicId::E1m4, MusicId::E1m5,
+        MusicId::E1m6, MusicId::E1m7, MusicId::E1m8, MusicId::E1m9,
+        MusicId::E2m1, MusicId::E2m2, MusicId::E2m3, MusicId::E2m4, MusicId::E2m5,
+        MusicId::E2m6, MusicId::E2m7, MusicId::E2m8, MusicId::E2m9,
+        MusicId::E3m1, MusicId::E3m2, MusicId::E3m3, MusicId::E3m4, MusicId::E3m5,
+        MusicId::E3m6, MusicId::E3m7, MusicId::E3m8, MusicId::E3m9,
+        MusicId::Inter, MusicId::Intro, MusicId::Bunny, MusicId::Victor, MusicId::Introa,
+        MusicId::Runnin, MusicId::Stalks, MusicId::Countd, MusicId::Betwee, MusicId::Doom,
+        MusicId::TheDa, MusicId::Shawn, MusicId::Ddtblu, MusicId::InCit, MusicId::Dead,
+        MusicId::Stlks2, MusicId::Theda2, MusicId::Doom2, MusicId::Ddtbl2, MusicId::Runni2,
+        MusicId::Dead2, MusicId::Stlks3, MusicId::Romero, MusicId::Shawn2, MusicId::Messag,
+        MusicId::Count2, MusicId::Ddtbl3, MusicId::Ampie, MusicId::Theda3, MusicId::Adrian,
+        MusicId::Messg2, MusicId::Romer2, MusicId::Tense, MusicId::Shawn3, MusicId::Openin,
+        MusicId::Evil, MusicId::Ultima, MusicId::ReadM, MusicId::Dm2ttl, MusicId::Dm2int,
+    ];
+    if (1..=67).contains(&idmusnum) {
+        Some(BOOM_MUSIC[(idmusnum - 1) as usize])
+    } else {
+        None
+    }
+}
+
 /// Vanilla title/demo screen music (`doom_og/d_main.c:476-479`).
 pub fn title_music(mode: GameMode) -> MusicId {
     if mode == GameMode::Commercial {
@@ -785,13 +811,31 @@ impl DoomSound {
 
     /// Stop all playing world/level sounds and start level music (`S_Start`).
     pub fn start_level(&mut self, stack: &WadStack, mode: GameMode, episode: u8, map: u8) {
+        self.start_level_with_idmus(stack, mode, episode, map, -1);
+    }
+
+    /// Boom `S_Start` (`S_SOUND.C:161-207`): when `idmusnum != -1`, the
+    /// remembered IDMUS track overrides the level's default music.
+    pub fn start_level_with_idmus(
+        &mut self,
+        stack: &WadStack,
+        mode: GameMode,
+        episode: u8,
+        map: u8,
+        idmusnum: i32,
+    ) {
         if let Ok(mut m) = self.mixer.lock() {
             for ch in &mut m.channels {
                 ch.stop();
             }
         }
         self.mus_paused = false;
-        let mnum = music_for_level(mode, episode, map);
+        let mnum = if idmusnum != -1 {
+            music_for_boom_idmusnum(idmusnum)
+                .unwrap_or_else(|| music_for_level(mode, episode, map))
+        } else {
+            music_for_level(mode, episode, map)
+        };
         self.change_music(stack, mnum, true);
     }
 

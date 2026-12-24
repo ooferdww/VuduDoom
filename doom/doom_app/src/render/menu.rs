@@ -288,6 +288,12 @@ pub struct Menu {
     last_on_load: usize,
     last_on_save: usize,
     selected_episode: u8,
+    /// cl9 (Boom v2.02) menu behavior: `M_StartControlPanel` resets the New
+    /// Game highlight from `startskill`, and selecting a skill persists
+    /// `default_skill` to the config (Boom `M_Responder` NewDef handling).
+    boom_menu: bool,
+    boom_start_skill: u8,
+    default_skill: i32,
 
     // Skull cursor animation (`M_Ticker`)
     skull_anim_counter: i32,
@@ -419,6 +425,9 @@ impl Menu {
             last_on_load: 0,
             last_on_save: 0,
             selected_episode: 1,
+            boom_menu: false,
+            boom_start_skill: 2,
+            default_skill: 3,
             skull_anim_counter: 10,
             which_skull: 0,
             draw_revision: 0,
@@ -498,6 +507,7 @@ impl Menu {
         self.show_fps = cfg.show_fps;
         self.aniso_flats = cfg.aniso_flats;
         self.always_run = cfg.always_run;
+        self.default_skill = cfg.default_skill.clamp(1, 5);
         self.fps_editor = None;
         self.display_area = display_area;
         if self.aspect_ratio == AspectRatio::SystemNative {
@@ -538,6 +548,13 @@ impl Menu {
         self.key_capture = None;
     }
 
+    /// Enable cl9 Boom menu semantics (`default_skill` / `-skill` New Game
+    /// highlight) with the startup `startskill` value (0-based).
+    pub fn configure_boom_menu(&mut self, boom: bool, start_skill: u8) {
+        self.boom_menu = boom;
+        self.boom_start_skill = start_skill.min(4);
+    }
+
     /// Copy the menu settings mirror back into `DoomConfig` (called when the
     /// app receives `MenuCommand::SettingsChanged` and at clean shutdown).
     pub fn write_to_config(&self, cfg: &mut DoomConfig) {
@@ -555,6 +572,9 @@ impl Menu {
         cfg.show_fps = self.show_fps;
         cfg.aniso_flats = self.aniso_flats;
         cfg.always_run = self.always_run;
+        if self.boom_menu {
+            cfg.default_skill = self.default_skill.clamp(1, 5);
+        }
         if self.aspect_ratio == AspectRatio::SystemNative
             || self.resolution_width == 0
             || self.resolution_height == 0
@@ -730,6 +750,11 @@ impl Menu {
     pub fn start_control_panel(&mut self) {
         if self.active {
             return;
+        }
+        if self.boom_menu {
+            // Boom `M_StartControlPanel` (`M_MENU.C:4722-4726`): make the New
+            // Game menu choice follow `-skill` / `default_skill`.
+            self.last_on_newgame = self.boom_start_skill as usize;
         }
         self.active = true;
         self.page = MenuPage::Main;
@@ -1222,27 +1247,30 @@ impl Menu {
         None
     }
 
-    /// Vanilla `M_Responder` (`m_menu.c:1349`).
-    pub fn handle_key(
+    /// Vanilla `M_Responder` (`m_menu.c:1349`). The boolean is whether the
+    /// menu consumed the key (`M_Responder` returned true), matching Boom's
+    /// `D_ProcessEvents` fall-through to `G_Responder` when false.
+    pub fn handle_key_with_consumed(
         &mut self,
         key: Key,
         in_game: bool,
         in_level: bool,
         netgame: bool,
         gametic: i32,
-    ) -> Option<MenuCommand> {
+        automap_active: bool,
+    ) -> (Option<MenuCommand>, bool) {
         // Conservatively treat every delivered menu key event as a visible
         // change; the paused-frame cache may redraw on the next frame.
         self.mark_draw_dirty();
         // 0. Active numeric editor (FPS Limit) intercepts every key so digits
         // do not trigger option alpha shortcuts or menu navigation.
         if self.fps_editor.is_some() {
-            return self.handle_fps_editor_key(key);
+            return (self.handle_fps_editor_key(key), true);
         }
 
         // 0b. Active save-description editor intercepts every key.
         if self.save_editor.is_some() {
-            return self.handle_save_editor_key(key);
+            return (self.handle_save_editor_key(key), true);
         }
 
         // 1. Active modal message takes priority
@@ -1258,7 +1286,9 @@ impl Menu {
                         | Key::Char('N')
                 )
             {
-                return None;
+                // Boom `M_Responder` returns false for other keys while a
+                // `messageNeedsInput` prompt is waiting.
+                return (None, false);
             }
             let action = self.message_action;
             self.active = self.message_last_active;
@@ -1271,24 +1301,26 @@ impl Menu {
             if accepted {
                 match action {
                     PromptAction::Nightmare => {
-                        return Some(MenuCommand::NewGame {
-                            skill: 4,
-                            episode: self.selected_episode,
-                            map: 1,
-                        });
+                        return (
+                            Some(MenuCommand::NewGame {
+                                skill: 4,
+                                episode: self.selected_episode,
+                                map: 1,
+                            }),
+                            true,
+                        );
                     }
                     PromptAction::EndGame => {
                         self.save_last_on();
-                        return Some(MenuCommand::EndGame);
+                        return (Some(MenuCommand::EndGame), true);
                     }
-                    PromptAction::Quit => return Some(MenuCommand::Quit),
+                    PromptAction::Quit => return (Some(MenuCommand::Quit), true),
                     PromptAction::OverwriteSave => {
                         if let Some(pending) = self.pending_prompt_save.take() {
                             self.pending_prompt_load_slot = None;
-                            return self.emit_save(
-                                pending.slot,
-                                pending.description,
-                                pending.quick,
+                            return (
+                                self.emit_save(pending.slot, pending.description, pending.quick),
+                                true,
                             );
                         }
                     }
@@ -1296,9 +1328,8 @@ impl Menu {
                         if let Some(pending) = self.pending_prompt_save.take() {
                             self.pending_prompt_load_slot = None;
                             self.pending_sound = Some(doom_sim::sound::SfxId::Swtchx);
-                            return self.emit_save(
-                                pending.slot,
-                                pending.description,
+                            return (
+                                self.emit_save(pending.slot, pending.description, true),
                                 true,
                             );
                         }
@@ -1307,7 +1338,7 @@ impl Menu {
                         self.pending_prompt_save = None;
                         if let Some(slot) = self.pending_prompt_load_slot.take() {
                             self.pending_sound = Some(doom_sim::sound::SfxId::Swtchx);
-                            return Some(MenuCommand::QuickLoad { slot });
+                            return (Some(MenuCommand::QuickLoad { slot }), true);
                         }
                     }
                     PromptAction::None => {}
@@ -1329,7 +1360,7 @@ impl Menu {
                 }
                 self.pending_prompt_load_slot = None;
             }
-            return None;
+            return (None, true);
         }
 
         // 1b. Active key-binding capture (Keyboard submenu) swallows all keys.
@@ -1337,22 +1368,44 @@ impl Menu {
             if key == Key::Escape {
                 self.key_capture = None;
                 self.pending_sound = Some(doom_sim::sound::SfxId::Swtchx);
-                return None;
+                return (None, true);
             }
             if is_reserved_key(key) {
-                return None;
+                return (None, true);
             }
             let Some(code) = platform_key_to_doom_code(key) else {
-                return None;
+                return (None, true);
             };
             let field = self.key_capture.take().unwrap();
             self.set_key_binding(field, code);
             self.pending_sound = Some(doom_sim::sound::SfxId::Swtchn);
-            return Some(MenuCommand::SettingsChanged);
+            return (Some(MenuCommand::SettingsChanged), true);
         }
 
         // 2. When menu is closed: F-key shortcuts & Escape to open
         if !self.active {
+            // Boom `M_Responder`: zoom keys fall through to `AM_Responder`
+            // while the automap is active.
+            if automap_active && matches!(key, Key::Minus | Key::Equals) {
+                return (None, false);
+            }
+            let menu_key = matches!(
+                key,
+                Key::Escape
+                    | Key::Minus
+                    | Key::Equals
+                    | Key::F1
+                    | Key::F2
+                    | Key::F3
+                    | Key::F4
+                    | Key::F5
+                    | Key::F6
+                    | Key::F7
+                    | Key::F8
+                    | Key::F9
+                    | Key::F10
+                    | Key::F11
+            );
             match key {
                 Key::Escape => {
                     self.start_control_panel();
@@ -1361,14 +1414,14 @@ impl Menu {
                     if self.screen_size > 0 {
                         self.screen_size -= 1;
                         self.pending_sound = Some(doom_sim::sound::SfxId::Stnmov);
-                        return Some(MenuCommand::SettingsChanged);
+                        return (Some(MenuCommand::SettingsChanged), true);
                     }
                 }
                 Key::Equals => {
                     if self.screen_size < 8 {
                         self.screen_size += 1;
                         self.pending_sound = Some(doom_sim::sound::SfxId::Stnmov);
-                        return Some(MenuCommand::SettingsChanged);
+                        return (Some(MenuCommand::SettingsChanged), true);
                     }
                 }
                 Key::F1 => {
@@ -1402,7 +1455,7 @@ impl Menu {
                 Key::F5 => {}
                 Key::F6 => {
                     self.pending_sound = Some(doom_sim::sound::SfxId::Swtchn);
-                    return self.quick_save(in_game, in_level, netgame);
+                    return (self.quick_save(in_game, in_level, netgame), true);
                 }
                 Key::F7 => {
                     if in_game {
@@ -1412,11 +1465,11 @@ impl Menu {
                 }
                 Key::F8 => {
                     self.toggle_messages();
-                    return Some(MenuCommand::SettingsChanged);
+                    return (Some(MenuCommand::SettingsChanged), true);
                 }
                 Key::F9 => {
                     self.pending_sound = Some(doom_sim::sound::SfxId::Swtchn);
-                    return self.quick_load(netgame);
+                    return (self.quick_load(netgame), true);
                 }
                 Key::F10 => {
                     self.prompt_quit(gametic);
@@ -1426,20 +1479,25 @@ impl Menu {
                     let key = format!("GAMMALVL{}", self.usegamma.min(4));
                     let msg = self.deh.string_text(&key);
                     self.pending_hud_message = Some((msg, true));
-                    return Some(MenuCommand::SettingsChanged);
+                    return (Some(MenuCommand::SettingsChanged), true);
                 }
                 _ => {}
             }
-            return None;
+            // Unrecognized keys pass through to `G_Responder` in Boom.
+            return (None, menu_key);
         }
 
         // 3. Menu is active: navigation & activation
         let items = self.page_items();
         let num_items = items.len();
         if num_items == 0 {
-            return None;
+            return (None, false);
         }
 
+        let navigation_key = matches!(
+            key,
+            Key::Down | Key::Up | Key::Left | Key::Right | Key::Enter | Key::Escape | Key::Backspace
+        );
         match key {
             Key::Down => {
                 let mut tries = 0;
@@ -1472,7 +1530,7 @@ impl Menu {
                     if let Some(field) = self.current_option_field() {
                         if self.adjust_option(field, 0) {
                             self.pending_sound = Some(doom_sim::sound::SfxId::Stnmov);
-                            return Some(MenuCommand::SettingsChanged);
+                            return (Some(MenuCommand::SettingsChanged), true);
                         }
                     }
                 }
@@ -1482,7 +1540,7 @@ impl Menu {
                     if let Some(field) = self.current_option_field() {
                         if self.adjust_option(field, 1) {
                             self.pending_sound = Some(doom_sim::sound::SfxId::Stnmov);
-                            return Some(MenuCommand::SettingsChanged);
+                            return (Some(MenuCommand::SettingsChanged), true);
                         }
                     }
                 }
@@ -1490,14 +1548,17 @@ impl Menu {
             Key::Enter => {
                 if items[self.item_on].status >= 1 {
                     if self.current_option_field().is_some() {
-                        return self.activate_option(in_game);
+                        return (self.activate_option(in_game), true);
                     }
                     if items[self.item_on].status == 2 {
                         // Legacy slider page (none currently) keeps its old behavior.
                         self.pending_sound = Some(doom_sim::sound::SfxId::Stnmov);
                     } else {
                         self.pending_sound = Some(doom_sim::sound::SfxId::Pistol);
-                        return self.activate_item(in_game, in_level, netgame, gametic);
+                        return (
+                            self.activate_item(in_game, in_level, netgame, gametic),
+                            true,
+                        );
                     }
                 }
             }
@@ -1516,19 +1577,32 @@ impl Menu {
                 for i in (self.item_on + 1)..num_items {
                     if items[i].alpha_key == ch && items[i].status >= 1 {
                         self.item_on = i;
-                        return None;
+                        return (None, true);
                     }
                 }
                 for i in 0..=self.item_on {
                     if items[i].alpha_key == ch && items[i].status >= 1 {
                         self.item_on = i;
-                        return None;
+                        return (None, true);
                     }
                 }
             }
             _ => {}
         }
-        None
+        (None, navigation_key)
+    }
+
+    /// Vanilla `M_Responder` (`m_menu.c:1349`).
+    pub fn handle_key(
+        &mut self,
+        key: Key,
+        in_game: bool,
+        in_level: bool,
+        netgame: bool,
+        gametic: i32,
+    ) -> Option<MenuCommand> {
+        self.handle_key_with_consumed(key, in_game, in_level, netgame, gametic, false)
+            .0
     }
 
     fn current_option_field(&self) -> Option<OptionField> {
@@ -1964,6 +2038,12 @@ impl Menu {
             }
             MenuPage::NewGame => {
                 let skill = self.item_on as u8;
+                if self.boom_menu {
+                    // Boom `M_Responder` (`M_MENU.C:4641-4642`) updates
+                    // `defaultskill` as soon as NewDef is entered, including
+                    // the Nightmare prompt before its confirmation.
+                    self.default_skill = i32::from(skill) + 1;
+                }
                 if skill == 4 {
                     let msg = self.deh.string_text("NIGHTMARE");
                     self.start_message(msg, PromptAction::Nightmare, true);

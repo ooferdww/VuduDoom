@@ -7,8 +7,8 @@
 
 use crate::fixed::FRACUNIT;
 use crate::info::{
-    Action, MobjInfo, MobjType, State, StateNum, MF_COUNTKILL, MOBJINFO, NUMSTATES,
-    NUMMOBJTYPES, NUMSPRITES, SPRNAMES, STATES,
+    Action, MobjInfo, MobjType, State, StateNum, MF_COUNTKILL, MF_TRANSLUCENT, MOBJINFO,
+    NUMSTATES, NUMMOBJTYPES, NUMSPRITES, SPRNAMES, STATES,
 };
 use crate::intermission::{CPARS, PARS};
 use crate::weapons::{BASE_MAX_AMMO, CLIP_AMMO, WP_BFG, WP_CHAINSAW, WP_CHAINGUN, WP_FIST, WP_MISSILE, WP_NOCHANGE, WP_PISTOL, WP_PLASMA, WP_SHOTGUN, WP_SUPERSHOTGUN};
@@ -166,6 +166,36 @@ impl GameTables {
         }
     }
 
+    /// Boom v2.02 baseline tables: the vanilla prefix plus Boom's predefined
+    /// `MF_TRANSLUCENT` flags on the 17 mobj types from `boom202/INFO.C`.
+    /// Kept separate from `vanilla()` so cl2/cl3/cl4 table bits stay untouched.
+    pub fn boom() -> Self {
+        let mut tables = Self::vanilla();
+        const PREDEFINED_TRANSLUCENT: [MobjType; 17] = [
+            MobjType::MT_FIRE,
+            MobjType::MT_SMOKE,
+            MobjType::MT_FATSHOT,
+            MobjType::MT_BRUISERSHOT,
+            MobjType::MT_SPAWNFIRE,
+            MobjType::MT_TROOPSHOT,
+            MobjType::MT_HEADSHOT,
+            MobjType::MT_PLASMA,
+            MobjType::MT_BFG,
+            MobjType::MT_ARACHPLAZ,
+            MobjType::MT_PUFF,
+            MobjType::MT_TFOG,
+            MobjType::MT_IFOG,
+            MobjType::MT_MISC12,
+            MobjType::MT_INV,
+            MobjType::MT_INS,
+            MobjType::MT_MEGA,
+        ];
+        for ty in PREDEFINED_TRANSLUCENT {
+            tables.mobjinfo[ty as usize].flags |= MF_TRANSLUCENT;
+        }
+        tables
+    }
+
     #[inline]
     pub fn state(&self, state: StateNum) -> &State {
         &self.states[state as usize]
@@ -223,9 +253,8 @@ impl GameTables {
     /// the zero-DeH default path stays untouched.
     ///
     /// Vudu's cl2/cl3/cl4 paths follow DSDA's non-`comp_maxhealth` branch;
-    /// `comp_max` is DSDA's post-1.2 value 200.
-    /// Boom/MBF predefined translucency flags are deferred with the rest of
-    /// the Boom/MBF mobj flag scope.
+    /// `comp_max` is DSDA's post-1.2 value 200. cl9's predefined
+    /// `MF_TRANSLUCENT` baseline comes from `GameTables::boom()`.
     pub fn finalize_deh_compat(&mut self) {
         if !self.deh_active {
             return;

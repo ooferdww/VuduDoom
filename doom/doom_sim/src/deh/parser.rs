@@ -894,14 +894,19 @@ impl<'s, 't, 'r> Parser<'s, 't, 'r> {
             if self.key_eq(&key, "Bits") {
                 if pair.okrc == 1 {
                     let raw_bits = pair.value as u32;
-                    let supported = raw_bits & 0x0fff_ffff;
-                    if raw_bits & !0x0fff_ffff != 0 {
+                    let supported_mask = if self.options.boom_mobj_flags {
+                        0x8fff_ffff
+                    } else {
+                        0x0fff_ffff
+                    };
+                    let supported = raw_bits & supported_mask;
+                    if raw_bits & !supported_mask != 0 {
                         self.warn(
                             frame,
                             format!(
                                 "Thing {} Bits: deferred/unsupported flags 0x{:08X} ignored",
                                 indexnum,
-                                raw_bits & !0x0fff_ffff
+                                raw_bits & !supported_mask
                             ),
                         );
                     }
@@ -926,7 +931,10 @@ impl<'s, 't, 'r> Parser<'s, 't, 'r> {
                                 token.eq_ignore_ascii_case(f.name.as_bytes())
                             }
                         }) {
-                            if flag.supported {
+                            if flag.supported
+                                || (self.options.boom_mobj_flags
+                                    && flag.value == crate::info::MF_TRANSLUCENT)
+                            {
                                 translated |= flag.value;
                             } else {
                                 self.warn(

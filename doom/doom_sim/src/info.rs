@@ -37,13 +37,15 @@ pub const MF_SKULLFLY: u32 = 0x1000000;
 pub const MF_NOTDMATCH: u32 = 0x2000000;
 pub const MF_TRANSLATION: u32 = 0xc000000;
 pub const MF_TRANSSHIFT: u32 = 26;
+/// Boom v2.02 predefined translucency flag (bit 31); renderer-facing only.
+pub const MF_TRANSLUCENT: u32 = 0x8000_0000;
 
 pub const FF_FULLBRIGHT: u32 = 0x8000;
 pub const FF_FRAMEMASK: u32 = 0x7fff;
 
-pub const NUMSPRITES: usize = 138;
-pub const NUMSTATES: usize = 967;
-pub const NUMMOBJTYPES: usize = 137;
+pub const NUMSPRITES: usize = 139;
+pub const NUMSTATES: usize = 968;
+pub const NUMMOBJTYPES: usize = 139;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u16)]
@@ -186,6 +188,8 @@ pub enum SpriteNum {
     SPR_BRS1 = 135,
     SPR_TLMP = 136,
     SPR_TLP2 = 137,
+    /// Boom v2.02 invisible sprite (`SPR_TNT1`, index 138).
+    SPR_TNT1 = 138,
 }
 
 pub const SPRNAMES: [[u8; 4]; NUMSPRITES] = [
@@ -327,6 +331,7 @@ pub const SPRNAMES: [[u8; 4]; NUMSPRITES] = [
     *b"BRS1",
     *b"TLMP",
     *b"TLP2",
+    *b"TNT1",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1299,6 +1304,8 @@ pub enum StateNum {
     S_TECH2LAMP2 = 964,
     S_TECH2LAMP3 = 965,
     S_TECH2LAMP4 = 966,
+    /// Boom v2.02 invisible state (`S_TNT1`, index 967).
+    S_TNT1 = 967,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1441,6 +1448,10 @@ pub enum MobjType {
     MT_MISC84 = 134,
     MT_MISC85 = 135,
     MT_MISC86 = 136,
+    /// Boom v2.02 pusher/current map marker (doomednum 5001).
+    MT_PUSH = 137,
+    /// Boom v2.02 puller/current map marker (doomednum 5002).
+    MT_PULL = 138,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2499,6 +2510,7 @@ pub const STATES: [State; NUMSTATES] = [
     State { sprite: SpriteNum::SPR_TLP2, frame: 32769, tics: 4, action: Action::None, nextstate: StateNum::S_TECH2LAMP3 }, // S_TECH2LAMP2
     State { sprite: SpriteNum::SPR_TLP2, frame: 32770, tics: 4, action: Action::None, nextstate: StateNum::S_TECH2LAMP4 }, // S_TECH2LAMP3
     State { sprite: SpriteNum::SPR_TLP2, frame: 32771, tics: 4, action: Action::None, nextstate: StateNum::S_TECH2LAMP }, // S_TECH2LAMP4
+    State { sprite: SpriteNum::SPR_TNT1, frame: 0, tics: -1, action: Action::None, nextstate: StateNum::S_TNT1 }, // S_TNT1
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2803,6 +2815,10 @@ pub const MOBJINFO: [MobjInfo; NUMMOBJTYPES] = [
     MobjInfo { doomednum: 80, spawnstate: StateNum::S_SMALLPOOL, spawnhealth: 1000, seestate: StateNum::S_NULL, seesound: SfxId::None, reactiontime: 8, attacksound: SfxId::None, painstate: StateNum::S_NULL, painchance: 0, painsound: SfxId::None, meleestate: StateNum::S_NULL, missilestate: StateNum::S_NULL, deathstate: StateNum::S_NULL, xdeathstate: StateNum::S_NULL, deathsound: SfxId::None, speed: 0, radius: 20*FRACUNIT, height: 16*FRACUNIT, mass: 100, damage: 0, activesound: SfxId::None, flags: MF_NOBLOCKMAP, raisestate: StateNum::S_NULL },
     // MT_MISC86
     MobjInfo { doomednum: 81, spawnstate: StateNum::S_BRAINSTEM, spawnhealth: 1000, seestate: StateNum::S_NULL, seesound: SfxId::None, reactiontime: 8, attacksound: SfxId::None, painstate: StateNum::S_NULL, painchance: 0, painsound: SfxId::None, meleestate: StateNum::S_NULL, missilestate: StateNum::S_NULL, deathstate: StateNum::S_NULL, xdeathstate: StateNum::S_NULL, deathsound: SfxId::None, speed: 0, radius: 20*FRACUNIT, height: 16*FRACUNIT, mass: 100, damage: 0, activesound: SfxId::None, flags: MF_NOBLOCKMAP, raisestate: StateNum::S_NULL },
+    // MT_PUSH (Boom v2.02)
+    MobjInfo { doomednum: 5001, spawnstate: StateNum::S_TNT1, spawnhealth: 1000, seestate: StateNum::S_NULL, seesound: SfxId::None, reactiontime: 8, attacksound: SfxId::None, painstate: StateNum::S_NULL, painchance: 0, painsound: SfxId::None, meleestate: StateNum::S_NULL, missilestate: StateNum::S_NULL, deathstate: StateNum::S_NULL, xdeathstate: StateNum::S_NULL, deathsound: SfxId::None, speed: 0, radius: 8, height: 8, mass: 10, damage: 0, activesound: SfxId::None, flags: MF_NOBLOCKMAP, raisestate: StateNum::S_NULL },
+    // MT_PULL (Boom v2.02)
+    MobjInfo { doomednum: 5002, spawnstate: StateNum::S_TNT1, spawnhealth: 1000, seestate: StateNum::S_NULL, seesound: SfxId::None, reactiontime: 8, attacksound: SfxId::None, painstate: StateNum::S_NULL, painchance: 0, painsound: SfxId::None, meleestate: StateNum::S_NULL, missilestate: StateNum::S_NULL, deathstate: StateNum::S_NULL, xdeathstate: StateNum::S_NULL, deathsound: SfxId::None, speed: 0, radius: 8, height: 8, mass: 10, damage: 0, activesound: SfxId::None, flags: MF_NOBLOCKMAP, raisestate: StateNum::S_NULL },
 ];
 
 /// Lookup `MobjType` by Vanilla `doomednum` (`p_mobj.c:P_SpawnMapThing`).

@@ -22,6 +22,8 @@ pub const ML_SECRET: u16 = 32;
 pub const ML_SOUNDBLOCK: u16 = 64;
 pub const ML_DONTDRAW: u16 = 128;
 pub const ML_MAPPED: u16 = 256;
+/// Boom: linedef absorbs use by player; allow multiple push/switch triggers.
+pub const ML_PASSUSE: u16 = 512;
 
 /// BSP node child leaf flag (`doomdata.h`).
 pub const NF_SUBSECTOR: u16 = 0x8000;

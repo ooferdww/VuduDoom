@@ -1,4 +1,6 @@
+use crate::boom::PrClass;
 use crate::collision::{slide_move, try_move};
+use crate::compat::CompatFlags;
 use crate::demo::TicCmd;
 use crate::doors::use_lines;
 use crate::fixed::{Fixed, FRACUNIT};
@@ -9,7 +11,9 @@ use crate::mobj::run_thinkers;
 use crate::rng::DoomRng;
 use crate::switches::tick_buttons;
 use crate::tables::{fine_cosine, fine_sine, ANG90};
-use crate::weapons::{handle_weapon_change, tick_missiles, tick_psprites, WeaponState};
+use crate::weapons::{
+    handle_weapon_change, handle_weapon_change_boom, tick_missiles, tick_psprites, WeaponState,
+};
 
 pub const MAXPLAYERS: usize = 4;
 
@@ -99,11 +103,21 @@ pub enum MessageKey {
     CheatBeholdX,
     CheatChoppers,
     CheatClev,
+    // Boom generalized locked-door messages (`P_CanUnlockGenDoor`).
+    GenDoorRedCard,
+    GenDoorBlueCard,
+    GenDoorYellowCard,
+    GenDoorRedSkull,
+    GenDoorBlueSkull,
+    GenDoorYellowSkull,
+    GenDoorAny,
+    GenDoorAll3,
+    GenDoorAll6,
 }
 
 impl MessageKey {
     /// Number of natively save-whitelisted message keys.
-    pub const COUNT: u16 = 55;
+    pub const COUNT: u16 = 64;
 
     pub fn from_wire(id: u16) -> Option<Self> {
         if id >= Self::COUNT {
@@ -176,6 +190,15 @@ impl MessageKey {
             Self::CheatBeholdX => "STSTR_BEHOLDX",
             Self::CheatChoppers => "STSTR_CHOPPERS",
             Self::CheatClev => "STSTR_CLEV",
+            Self::GenDoorRedCard => "PD_REDC",
+            Self::GenDoorBlueCard => "PD_BLUEC",
+            Self::GenDoorYellowCard => "PD_YELLOWC",
+            Self::GenDoorRedSkull => "PD_REDS",
+            Self::GenDoorBlueSkull => "PD_BLUES",
+            Self::GenDoorYellowSkull => "PD_YELLOWS",
+            Self::GenDoorAny => "PD_ANY",
+            Self::GenDoorAll3 => "PD_ALL3",
+            Self::GenDoorAll6 => "PD_ALL6",
         }
     }
 
@@ -237,6 +260,15 @@ impl MessageKey {
             Self::CheatBeholdX => "Power-up Toggled",
             Self::CheatChoppers => "... doesn't suck - GM",
             Self::CheatClev => "Changing Level...",
+            Self::GenDoorRedCard => "You need a red card to open this door",
+            Self::GenDoorBlueCard => "You need a blue card to open this door",
+            Self::GenDoorYellowCard => "You need a yellow card to open this door",
+            Self::GenDoorRedSkull => "You need a red skull to open this door",
+            Self::GenDoorBlueSkull => "You need a blue skull to open this door",
+            Self::GenDoorYellowSkull => "You need a yellow skull to open this door",
+            Self::GenDoorAny => "Any key will open this door",
+            Self::GenDoorAll3 => "You need all three keys to open this door",
+            Self::GenDoorAll6 => "You need all six keys to open this door",
         }
     }
 }
@@ -298,6 +330,9 @@ pub struct PlayerBody {
     /// Vanilla `player->mo->health`: actual `MT_PLAYER` mobj health used for
     /// `P_DamageMobj` kill checks and `MF_SHOOTABLE`/solid state.
     pub mobj_health: i32,
+    /// Boom `player->mo->friction` / `movefactor` mirrored on the player body.
+    pub friction: Fixed,
+    pub movefactor: i32,
     pub armorpoints: i32,
     pub armortype: i32,
     pub player_state: PlayerState,
@@ -330,6 +365,31 @@ pub struct PlayerBody {
     pub frags: [i32; MAXPLAYERS],
     pub thing_idx: Option<usize>,
     pub weapons: WeaponState,
+}
+
+/// Boom silent-teleport `P_CalcHeight` view adjustment: saves and clears
+/// `deltaviewheight`, recalculates the view for the teleported player, then
+/// restores the old delta. Voodoo dolls never call this (their `thing` is not
+/// `player->mo`).
+pub fn boom_silent_teleport_update_view(
+    level: &mut crate::level::Level,
+    body: &mut PlayerBody,
+    player_index: usize,
+) {
+    if body.player_index == player_index {
+        let delta = body.deltaviewheight;
+        body.deltaviewheight = Fixed::ZERO;
+        body.calc_height_boom(level);
+        body.deltaviewheight = delta;
+    } else if let Some(mut pb) = level.pbodies.get_mut(player_index).and_then(|p| p.take()) {
+        let delta = pb.deltaviewheight;
+        pb.deltaviewheight = Fixed::ZERO;
+        pb.calc_height_boom(level);
+        pb.deltaviewheight = delta;
+        if let Some(slot) = level.pbodies.get_mut(player_index) {
+            *slot = Some(pb);
+        }
+    }
 }
 
 /// Resolve player `i` as read-only: the active `body` or its stash in `level.pbodies`.
@@ -402,6 +462,8 @@ impl PlayerBody {
             bonuscount: 0,
             health: tables.misc.initial_health,
             mobj_health: tables.misc.initial_health,
+            friction: crate::boom::ORIG_FRICTION,
+            movefactor: crate::boom::ORIG_FRICTION_FACTOR,
             armorpoints: 0,
             armortype: 0,
             player_state: PlayerState::Live,
@@ -560,7 +622,7 @@ impl PlayerBody {
     /// Vanilla `ST_doPaletteStuff` (`st_stuff.c:1000-1055`): returns `PLAYPAL` index `0..=13`.
     pub fn active_palette(&self) -> usize {
         let mut cnt = self.damagecount;
-        if self.strength_tics > 0 {
+        if self.strength_tics != 0 {
             let bzc = 12 - (self.strength_tics >> 6);
             if bzc > cnt {
                 cnt = bzc;
@@ -572,7 +634,7 @@ impl PlayerBody {
         } else if self.bonuscount > 0 {
             let pal = ((self.bonuscount + 7) >> 3).min(3); // NUMBONUSPALS - 1
             (pal + 9) as usize // STARTBONUSPALS = 9
-        } else if self.ironfeet_tics > 4 * 32 || (self.ironfeet_tics > 0 && (self.ironfeet_tics & 8) != 0) {
+        } else if self.ironfeet_tics > 4 * 32 || (self.ironfeet_tics & 8) != 0 {
             13 // RADIATIONPAL
         } else {
             0
@@ -604,6 +666,101 @@ impl PlayerBody {
                 self.angle.wrapping_sub(ANG90),
                 Fixed((cmd.side_move as i32) * 2048),
             );
+        }
+    }
+
+    /// Boom `P_MovePlayer` (`P_USER.C:163-189`) for cl9. The caller handles
+    /// `reactiontime` exactly like `P_PlayerThink`, so skipped movement leaves
+    /// the shared `onground` global stale.
+    fn move_player_in_level(&mut self, cmd: &TicCmd, level: &mut Level, rng: &mut DoomRng) {
+        self.angle = self.angle.wrapping_add((cmd.angle_turn as u32).wrapping_shl(16));
+
+        let onground = self.z <= self.floorz;
+        level.boom_onground = onground;
+        if onground {
+            let no_friction = crate::cheats::player_noclip(self);
+            let friction = self.friction;
+            let momx = self.momx;
+            let momy = self.momy;
+            let movefactor = crate::boom::get_move_factor(
+                &level.boom,
+                no_friction,
+                friction,
+                &mut self.movefactor,
+                momx,
+                momy,
+            );
+            if cmd.forward_move != 0 {
+                self.thrust(
+                    self.angle,
+                    Fixed((cmd.forward_move as i32).wrapping_mul(movefactor)),
+                );
+            }
+            if cmd.side_move != 0 {
+                self.thrust(
+                    self.angle.wrapping_sub(ANG90),
+                    Fixed((cmd.side_move as i32).wrapping_mul(movefactor)),
+                );
+            }
+        }
+
+        if (cmd.forward_move != 0 || cmd.side_move != 0) && self.state == StateNum::S_PLAY {
+            let _ = crate::mobj::set_player_state(level, self, StateNum::S_PLAY_RUN1, rng);
+        }
+    }
+
+    /// Boom `P_CalcHeight` (`P_USER.C:74-156`) for cl9.
+    fn calc_height_boom(&mut self, level: &Level) {
+        use crate::boom::ORIG_FRICTION;
+
+        if !level.boom.options.player_bobbing {
+            self.bob = Fixed::ZERO;
+        } else {
+            let bob = Fixed(
+                (self.momx.mul(self.momx).0.wrapping_add(self.momy.mul(self.momy).0)) >> 2,
+            );
+            let cap = if self.friction > ORIG_FRICTION {
+                Fixed(MAXBOB.0 >> 2)
+            } else {
+                MAXBOB
+            };
+            self.bob = if bob > cap { cap } else { bob };
+        }
+
+        let max_viewz = self.ceilingz - Fixed(4 * FRACUNIT);
+        if (self.cheats & crate::cheats::CF_NOMOMENTUM) != 0 || !level.boom_onground {
+            self.viewz = self.z + VIEWHEIGHT;
+            if self.viewz > max_viewz {
+                self.viewz = max_viewz;
+            }
+            return;
+        }
+
+        if self.player_state == PlayerState::Live {
+            self.viewheight += self.deltaviewheight;
+            if self.viewheight > VIEWHEIGHT {
+                self.viewheight = VIEWHEIGHT;
+                self.deltaviewheight = Fixed::ZERO;
+            }
+            if self.viewheight < Fixed(VIEWHEIGHT.0 / 2) {
+                self.viewheight = Fixed(VIEWHEIGHT.0 / 2);
+                if self.deltaviewheight <= Fixed::ZERO {
+                    self.deltaviewheight = Fixed(1);
+                }
+            }
+            if self.deltaviewheight != Fixed::ZERO {
+                self.deltaviewheight = Fixed(self.deltaviewheight.0 + FRACUNIT / 4);
+                if self.deltaviewheight == Fixed::ZERO {
+                    self.deltaviewheight = Fixed(1);
+                }
+            }
+        }
+
+        let view_angle = ((8192 / 20) * level.level_time) & 8191;
+        let view_bob = Fixed(self.bob.0 / 2).mul(fine_sine((view_angle as u32) << 19));
+        self.viewz = self.z + self.viewheight + view_bob;
+        if self.viewz > max_viewz {
+            self.viewz = max_viewz;
         }
     }
 
@@ -731,6 +888,9 @@ impl PlayerBody {
             self.momy = -MAXMOVE;
         }
 
+        let boom_move = level.compat.contains(CompatFlags::BOOM_MOVE);
+        let oldx = self.x;
+        let oldy = self.y;
         let mut xmove = self.momx.0;
         let mut ymove = self.momy.0;
         let half_max = MAXMOVE.0 / 2;
@@ -759,6 +919,13 @@ impl PlayerBody {
             }
         }
 
+        if boom_move && (self.cheats & crate::cheats::CF_NOMOMENTUM) != 0 {
+            // Boom debug option: no sliding at all.
+            self.momx = Fixed::ZERO;
+            self.momy = Fixed::ZERO;
+            return;
+        }
+
         if self.z > self.floorz {
             return;
         }
@@ -784,15 +951,38 @@ impl PlayerBody {
             }
         }
 
-        if self.momx > -STOPSPEED
+        let stopped = self.momx > -STOPSPEED
             && self.momx < STOPSPEED
             && self.momy > -STOPSPEED
             && self.momy < STOPSPEED
             && cmd.forward_move == 0
-            && cmd.side_move == 0
-        {
+            && cmd.side_move == 0;
+        if stopped {
+            if boom_move
+                && matches!(
+                    self.state,
+                    StateNum::S_PLAY_RUN1
+                        | StateNum::S_PLAY_RUN2
+                        | StateNum::S_PLAY_RUN3
+                        | StateNum::S_PLAY_RUN4
+                )
+            {
+                // Boom `P_XYMovement`: if in a walking frame, stop moving.
+                let _ = crate::mobj::set_player_state(level, self, StateNum::S_PLAY, rng);
+            }
             self.momx = Fixed::ZERO;
             self.momy = Fixed::ZERO;
+        } else if boom_move {
+            // Boom `P_XYMovement`: if stuck against a wall use normal
+            // friction, otherwise apply the floor's stored friction and reset.
+            let friction = if oldx == self.x && oldy == self.y {
+                crate::boom::ORIG_FRICTION
+            } else {
+                self.friction
+            };
+            self.momx = self.momx.mul(friction);
+            self.momy = self.momy.mul(friction);
+            self.friction = crate::boom::ORIG_FRICTION;
         } else {
             self.momx = self.momx.mul(FRICTION);
             self.momy = self.momy.mul(FRICTION);
@@ -835,11 +1025,18 @@ impl PlayerBody {
                 self.viewheight = Fixed((self.viewheight.0 - FRACUNIT).max(min_vh.0));
             }
             self.deltaviewheight = Fixed::ZERO;
-            self.bob = Fixed::ZERO;
-            self.viewz = self.z + self.viewheight;
-            let max_viewz = self.ceilingz - Fixed(4 * FRACUNIT);
-            if self.viewz > max_viewz {
-                self.viewz = max_viewz;
+            if level.compat.contains(CompatFlags::BOOM_MOVE) {
+                // Boom `P_DeathThink` sets the shared `onground` global and
+                // then calls `P_CalcHeight` with `playerstate == PST_DEAD`.
+                level.boom_onground = self.z <= self.floorz;
+                self.calc_height_boom(level);
+            } else {
+                self.bob = Fixed::ZERO;
+                self.viewz = self.z + self.viewheight;
+                let max_viewz = self.ceilingz - Fixed(4 * FRACUNIT);
+                if self.viewz > max_viewz {
+                    self.viewz = max_viewz;
+                }
             }
 
             // Vanilla `S_PLAY_DIE1`/`S_PLAY_XDIE1` -> `A_PlayerScream` /
@@ -883,39 +1080,51 @@ impl PlayerBody {
             return (*cmd, true);
         }
 
-        self.move_player(cmd);
-
-        // Vanilla `P_CalcHeight` (`p_user.c:125-155`): viewheight landing dip & spring-back,
-        // plus weapon/view bobbing from horizontal momentum.
-        self.viewheight += self.deltaviewheight;
-        if self.viewheight > VIEWHEIGHT {
-            self.viewheight = VIEWHEIGHT;
-            self.deltaviewheight = Fixed::ZERO;
-        }
-        if self.viewheight < Fixed(VIEWHEIGHT.0 / 2) {
-            self.viewheight = Fixed(VIEWHEIGHT.0 / 2);
-            if self.deltaviewheight <= Fixed::ZERO {
-                self.deltaviewheight = Fixed(1);
+        if level.compat.contains(CompatFlags::BOOM_MOVE) {
+            // Boom `P_PlayerThink`: reactiontime gates `P_MovePlayer`; when
+            // nonzero the shared `onground` is left untouched. `P_CalcHeight`
+            // always runs afterward.
+            if self.reactiontime > 0 {
+                self.reactiontime -= 1;
+            } else {
+                self.move_player_in_level(cmd, level, rng);
             }
-        }
-        if self.deltaviewheight != Fixed::ZERO {
-            self.deltaviewheight = Fixed(self.deltaviewheight.0 + FRACUNIT / 4);
-            if self.deltaviewheight == Fixed::ZERO {
-                self.deltaviewheight = Fixed(1);
-            }
-        }
-        let bob = Fixed(
-            (self.momx.mul(self.momx).0.wrapping_add(self.momy.mul(self.momy).0)) >> 2,
-        );
-        self.bob = if bob > MAXBOB { MAXBOB } else { bob };
+            self.calc_height_boom(level);
+        } else {
+            self.move_player(cmd);
 
-        // Vanilla `P_CalcHeight` (`p_user.c`): view bobbing + viewz clamp.
-        let view_angle = ((8192 / 20) * level.level_time) & 8191;
-        let view_bob = Fixed(self.bob.0 / 2).mul(fine_sine((view_angle as u32) << 19));
-        self.viewz = self.z + self.viewheight + view_bob;
-        let max_viewz = self.ceilingz - Fixed(4 * FRACUNIT);
-        if self.viewz > max_viewz {
-            self.viewz = max_viewz;
+            // Vanilla `P_CalcHeight` (`p_user.c:125-155`): viewheight landing dip & spring-back,
+            // plus weapon/view bobbing from horizontal momentum.
+            self.viewheight += self.deltaviewheight;
+            if self.viewheight > VIEWHEIGHT {
+                self.viewheight = VIEWHEIGHT;
+                self.deltaviewheight = Fixed::ZERO;
+            }
+            if self.viewheight < Fixed(VIEWHEIGHT.0 / 2) {
+                self.viewheight = Fixed(VIEWHEIGHT.0 / 2);
+                if self.deltaviewheight <= Fixed::ZERO {
+                    self.deltaviewheight = Fixed(1);
+                }
+            }
+            if self.deltaviewheight != Fixed::ZERO {
+                self.deltaviewheight = Fixed(self.deltaviewheight.0 + FRACUNIT / 4);
+                if self.deltaviewheight == Fixed::ZERO {
+                    self.deltaviewheight = Fixed(1);
+                }
+            }
+            let bob = Fixed(
+                (self.momx.mul(self.momx).0.wrapping_add(self.momy.mul(self.momy).0)) >> 2,
+            );
+            self.bob = if bob > MAXBOB { MAXBOB } else { bob };
+
+            // Vanilla `P_CalcHeight` (`p_user.c`): view bobbing + viewz clamp.
+            let view_angle = ((8192 / 20) * level.level_time) & 8191;
+            let view_bob = Fixed(self.bob.0 / 2).mul(fine_sine((view_angle as u32) << 19));
+            self.viewz = self.z + self.viewheight + view_bob;
+            let max_viewz = self.ceilingz - Fixed(4 * FRACUNIT);
+            if self.viewz > max_viewz {
+                self.viewz = max_viewz;
+            }
         }
 
         let buttons = if (cmd.buttons & BT_SPECIAL) != 0 {
@@ -924,11 +1133,17 @@ impl PlayerBody {
             cmd.buttons
         };
         self.cmd.buttons = buttons;
-        handle_weapon_change(self, cmd);
+        if level.compat.contains(CompatFlags::BOOM_ITEMS_WEAPONS) {
+            // Boom `P_User` modern BT_CHANGE path (fist/SSG remap already done
+            // in G_BuildTiccmd; shareware plasma/BFG still forbidden).
+            handle_weapon_change_boom(self, cmd, level.boom.is_shareware);
+        } else {
+            handle_weapon_change(self, cmd);
+        }
 
         if (buttons & BT_USE) != 0 {
             if !self.usedown {
-                use_lines(self, level);
+                use_lines(self, level, rng);
                 self.usedown = true;
             }
         } else {
@@ -939,10 +1154,12 @@ impl PlayerBody {
         // `pw_ironfeet` / `pw_invulnerability` counters are decremented in `P_PlayerThink`.
         let ss_idx = level.point_in_subsector(self.x, self.y);
         let sec_idx = level.subsectors.get(ss_idx).map(|s| s.sector).unwrap_or(0);
-        if self.z == level.sectors[sec_idx].floor_height {
+        if level.compat.contains(CompatFlags::BOOM_SPECIALS) {
+            crate::boom::player_in_special_sector(level, self, sec_idx, rng);
+        } else if self.z == level.sectors[sec_idx].floor_height {
             match level.sectors[sec_idx].special {
                 4 | 16 => {
-                    if self.ironfeet_tics == 0 || rng.p_random() < 5 {
+                    if self.ironfeet_tics == 0 || level.p_random(rng, PrClass::PrSlimehurt) < 5 {
                         if (level.level_time & 31) == 0 {
                             crate::inter::damage_mobj(
                                 level,
@@ -1011,7 +1228,7 @@ impl PlayerBody {
         }
 
         // Vanilla `P_PlayerThink` powerup & palette counters (`p_user.c:339-360`)
-        if self.strength_tics > 0 {
+        if self.strength_tics != 0 {
             self.strength_tics += 1;
         }
         if self.invulnerability_tics > 0 {
@@ -1063,18 +1280,29 @@ impl PlayerBody {
         tick_buttons(level);
         tick_missiles(level, self, rng);
         if dead {
+            if level.compat.contains(CompatFlags::BOOM_SPECIALS) {
+                // Boom `P_Ticker` still runs `P_UpdateSpecials` and
+                // `P_RespawnSpecials` after a dead player's think.
+                crate::boom::boom_update_specials(level, self);
+                crate::mobj::respawn_specials(level, rng);
+            }
             level.level_time = level.level_time.wrapping_add(1);
             if (cmd.buttons & BT_USE) != 0 {
                 self.player_state = PlayerState::Reborn;
             }
             return;
         }
-        crate::mobj::respawn_specials(level, rng);
-        if level.deathmatch != 0 {
-            if let Some(ref mut t) = level.level_timer_tics {
-                *t -= 1;
-                if *t <= 0 && level.exit_requested.is_none() {
-                    level.exit_requested = Some(crate::intermission::ExitKind::Normal);
+        if level.compat.contains(CompatFlags::BOOM_SPECIALS) {
+            crate::boom::boom_update_specials(level, self);
+            crate::mobj::respawn_specials(level, rng);
+        } else {
+            crate::mobj::respawn_specials(level, rng);
+            if level.deathmatch != 0 {
+                if let Some(ref mut t) = level.level_timer_tics {
+                    *t -= 1;
+                    if *t <= 0 && level.exit_requested.is_none() {
+                        level.exit_requested = Some(crate::intermission::ExitKind::Normal);
+                    }
                 }
             }
         }
@@ -1106,12 +1334,17 @@ pub fn tick_players(
     run_thinkers(level, body, &eff, rng);
     tick_buttons(level);
     tick_missiles(level, body, rng);
-    crate::mobj::respawn_specials(level, rng);
-    if level.deathmatch != 0 {
-        if let Some(ref mut t) = level.level_timer_tics {
-            *t -= 1;
-            if *t <= 0 && level.exit_requested.is_none() {
-                level.exit_requested = Some(crate::intermission::ExitKind::Normal);
+    if level.compat.contains(CompatFlags::BOOM_SPECIALS) {
+        crate::boom::boom_update_specials(level, body);
+        crate::mobj::respawn_specials(level, rng);
+    } else {
+        crate::mobj::respawn_specials(level, rng);
+        if level.deathmatch != 0 {
+            if let Some(ref mut t) = level.level_timer_tics {
+                *t -= 1;
+                if *t <= 0 && level.exit_requested.is_none() {
+                    level.exit_requested = Some(crate::intermission::ExitKind::Normal);
+                }
             }
         }
     }
@@ -1218,12 +1451,15 @@ mod tests {
             height: Fixed(16 * FRACUNIT),
             flags: crate::things::MF_SPECIAL,
             health: 1000,
+            friction: crate::boom::ORIG_FRICTION,
+            movefactor: crate::boom::ORIG_FRICTION_FACTOR,
             movedir: 0,
             movecount: 0,
             reactiontime: 8,
             threshold: 0,
             lastlook: 0,
             target: None,
+            lastenemy: None,
             tracer: None,
             bprev: None,
             bnext: None,

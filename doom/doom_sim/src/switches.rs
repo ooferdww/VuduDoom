@@ -1,6 +1,8 @@
 //! Vanilla wall switch texture toggling (`p_switch.c` and `p_spec.c:1128-1154`).
 
+use crate::compat::CompatFlags;
 use crate::level::Level;
+use doom_wad::stack::WadStack;
 
 /// 1 second in tics (`BUTTONTIME` in `p_spec.h`).
 pub const BUTTONTIME: i32 = 35;
@@ -80,6 +82,52 @@ fn to_name8(s: &[u8]) -> [u8; 8] {
     out
 }
 
+/// Boom's built-in `SWITCHES` predef list (`boom202/INFO.C` `switches` /
+/// `DEFSWANI.DAT`): first 19 pairs episode 1 (shareware), next 10 episode 2
+/// (registered/retail DOOM), last 11 episode 3 (DOOM II).
+fn boom_default_switch_pairs(episode: i16) -> Vec<([u8; 8], [u8; 8])> {
+    SWITCH_PAIRS
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &(a, b))| {
+            let pair_episode: i16 = if i < 19 {
+                1
+            } else if i < 29 {
+                2
+            } else {
+                3
+            };
+            (pair_episode <= episode).then(|| (to_name8(a), to_name8(b)))
+        })
+        .collect()
+}
+
+/// Parse a packed `SWITCHES` lump (`switchlist_t`: `char name1[9]`,
+/// `char name2[9]`, little-endian `i16 episode`; 20 bytes per record) using
+/// Boom `P_InitSwitchList`'s signed episode filter and episode-0 terminator.
+pub fn parse_boom_switch_pairs(data: &[u8], episode: i16) -> Vec<([u8; 8], [u8; 8])> {
+    let mut out = Vec::new();
+    for rec in data.chunks_exact(20) {
+        let rec_episode = i16::from_le_bytes([rec[18], rec[19]]);
+        if rec_episode <= episode {
+            if rec_episode == 0 {
+                break;
+            }
+            out.push((to_name8(&rec[0..9]), to_name8(&rec[9..18])));
+        }
+    }
+    out
+}
+
+/// Boom `P_InitSwitchList`: use the last `SWITCHES` lump in the WAD stack if
+/// present, otherwise Boom's built-in default table.
+pub fn load_boom_switch_pairs(stack: &WadStack, episode: i16) -> Vec<([u8; 8], [u8; 8])> {
+    match stack.lump_data_by_name("SWITCHES") {
+        Some(data) => parse_boom_switch_pairs(data, episode),
+        None => boom_default_switch_pairs(episode),
+    }
+}
+
 /// Vanilla `P_StartButton` (`p_switch.c:155-190`).
 fn start_button(level: &mut Level, line_idx: usize, where_tex: SwitchWhere, orig_tex: [u8; 8]) {
     if level.buttons.iter().any(|b| b.timer > 0 && b.line == line_idx) {
@@ -109,11 +157,19 @@ pub fn change_switch_texture(level: &mut Level, line_idx: usize, use_again: bool
     let norm_bot = to_name8(&bot);
 
     // Vanilla `P_ChangeSwitchTexture` (`p_switch.c:224-262`): outer loop iterates
-    // `switchlist` in order and checks `top`, `mid`, `bot` inside.
+    // `switchlist` in order and checks `top`, `mid`, `bot` inside. cl9 uses
+    // the Boom `SWITCHES` table (default superset if the loader was bypassed).
+    let boom = level.compat.contains(CompatFlags::BOOM_BASE);
+    let pairs: Vec<([u8; 8], [u8; 8])> = if boom {
+        match &level.boom_switch_pairs {
+            Some(pairs) => pairs.clone(),
+            None => boom_default_switch_pairs(3),
+        }
+    } else {
+        SWITCH_PAIRS.iter().map(|&(a, b)| (to_name8(a), to_name8(b))).collect()
+    };
     let mut changed = false;
-    for &(a, b) in SWITCH_PAIRS {
-        let na = to_name8(a);
-        let nb = to_name8(b);
+    for (na, nb) in pairs {
         for (src, dst) in [(na, nb), (nb, na)] {
             if norm_top == src {
                 level.lines[line_idx].front_top_tex = dst;
@@ -152,7 +208,16 @@ pub fn change_switch_texture(level: &mut Level, line_idx: usize, use_again: bool
                 side.mid_tex = line.front_mid_tex;
             }
         }
-        let sfx = if level.exit_requested.is_some() {
+        let sfx = if boom {
+            // Boom `P_ChangeSwitchTexture` (`P_SWITCH.C:154-165`) clears the
+            // special before this test, so a one-shot exit switch plays
+            // `swtchn` unless `line->special == 11` still remains.
+            if level.lines[line_idx].special == 11 {
+                crate::sound::SfxId::Swtchx
+            } else {
+                crate::sound::SfxId::Swtchn
+            }
+        } else if level.exit_requested.is_some() {
             crate::sound::SfxId::Swtchx
         } else {
             crate::sound::SfxId::Swtchn

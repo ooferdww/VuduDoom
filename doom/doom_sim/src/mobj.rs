@@ -1,5 +1,6 @@
 //! Vanilla Doom `p_mobj.c` mobj lifecycle, movement, state machine, and Nightmare respawn.
 
+use crate::boom::PrClass;
 use crate::collision::{check_position_mobj, slide_move_mobj, try_move_mobj};
 use crate::compat::CompatFlags;
 use crate::fixed::{Fixed, FRACUNIT};
@@ -37,14 +38,17 @@ pub fn spawn_mobj(
 ) -> usize {
     let info = level.tables.mobjinfo[mobj_type as usize];
     let st = level.tables.states[info.spawnstate as usize];
-    let fast_monsters = level.fastparm || level.skill == 4;
+    // cl9: Boom's `G_SetFastParms` already mutated `states[].tics` globally;
+    // applying the vanilla dynamic fast multiplier here would double-apply it.
+    let fast_monsters = !level.compat.contains(CompatFlags::BOOM_BASE)
+        && (level.fastparm || level.skill == 4);
     let tics = level.tables.state_tics(info.spawnstate, fast_monsters);
     let reactiontime = if level.skill == 4 {
         0
     } else {
         info.reactiontime
     };
-    let lastlook = (rng.p_random() % 4) as u8;
+    let lastlook = (level.p_random(rng, PrClass::PrLastlook) % 4) as u8;
 
     let idx = level.things.len();
     level.things.push(Mobj {
@@ -68,12 +72,15 @@ pub fn spawn_mobj(
         subsector: 0,
         flags: info.flags,
         health: info.spawnhealth,
+        friction: crate::boom::ORIG_FRICTION,
+        movefactor: crate::boom::ORIG_FRICTION_FACTOR,
         movedir: 0,
         movecount: 0,
         reactiontime,
         threshold: 0,
         lastlook,
         target: None,
+        lastenemy: None,
         tracer: None,
         bprev: None,
         bnext: None,
@@ -139,6 +146,9 @@ pub fn remove_mobj(level: &mut Level, idx: usize) {
         }
     }
     level.unset_thing_position(idx);
+    if level.compat.contains(CompatFlags::BOOM_MOVE) {
+        crate::boom::boom_touch_clear_mobj(level, idx);
+    }
     level.things[idx].active = false;
     // Vanilla `P_RemoveMobj` (`chocolate-doom/p_mobj.c:604`): `S_StopSound(mobj)`.
     level.stop_sound(crate::sound::mobj_origin_id(idx));
@@ -208,7 +218,9 @@ pub fn set_mobj_state(
         }
 
         let st = level.tables.states[state as usize];
-        let tics = level.tables.state_tics(state, level.fastparm || level.skill == 4);
+        let fast_monsters = !level.compat.contains(CompatFlags::BOOM_BASE)
+            && (level.fastparm || level.skill == 4);
+        let tics = level.tables.state_tics(state, fast_monsters);
         {
             let mo = &mut level.things[idx];
             mo.state = state;
@@ -411,7 +423,8 @@ pub fn explode_missile_mobj(
         return;
     }
 
-    let tics = level.things[idx].tics - (rng.p_random() & 3) as i32;
+    let base_tics = level.things[idx].tics;
+    let tics = base_tics - (level.p_random(rng, PrClass::PrExplode) & 3) as i32;
     level.things[idx].tics = tics.max(1);
     level.things[idx].flags &= !MF_MISSILE;
 
@@ -470,6 +483,9 @@ pub fn xy_movement(
     level.things[idx].momx = momx;
     level.things[idx].momy = momy;
 
+    let boom_move = level.compat.contains(CompatFlags::BOOM_MOVE);
+    let oldx = level.things[idx].x;
+    let oldy = level.things[idx].y;
     let mut xmove = momx.0;
     let mut ymove = momy.0;
 
@@ -488,7 +504,7 @@ pub fn xy_movement(
             (tx, ty)
         };
 
-        let move_res = try_move_mobj(level, body, idx, ptryx, ptryy, rng);
+        let move_res = try_move_mobj(level, body, idx, ptryx, ptryy, true, rng);
         if !move_res.moved {
             if !level.things[idx].active {
                 return;
@@ -504,7 +520,16 @@ pub fn xy_movement(
                 // after this move's own check returned early.
                 if let Some(line_idx) = level.tmceilingline {
                     if let Some(back_sec) = level.lines[line_idx].back_sector {
-                        if level.sectors[back_sec].ceiling_is_sky {
+                        let boom = level.compat.contains(CompatFlags::BOOM_MOVE);
+                        let back_sky = level.sectors[back_sec].ceiling_is_sky;
+                        let back_ceiling = level.sectors[back_sec].ceiling_height;
+                        let mo_z = level.things[idx].z;
+                        // Boom `P_MOBJ.C:210-221`: without
+                        // `demo_compatibility` the sky hack only removes a
+                        // missile when its z is above the back ceiling.
+                        if crate::boom::boom_sky_missile_removed(
+                            boom, back_sky, back_ceiling, mo_z,
+                        ) {
                             remove_mobj(level, idx);
                             return;
                         }
@@ -526,6 +551,16 @@ pub fn xy_movement(
     }
 
     // Slow down (friction)
+    let no_momentum = boom_move
+        && voodoo_owner.is_some_and(|pi| {
+            (crate::player::pbody(level, body, pi).cheats & crate::cheats::CF_NOMOMENTUM) != 0
+        });
+    if no_momentum {
+        // Boom debug option: no sliding at all.
+        level.things[idx].momx = Fixed::ZERO;
+        level.things[idx].momy = Fixed::ZERO;
+        return;
+    }
     let mo = &level.things[idx];
     if (mo.flags & (MF_MISSILE | MF_SKULLFLY)) != 0 {
         return; // no friction for missiles or charging skulls
@@ -565,8 +600,45 @@ pub fn xy_movement(
         && cur_momy < STOPSPEED
         && cmd_stopped
     {
+        if boom_move {
+            if let Some(pi) = voodoo_owner {
+                // Boom `P_XYMovement` checks/sets `player->mo->state`, i.e. the
+                // owning player's live mobj, not the voodoo doll mobj itself.
+                let orig = body.player_index;
+                if orig != pi {
+                    crate::player::switch_active(level, body, pi);
+                }
+                if matches!(
+                    body.state,
+                    StateNum::S_PLAY_RUN1
+                        | StateNum::S_PLAY_RUN2
+                        | StateNum::S_PLAY_RUN3
+                        | StateNum::S_PLAY_RUN4
+                ) {
+                    // Boom `P_XYMovement`: if in a walking frame, stop moving.
+                    let _ = set_player_state(level, body, StateNum::S_PLAY, rng);
+                }
+                if orig != pi {
+                    crate::player::switch_active(level, body, orig);
+                }
+            }
+        }
         level.things[idx].momx = Fixed::ZERO;
         level.things[idx].momy = Fixed::ZERO;
+    } else if boom_move {
+        // Boom `P_XYMovement`: if stuck against a wall use normal friction,
+        // otherwise apply the floor's stored friction and reset it.
+        let friction = {
+            let mo = &level.things[idx];
+            if oldx == mo.x && oldy == mo.y {
+                crate::boom::ORIG_FRICTION
+            } else {
+                mo.friction
+            }
+        };
+        level.things[idx].momx = cur_momx.mul(friction);
+        level.things[idx].momy = cur_momy.mul(friction);
+        level.things[idx].friction = crate::boom::ORIG_FRICTION;
     } else {
         level.things[idx].momx = cur_momx.mul(FRICTION);
         level.things[idx].momy = cur_momy.mul(FRICTION);
@@ -788,8 +860,20 @@ pub fn run_thinkers(
             ThinkerRef::Ceiling(idx) => {
                 crate::specials::tick_single_ceiling(level, body, idx, rng);
             }
+            ThinkerRef::Elevator(idx) => {
+                crate::specials::tick_single_elevator(level, body, idx, rng);
+            }
             ThinkerRef::Light(idx) => {
                 crate::lights::tick_single_light_thinker(level, idx, rng);
+            }
+            ThinkerRef::Friction(idx) => {
+                crate::boom::tick_friction(level, body, idx);
+            }
+            ThinkerRef::Scroll(idx) => {
+                crate::boom::tick_scroll(level, body, idx);
+            }
+            ThinkerRef::Pusher(idx) => {
+                crate::boom::tick_pusher(level, body, idx);
             }
             _ => {}
         }
@@ -804,6 +888,10 @@ pub fn run_thinkers(
         ThinkerRef::Floor(idx) => idx < level.floors.len() && level.floors[idx].active,
         ThinkerRef::Plat(idx) => idx < level.plats.len() && level.plats[idx].active,
         ThinkerRef::Ceiling(idx) => idx < level.ceilings.len() && level.ceilings[idx].active,
+        ThinkerRef::Elevator(idx) => idx < level.elevators.len() && level.elevators[idx].active,
+        ThinkerRef::Friction(idx) => idx < level.friction_thinkers.len(),
+        ThinkerRef::Scroll(idx) => idx < level.scrollers.len(),
+        ThinkerRef::Pusher(idx) => idx < level.pushers.len(),
         _ => true,
     });
 }
@@ -862,7 +950,7 @@ pub fn mobj_thinker(
         if (leveltime & 31) != 0 {
             return;
         }
-        if rng.p_random() > 4 {
+        if level.p_random(rng, PrClass::PrRespawn) > 4 {
             return;
         }
         nightmare_respawn(level, body, idx, rng);

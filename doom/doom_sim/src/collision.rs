@@ -1,5 +1,7 @@
 use doom_wad::map::{ML_BLOCKING, ML_TWOSIDED};
 
+use crate::boom::PrClass;
+use crate::compat::CompatFlags;
 use crate::fixed::{Fixed, FRACBITS, FRACUNIT};
 use crate::level::{
     approx_distance, box_on_line_side, intercept_vector, point_on_divline_side,
@@ -9,7 +11,7 @@ use crate::level::{
 use crate::player::{PlayerBody, FRICTION, MAXMOVE, STOPSPEED};
 use crate::rng::DoomRng;
 use crate::specials::{cross_special_line, shoot_special_line};
-use crate::tables::{fine_cosine, fine_sine, ANG180};
+use crate::tables::{fine_cosine, fine_sine, ANG180, ANG45, ANG90};
 use crate::things::{MobjType, TargetRef, MF_SHOOTABLE, MF_SOLID, MF_SPECIAL};
 
 pub const MAX_STEP_HEIGHT: Fixed = Fixed(24 * FRACUNIT);
@@ -31,7 +33,20 @@ pub fn check_position(
     y: Fixed,
     radius: Fixed,
 ) -> Option<PositionCheck> {
-    check_position_inner(level, body, x, y, radius, None)
+    check_position_inner(level, body, x, y, radius, None, false)
+}
+
+/// Boom `G_CheckSpot` temporarily sets `MF_SOLID` on the respawning player's
+/// mobj around `P_CheckPosition` (`G_GAME.C:940-942`), so a dead corpse mover
+/// still collides with solid things under modern `PIT_CheckThing`.
+pub fn check_position_forced_solid(
+    level: &mut Level,
+    body: Option<&mut PlayerBody>,
+    x: Fixed,
+    y: Fixed,
+    radius: Fixed,
+) -> Option<PositionCheck> {
+    check_position_inner(level, body, x, y, radius, None, true)
 }
 
 /// Vanilla `P_CheckPosition` for `MF_MISSILE`: checks Z-overlap against things (`p_map.c:250`).
@@ -43,7 +58,7 @@ pub fn check_missile_position(
     radius: Fixed,
     height: Fixed,
 ) -> Option<PositionCheck> {
-    check_position_inner(level, None, x, y, radius, Some((z, height)))
+    check_position_inner(level, None, x, y, radius, Some((z, height)), false)
 }
 
 fn check_position_inner_raw(
@@ -53,6 +68,7 @@ fn check_position_inner_raw(
     y: Fixed,
     radius: Fixed,
     missile_z: Option<(Fixed, Fixed)>,
+    force_mover_solid: bool,
 ) -> (bool, PositionCheck) {
     let mut tmbbox = [
         y + radius, // BOXTOP
@@ -75,6 +91,12 @@ fn check_position_inner_raw(
     level.tmceilingline = None;
 
     let valid = level.next_valid_count();
+    let boom_move = level.compat.contains(CompatFlags::BOOM_MOVE);
+    // `P_KillMobj` clears MF_SOLID on player death; under Boom's modern
+    // `PIT_CheckThing` branch a non-solid mover (sliding corpse) passes solid
+    // things and does not block the console body. Vanilla ignores mover flags.
+    let player_mover_solid =
+        force_mover_solid || body.as_deref().map_or(true, |b| b.mobj_health > 0);
 
     // Vanilla `P_CheckPosition` (`doom_og/p_map.c:412-413`): a no-clip player
     // returns the containing subsector's floor/ceiling without touching things or lines.
@@ -119,7 +141,11 @@ fn check_position_inner_raw(
                     if let Some(b) = body_opt.as_deref() {
                         if b.player_index != level.consoleplayer && missile_z.is_none() {
                             if let Some(cb) = level.pbodies[level.consoleplayer] {
-                                if !cb.mobj_alive() {
+                                if !cb.mobj_alive()
+                                    || (boom_move
+                                        && (crate::cheats::player_noclip(&cb)
+                                            || !player_mover_solid))
+                                {
                                     continue;
                                 }
                                 let bd = cb.radius.0 + radius.0;
@@ -166,14 +192,29 @@ fn check_position_inner_raw(
                 if (thing.flags & MF_SPECIAL) != 0 {
                     let solid = (thing.flags & MF_SOLID) != 0;
                     if let Some(b) = body_opt.as_deref_mut() {
-                        let (picked, sfx) = crate::things::touch_special_thing_net(
-                            &thing,
-                            b,
-                            &level.tables,
-                            level.skill,
-                            level.netgame,
-                            level.deathmatch,
-                        );
+                        let (picked, sfx) = if level
+                            .compat
+                            .contains(CompatFlags::BOOM_ITEMS_WEAPONS)
+                        {
+                            crate::boom::touch_special_thing_boom(
+                                &thing,
+                                b,
+                                &level.tables,
+                                level.is_commercial,
+                                level.skill,
+                                level.netgame,
+                                level.deathmatch,
+                            )
+                        } else {
+                            crate::things::touch_special_thing_net(
+                                &thing,
+                                b,
+                                &level.tables,
+                                level.skill,
+                                level.netgame,
+                                level.deathmatch,
+                            )
+                        };
                         if let Some(sfx) = sfx {
                             level.emit_sound(sfx, crate::sound::SoundOrigin::Global);
                         }
@@ -188,8 +229,16 @@ fn check_position_inner_raw(
                     continue;
                 }
                 if (thing.flags & MF_SOLID) != 0 {
-                    ok_pos = false;
-                    break 'things;
+                    let blocks = if boom_move {
+                        let mover_flags = if player_mover_solid { MF_SOLID } else { 0 };
+                        crate::boom::boom_thing_blocks(mover_flags, thing.flags)
+                    } else {
+                        true
+                    };
+                    if blocks {
+                        ok_pos = false;
+                        break 'things;
+                    }
                 }
             }
         }
@@ -243,7 +292,11 @@ fn check_position_inner_raw(
                         // Vanilla `spechit[8]` (`MAXSPECIALCROSS = 8`) overrun emulation
                         // (`prboom2/src/g_overflow.c:SpechitOverrun`):
                         // entries 9..=12 clobber `tmbbox[0..=3]`.
-                        if spechit_emulate && spechit.len() >= 9 && spechit.len() <= 12 {
+                        if spechit_emulate
+                            && !boom_move
+                            && spechit.len() >= 9
+                            && spechit.len() <= 12
+                        {
                             let addr = 0x01C0_9C98u32
                                 .wrapping_add((line_idx as u32).wrapping_mul(0x3E))
                                 as i32;
@@ -284,8 +337,17 @@ fn check_position_inner(
     y: Fixed,
     radius: Fixed,
     missile_z: Option<(Fixed, Fixed)>,
+    force_mover_solid: bool,
 ) -> Option<PositionCheck> {
-    let (ok, pos) = check_position_inner_raw(level, body, x, y, radius, missile_z);
+    let (ok, pos) = check_position_inner_raw(
+        level,
+        body,
+        x,
+        y,
+        radius,
+        missile_z,
+        force_mover_solid,
+    );
     if ok { Some(pos) } else { None }
 }
 
@@ -354,7 +416,7 @@ pub fn thing_height_clip(body: &mut PlayerBody, level: &mut Level) -> bool {
     // Vanilla `P_ThingHeightClip` (`p_map.c:536-540`): ignores `P_CheckPosition`
     // return value and unconditionally applies `tmfloorz`/`tmceilingz`.
     let (bx, by, br) = (body.x, body.y, body.radius);
-    let (_, pos) = check_position_inner_raw(level, Some(body), bx, by, br, None);
+    let (_, pos) = check_position_inner_raw(level, Some(body), bx, by, br, None, false);
     body.floorz = pos.floorz;
     body.ceilingz = pos.ceilingz;
 
@@ -499,15 +561,66 @@ pub(crate) fn collect_line_intercepts(
     intercepts
 }
 
-/// Vanilla `P_HitSlideLine` (`p_map.c`): projects `(tmxmove, tmymove)` along `ld`.
-fn hit_slide_line(x: Fixed, y: Fixed, ld: &LineDef, tmxmove: &mut Fixed, tmymove: &mut Fixed) {
+/// `P_HitSlideLine` (`p_map.c`): projects `(tmxmove, tmymove)` along `ld`.
+/// Returns `true` when Boom's icy-wall bounce emitted `sfx_oof`.
+fn hit_slide_line(
+    x: Fixed,
+    y: Fixed,
+    ld: &LineDef,
+    tmxmove: &mut Fixed,
+    tmymove: &mut Fixed,
+    boom: bool,
+    icyfloor: bool,
+) -> bool {
+    if !boom {
+        // Exact Vanilla path.
+        if ld.slopetype == SlopeType::Horizontal {
+            *tmymove = Fixed::ZERO;
+            return false;
+        }
+        if ld.slopetype == SlopeType::Vertical {
+            *tmxmove = Fixed::ZERO;
+            return false;
+        }
+
+        let side = point_on_line_side(x, y, ld);
+        let mut lineangle = point_to_angle(Fixed::ZERO, Fixed::ZERO, ld.dx, ld.dy);
+        if side == 1 {
+            lineangle = lineangle.wrapping_add(ANG180);
+        }
+
+        let moveangle = point_to_angle(Fixed::ZERO, Fixed::ZERO, *tmxmove, *tmymove);
+        let mut deltaangle = moveangle.wrapping_sub(lineangle);
+        if deltaangle > ANG180 {
+            deltaangle = deltaangle.wrapping_add(ANG180);
+        }
+
+        let movelen = approx_distance(*tmxmove, *tmymove);
+        let newlen = movelen.mul(fine_cosine(deltaangle));
+
+        *tmxmove = newlen.mul(fine_cosine(lineangle));
+        *tmymove = newlen.mul(fine_sine(lineangle));
+        return false;
+    }
+
+    // Boom `P_HitSlideLine` with icy-wall bounce and `moveangle += 10`.
     if ld.slopetype == SlopeType::Horizontal {
+        if icyfloor && tmymove.0.wrapping_abs() > tmxmove.0.wrapping_abs() {
+            *tmxmove = Fixed(tmxmove.0 / 2);
+            *tmymove = Fixed(tmymove.0.wrapping_neg() / 2);
+            return true;
+        }
         *tmymove = Fixed::ZERO;
-        return;
+        return false;
     }
     if ld.slopetype == SlopeType::Vertical {
+        if icyfloor && tmxmove.0.wrapping_abs() > tmymove.0.wrapping_abs() {
+            *tmxmove = Fixed(tmxmove.0.wrapping_neg() / 2);
+            *tmymove = Fixed(tmymove.0 / 2);
+            return true;
+        }
         *tmxmove = Fixed::ZERO;
-        return;
+        return false;
     }
 
     let side = point_on_line_side(x, y, ld);
@@ -516,17 +629,25 @@ fn hit_slide_line(x: Fixed, y: Fixed, ld: &LineDef, tmxmove: &mut Fixed, tmymove
         lineangle = lineangle.wrapping_add(ANG180);
     }
 
-    let moveangle = point_to_angle(Fixed::ZERO, Fixed::ZERO, *tmxmove, *tmymove);
+    // cl9 has `demo_compatibility == false`, so Boom's +10 correction applies.
+    let moveangle = point_to_angle(Fixed::ZERO, Fixed::ZERO, *tmxmove, *tmymove).wrapping_add(10);
     let mut deltaangle = moveangle.wrapping_sub(lineangle);
+    let movelen = approx_distance(*tmxmove, *tmymove);
+    if icyfloor && deltaangle > ANG45 && deltaangle < ANG90 + ANG45 {
+        let moveangle = lineangle.wrapping_sub(deltaangle);
+        let movelen = Fixed(movelen.0 / 2);
+        *tmxmove = movelen.mul(fine_cosine(moveangle));
+        *tmymove = movelen.mul(fine_sine(moveangle));
+        return true;
+    }
+
     if deltaangle > ANG180 {
         deltaangle = deltaangle.wrapping_add(ANG180);
     }
-
-    let movelen = approx_distance(*tmxmove, *tmymove);
     let newlen = movelen.mul(fine_cosine(deltaangle));
-
     *tmxmove = newlen.mul(fine_cosine(lineangle));
     *tmymove = newlen.mul(fine_sine(lineangle));
+    false
 }
 
 /// Vanilla `P_SlideMove` (`p_map.c`): slides the player smoothly along angled walls.
@@ -619,7 +740,26 @@ pub fn slide_move(body: &mut PlayerBody, level: &mut Level, rng: &mut DoomRng) {
         let mut tmxmove = body.momx.mul(best_frac);
         let mut tmymove = body.momy.mul(best_frac);
         let ld = level.lines[slide_line_idx];
-        hit_slide_line(body.x, body.y, &ld, &mut tmxmove, &mut tmymove);
+        let boom = level.compat.contains(CompatFlags::BOOM_MOVE);
+        let icyfloor = boom
+            && level.boom.variable_friction_active()
+            && level.boom_onground
+            && body.friction > crate::boom::ORIG_FRICTION;
+        let oof = hit_slide_line(
+            body.x,
+            body.y,
+            &ld,
+            &mut tmxmove,
+            &mut tmymove,
+            boom,
+            icyfloor,
+        );
+        if oof {
+            level.emit_sound(
+                crate::sound::SfxId::Oof,
+                crate::sound::SoundOrigin::Player,
+            );
+        }
 
         body.momx = tmxmove;
         body.momy = tmymove;
@@ -721,7 +861,7 @@ pub fn slide_move_mobj(
                 let mo = &level.things[idx];
                 (mo.x + newx, mo.y + newy)
             };
-            if !try_move_mobj(level, body, idx, nx, ny, rng).moved {
+            if !try_move_mobj(level, body, idx, nx, ny, true, rng).moved {
                 stairstep_mobj(level, body, idx, rng);
                 return;
             }
@@ -738,11 +878,27 @@ pub fn slide_move_mobj(
         let mut tmxmove = momx.mul(best_frac);
         let mut tmymove = momy.mul(best_frac);
         let ld = level.lines[slide_line_idx];
-        let (cur_x, cur_y) = {
+        let (cur_x, cur_y, mo_friction) = {
             let mo = &level.things[idx];
-            (mo.x, mo.y)
+            (mo.x, mo.y, mo.friction)
         };
-        hit_slide_line(cur_x, cur_y, &ld, &mut tmxmove, &mut tmymove);
+        let boom = level.compat.contains(CompatFlags::BOOM_MOVE);
+        let icyfloor = boom
+            && level.boom.variable_friction_active()
+            && level.boom_onground
+            && mo_friction > crate::boom::ORIG_FRICTION;
+        let oof = hit_slide_line(
+            cur_x,
+            cur_y,
+            &ld,
+            &mut tmxmove,
+            &mut tmymove,
+            boom,
+            icyfloor,
+        );
+        if oof {
+            level.emit_mobj_sound(idx, crate::sound::SfxId::Oof);
+        }
 
         let (next_x, next_y) = {
             let mo = &mut level.things[idx];
@@ -751,7 +907,7 @@ pub fn slide_move_mobj(
             (mo.x + tmxmove, mo.y + tmymove)
         };
 
-        if try_move_mobj(level, body, idx, next_x, next_y, rng).moved {
+        if try_move_mobj(level, body, idx, next_x, next_y, true, rng).moved {
             return;
         }
     }
@@ -762,8 +918,8 @@ fn stairstep_mobj(level: &mut Level, body: &mut PlayerBody, idx: usize, rng: &mu
         let mo = &level.things[idx];
         (mo.x, mo.y, mo.momx, mo.momy)
     };
-    if !try_move_mobj(level, body, idx, x, y + momy, rng).moved {
-        let _ = try_move_mobj(level, body, idx, x + momx, y, rng);
+    if !try_move_mobj(level, body, idx, x, y + momy, true, rng).moved {
+        let _ = try_move_mobj(level, body, idx, x + momx, y, true, rng);
     }
 }
 
@@ -789,7 +945,12 @@ struct PathIntercept {
 /// adjacent BSS globals (`bmapwidth`, `bmaporgx`, `bmaporgy`, `bmapheight`).
 fn emulate_intercepts_overrun(level: &mut Level, num_intercepts: usize, frac: i32, is_line: bool) {
     const MAXINTERCEPTS_ORIGINAL: usize = 128;
-    if !level.overrun_intercept_emulate || num_intercepts <= MAXINTERCEPTS_ORIGINAL {
+    // DSDA gates vanilla overrun emulation on `demo_compatibility`, which is
+    // permanently false in cl9; Boom v2.02's intercept list is dynamic.
+    if level.compat.contains(CompatFlags::BOOM_MOVE)
+        || !level.overrun_intercept_emulate
+        || num_intercepts <= MAXINTERCEPTS_ORIGINAL
+    {
         return;
     }
     let location = (num_intercepts - MAXINTERCEPTS_ORIGINAL - 1) * 12;
@@ -1182,11 +1343,11 @@ pub fn spawn_puff(
     melee: bool,
     rng: &mut DoomRng,
 ) {
-    let r1 = rng.p_random() as i32;
-    let r2 = rng.p_random() as i32;
+    let r1 = level.p_random(rng, PrClass::PrSpawnpuff) as i32;
+    let r2 = level.p_random(rng, PrClass::PrSpawnpuff) as i32;
     z = Fixed(z.0.wrapping_add((r1 - r2) << 10));
-    let _lastlook = rng.p_random();
-    let r4 = rng.p_random() as i16;
+    let _lastlook = level.p_random(rng, PrClass::PrLastlook);
+    let r4 = level.p_random(rng, PrClass::PrSpawnpuff) as i16;
     let tics = (4 - (r4 & 3)).max(1);
     level.puffs.push(crate::weapons::Puff {
         x,
@@ -1239,7 +1400,13 @@ pub fn line_attack_from(
             PathInterceptKind::Line(line_idx) => {
                 let ld = level.lines[line_idx];
                 if ld.special != 0 {
-                    shoot_special_line(level, line_idx, matches!(shooter, TargetRef::Player(_)));
+                    shoot_special_line(
+                        level,
+                        body,
+                        rng,
+                        line_idx,
+                        matches!(shooter, TargetRef::Player(_)),
+                    );
                 }
 
                 let mut hit_line = (ld.flags & ML_TWOSIDED) == 0;
@@ -1268,16 +1435,28 @@ pub fn line_attack_from(
                     let frac = inc.frac - Fixed(4 * FRACUNIT).div(attackrange);
                     let z = shootz + aimslope.mul(frac.mul(attackrange));
                     if let Some(f) = ld.front_sector {
-                        if level.sectors[f].ceiling_is_sky {
-                            // Don't shoot the sky (`p_map.c:956-965`)
-                            if z > level.sectors[f].ceiling_height {
-                                return;
-                            }
-                            if let Some(b) = ld.back_sector {
-                                if level.sectors[b].ceiling_is_sky {
-                                    return;
-                                }
-                            }
+                        let front_sky = level.sectors[f].ceiling_is_sky;
+                        let front_ceiling = level.sectors[f].ceiling_height;
+                        let (back_sky, back_ceiling) = ld
+                            .back_sector
+                            .map(|b| {
+                                (
+                                    level.sectors[b].ceiling_is_sky,
+                                    level.sectors[b].ceiling_height,
+                                )
+                            })
+                            .unwrap_or((false, Fixed::ZERO));
+                        let boom = level.compat.contains(CompatFlags::BOOM_MOVE);
+                        // Don't shoot the sky (`p_map.c:956-965`, Boom `P_MAP.C:1216-1231`).
+                        if crate::boom::boom_sky_hack_blocks_shot(
+                            boom,
+                            front_sky,
+                            front_ceiling,
+                            back_sky,
+                            back_ceiling,
+                            z,
+                        ) {
+                            return;
                         }
                     }
                     let px = x1 + (x2 - x1).mul(frac);
@@ -1405,8 +1584,17 @@ fn explode_barrel(level: &mut Level, src_idx: usize, body: &mut PlayerBody, rng:
     }
     if dist < 128 && body.mobj_alive() {
         let damage = 128 - dist;
-        if !crate::cheats::player_immune_to_damage(body, damage) {
-            let _ = rng.p_random(); // `P_DamageMobj` `painchance`
+        let immune = if level.compat.contains(CompatFlags::BOOM_AI) {
+            crate::cheats::player_immune_to_damage_boom(
+                body,
+                damage,
+                level.boom.compatibility,
+            )
+        } else {
+            crate::cheats::player_immune_to_damage(body, damage)
+        };
+        if !immune {
+            let _ = level.p_random(rng, PrClass::PrPainchance); // `P_DamageMobj` `painchance`
             body.damage_player(damage);
         }
         if !crate::cheats::player_noclip(body) {
@@ -1441,7 +1629,7 @@ fn explode_barrel(level: &mut Level, src_idx: usize, body: &mut PlayerBody, rng:
         level.things[ti].health -= damage;
         if level.things[ti].health <= 0 {
             level.things[ti].flags &= !(MF_SHOOTABLE | MF_SOLID);
-            let r = rng.p_random() as i16;
+            let r = level.p_random(rng, PrClass::PrKilltics) as i16;
             if level.things[ti].mobj_type == MobjType::MT_BARREL {
                 level.things[ti].exploding = true;
                 level.things[ti].anim_frame = 0;
@@ -1616,6 +1804,11 @@ fn check_position_mobj_raw(
             None
         }
     };
+    let boom_move = level.compat.contains(CompatFlags::BOOM_MOVE);
+    // Boom `PIT_CheckLine` tests `!tmthing->player` for `ML_BLOCKMONSTERS`;
+    // voodoo dolls and non-console player mirror mobjs are player-owned.
+    let mover_is_player = voodoo_owner.is_some()
+        || level.player_mobj.iter().any(|m| *m == Some(mover_idx));
 
     let mut tmbbox = [
         y + radius, // BOXTOP
@@ -1693,7 +1886,7 @@ fn check_position_mobj_raw(
                         {
                             if (tmflags & MF_SKULLFLY) != 0 {
                                 let info = level.tables.mobjinfo[mover_type as usize];
-                                let damage = ((rng.p_random() as i32 % 8) + 1) * info.damage;
+                                let damage = ((level.p_random(rng, PrClass::PrSkullfly) as i32 % 8) + 1) * info.damage;
                                 crate::inter::damage_mobj(
                                     level,
                                     body,
@@ -1714,7 +1907,7 @@ fn check_position_mobj_raw(
                                 if mz <= cb.z + cb.height && mz + height >= cb.z {
                                     if mover_target != Some(TargetRef::Player(ci)) {
                                         let info = level.tables.mobjinfo[mover_type as usize];
-                                        let damage = ((rng.p_random() as i32 % 8) + 1) * info.damage;
+                                        let damage = ((level.p_random(rng, PrClass::PrDamage) as i32 % 8) + 1) * info.damage;
                                         crate::inter::damage_mobj(
                                             level,
                                             body,
@@ -1727,8 +1920,14 @@ fn check_position_mobj_raw(
                                         return (false, make_pos(tmfloorz, tmceilingz, tmdropoffz, ceilingline, spechit));
                                     }
                                 }
-                            } else {
-                                return (false, make_pos(tmfloorz, tmceilingz, tmdropoffz, ceilingline, spechit)); // player is MF_SOLID
+                            } else if !boom_move
+                                || ((tmflags & MF_SOLID) != 0
+                                    && !crate::cheats::player_noclip(&cb))
+                            {
+                                // Boom `PIT_CheckThing` (`P_MAP.C:469`): solid
+                                // blocking requires a solid mover and a blocking
+                                // thing without `MF_NOCLIP`.
+                                return (false, make_pos(tmfloorz, tmceilingz, tmdropoffz, ceilingline, spechit));
                             }
                         }
                     }
@@ -1752,7 +1951,7 @@ fn check_position_mobj_raw(
                 // Skulls slamming into things
                 if (tmflags & MF_SKULLFLY) != 0 {
                     let info = level.tables.mobjinfo[mover_type as usize];
-                    let damage = ((rng.p_random() as i32 % 8) + 1) * info.damage;
+                    let damage = ((level.p_random(rng, PrClass::PrSkullfly) as i32 % 8) + 1) * info.damage;
                     crate::inter::damage_mobj(
                         level,
                         body,
@@ -1810,7 +2009,7 @@ fn check_position_mobj_raw(
                         continue;
                     }
                     let info = level.tables.mobjinfo[mover_type as usize];
-                    let damage = ((rng.p_random() as i32 % 8) + 1) * info.damage;
+                    let damage = ((level.p_random(rng, PrClass::PrDamage) as i32 % 8) + 1) * info.damage;
                     crate::inter::damage_mobj(
                         level,
                         body,
@@ -1832,35 +2031,69 @@ fn check_position_mobj_raw(
                             let skill = level.skill;
                             let netgame = level.netgame;
                             let deathmatch = level.deathmatch;
+                            let is_commercial = level.is_commercial;
+                            let boom_items = level
+                                .compat
+                                .contains(CompatFlags::BOOM_ITEMS_WEAPONS);
                             // Vanilla uses `toucher->z`/`toucher->height`/
                             // `toucher->health` for reach and dead checks and
                             // `toucher->player` for the inventory update; the
                             // voodoo doll's mobj is separate from the active body.
                             let toucher_health = level.things[mover_idx].health;
                             let (picked, sfx) = if owner == body.player_index {
-                                crate::things::touch_special_thing_net_with_toucher(
-                                    &thing,
-                                    body,
-                                    &level.tables,
-                                    mz,
-                                    height,
-                                    toucher_health,
-                                    skill,
-                                    netgame,
-                                    deathmatch,
-                                )
+                                if boom_items {
+                                    crate::boom::touch_special_thing_boom_with_toucher(
+                                        &thing,
+                                        body,
+                                        &level.tables,
+                                        mz,
+                                        height,
+                                        toucher_health,
+                                        is_commercial,
+                                        skill,
+                                        netgame,
+                                        deathmatch,
+                                    )
+                                } else {
+                                    crate::things::touch_special_thing_net_with_toucher(
+                                        &thing,
+                                        body,
+                                        &level.tables,
+                                        mz,
+                                        height,
+                                        toucher_health,
+                                        skill,
+                                        netgame,
+                                        deathmatch,
+                                    )
+                                }
                             } else if let Some(pb) = level.pbodies[owner].as_mut() {
-                                crate::things::touch_special_thing_net_with_toucher(
-                                    &thing,
-                                    pb,
-                                    &level.tables,
-                                    mz,
-                                    height,
-                                    toucher_health,
-                                    skill,
-                                    netgame,
-                                    deathmatch,
-                                )
+                                if boom_items {
+                                    crate::boom::touch_special_thing_boom_with_toucher(
+                                        &thing,
+                                        pb,
+                                        &level.tables,
+                                        mz,
+                                        height,
+                                        toucher_health,
+                                        is_commercial,
+                                        skill,
+                                        netgame,
+                                        deathmatch,
+                                    )
+                                } else {
+                                    crate::things::touch_special_thing_net_with_toucher(
+                                        &thing,
+                                        pb,
+                                        &level.tables,
+                                        mz,
+                                        height,
+                                        toucher_health,
+                                        skill,
+                                        netgame,
+                                        deathmatch,
+                                    )
+                                }
                             } else {
                                 (false, None)
                             };
@@ -1879,7 +2112,14 @@ fn check_position_mobj_raw(
                 }
 
                 if (thing.flags & MF_SOLID) != 0 {
-                    return (false, make_pos(tmfloorz, tmceilingz, tmdropoffz, ceilingline, spechit));
+                    let blocks = if boom_move {
+                        crate::boom::boom_thing_blocks(tmflags, thing.flags)
+                    } else {
+                        true
+                    };
+                    if blocks {
+                        return (false, make_pos(tmfloorz, tmceilingz, tmdropoffz, ceilingline, spechit));
+                    }
                 }
             }
         }
@@ -1909,8 +2149,15 @@ fn check_position_mobj_raw(
                 if ld.back_sector.is_none() {
                     return false; // one-sided line
                 }
-                if !is_missile && (ld.flags & (ML_BLOCKING | ML_BLOCKMONSTERS)) != 0 {
-                    return false;
+                if !is_missile {
+                    if (ld.flags & ML_BLOCKING) != 0 {
+                        return false;
+                    }
+                    if (ld.flags & ML_BLOCKMONSTERS) != 0
+                        && !(boom_move && mover_is_player)
+                    {
+                        return false;
+                    }
                 }
 
                 let front = &sectors[ld.front_sector.unwrap()];
@@ -1937,7 +2184,7 @@ fn check_position_mobj_raw(
                     // Vanilla `spechit[8]` (`MAXSPECIALCROSS = 8`) overrun emulation
                     // (`prboom2/src/g_overflow.c:SpechitOverrun`):
                     // entries 9..=12 clobber `tmbbox[0..=3]`.
-                    if spechit.len() >= 9 && spechit.len() <= 12 {
+                    if !boom_move && spechit.len() >= 9 && spechit.len() <= 12 {
                         let addr = 0x01C0_9C98u32
                             .wrapping_add((line_idx as u32).wrapping_mul(0x3E))
                             as i32;
@@ -1965,13 +2212,17 @@ fn check_position_mobj_raw(
     (true, make_pos(tmfloorz, tmceilingz, tmdropoffz, ceilingline, spechit))
 }
 
-/// Vanilla `P_TryMove` (`doom_og/p_map.c:451-525`) generalized for a `Mobj`.
+/// `P_TryMove` (`p_map.c:451-525` / Boom `P_MAP.C:625-697`) generalized for a
+/// `Mobj`. `dropoff` mirrors Boom's `killough 3/15/98` argument: in cl9
+/// (`!compatibility`) passing `true` skips the `MF_DROPOFF|MF_FLOAT` ledge
+/// check; Vanilla and `dropoff == false` always enforce it.
 pub fn try_move_mobj(
     level: &mut Level,
     body: &mut PlayerBody,
     mover_idx: usize,
     x: Fixed,
     y: Fixed,
+    dropoff: bool,
     rng: &mut DoomRng,
 ) -> MobjMoveResult {
     use crate::things::{MF_DROPOFF, MF_FLOAT, MF_NOCLIP, MF_TELEPORT};
@@ -2034,7 +2285,15 @@ pub fn try_move_mobj(
             };
         }
 
-        if (flags & (MF_DROPOFF | MF_FLOAT)) == 0 && pos.floorz - pos.dropoffz > MAX_STEP_HEIGHT {
+        // Boom `P_TryMove`: `if (compatibility || !dropoff)` gates the check.
+        // Non-Boom levels keep the original Vanilla unconditional check.
+        let check_dropoff = !level.compat.contains(CompatFlags::BOOM_MOVE)
+            || level.boom.compatibility
+            || !dropoff;
+        if check_dropoff
+            && (flags & (MF_DROPOFF | MF_FLOAT)) == 0
+            && pos.floorz - pos.dropoffz > MAX_STEP_HEIGHT
+        {
             return MobjMoveResult {
                 moved: false,
                 floatok,
@@ -2119,7 +2378,225 @@ pub fn thing_height_clip_mobj(
     mo.ceilingz - mo.floorz >= mo.height
 }
 
-/// Vanilla `P_ChangeSector` + `PIT_ChangeSector` (`doom_og/p_map.c:1257-1338`).
+/// One `PIT_ChangeSector` actor visit (shared by Vanilla `P_ChangeSector`
+/// blockbox scan and Boom `P_CheckSector` touching-list scan).
+/// Returns `true` if the actor contributes to the global `nofit` flag.
+fn pit_change_sector_actor(
+    level: &mut Level,
+    body: &mut PlayerBody,
+    actor: crate::boom::BoomSecActor,
+    crunch: bool,
+    leveltime: u32,
+    rng: &mut DoomRng,
+) -> bool {
+    use crate::info::{MobjType, StateNum};
+    use crate::things::MF_DROPPED;
+
+    match actor {
+        crate::boom::BoomSecActor::Player(pi) => {
+            let orig = body.player_index;
+            if orig != pi {
+                if pi >= crate::player::MAXPLAYERS || level.pbodies[pi].is_none() {
+                    return false;
+                }
+                crate::player::switch_active(level, body, pi);
+            }
+            let fits = thing_height_clip(body, level);
+            if pi != level.consoleplayer {
+                if let Some(mi) = level.player_mobj[pi] {
+                    let mo = &mut level.things[mi];
+                    mo.z = body.z;
+                    mo.floorz = body.floorz;
+                    mo.ceilingz = body.ceilingz;
+                    mo.height = body.height;
+                    mo.radius = body.radius;
+                }
+            }
+            let mut nofit = false;
+            if !fits {
+                if body.mobj_health <= 0 {
+                    // Vanilla `PIT_ChangeSector` (`doom_og/p_map.c:1268-1279`):
+                    // crunch dead bodies to `S_GIBS` (zero height/radius, drop
+                    // solidity). The next height clip then uses the zero-radius
+                    // bounding box, matching corpse behavior under crushed floors.
+                    body.height = Fixed::ZERO;
+                    body.radius = Fixed::ZERO;
+                    if level.compat.contains(CompatFlags::BOOM_MOVE)
+                        && pi != level.consoleplayer
+                    {
+                        // Boom has one mobj for the player; keep our separate
+                        // non-console mirror mobj in sync with the crushed body.
+                        if let Some(mi) = level.player_mobj[pi] {
+                            level.things[mi].height = Fixed::ZERO;
+                            level.things[mi].radius = Fixed::ZERO;
+                        }
+                    }
+                } else if body.mobj_health > 0 {
+                    nofit = true;
+                    if crunch && (leveltime & 3) == 0 {
+                        crate::inter::damage_mobj(
+                            level,
+                            body,
+                            TargetRef::Player(pi),
+                            None,
+                            None,
+                            10,
+                            rng,
+                        );
+                        // Boom `PIT_ChangeSector` spawns blood using `thing`'s
+                        // post-damage `height` (`P_KillMobj` reduces it by 4).
+                        let blood_idx = crate::mobj::spawn_mobj(
+                            level,
+                            body.x,
+                            body.y,
+                            Fixed(body.z.0.wrapping_add(body.height.0 / 2)),
+                            MobjType::MT_BLOOD,
+                            rng,
+                        );
+                        let r1 = level.p_random(rng, PrClass::PrCrush) as i32;
+                        let r2 = level.p_random(rng, PrClass::PrCrush) as i32;
+                        let r3 = level.p_random(rng, PrClass::PrCrush) as i32;
+                        let r4 = level.p_random(rng, PrClass::PrCrush) as i32;
+                        level.things[blood_idx].momx = Fixed((r1 - r2) << 12);
+                        level.things[blood_idx].momy = Fixed((r3 - r4) << 12);
+                    }
+                }
+            }
+            crate::player::switch_active(level, body, orig);
+            nofit
+        }
+        crate::boom::BoomSecActor::Mobj(thing_idx) => {
+            if thing_idx >= level.things.len() || !level.things[thing_idx].active {
+                return false;
+            }
+            if thing_height_clip_mobj(level, body, thing_idx, rng) {
+                return false;
+            }
+
+            // Crunch bodies to giblets
+            if level.things[thing_idx].health <= 0 {
+                crate::mobj::set_mobj_state(level, body, thing_idx, StateNum::S_GIBS, rng);
+                if level.things[thing_idx].active {
+                    level.things[thing_idx].flags &= !MF_SOLID;
+                    level.things[thing_idx].height = Fixed::ZERO;
+                    level.things[thing_idx].radius = Fixed::ZERO;
+                }
+                return false;
+            }
+
+            // Crunch dropped items
+            if (level.things[thing_idx].flags & MF_DROPPED) != 0 {
+                crate::mobj::remove_mobj(level, thing_idx);
+                return false;
+            }
+
+            if (level.things[thing_idx].flags & MF_SHOOTABLE) == 0 {
+                return false;
+            }
+
+            if crunch && (leveltime & 3) == 0 {
+                crate::inter::damage_mobj(
+                    level,
+                    body,
+                    TargetRef::Mobj(thing_idx),
+                    None,
+                    None,
+                    10,
+                    rng,
+                );
+                // Read the actor's fields after `P_DamageMobj` (as Boom does);
+                // a lethal hit reduces `height` in `P_KillMobj`, and removed
+                // actors remain readable in the append-only arena.
+                let (tx, ty, tz, th) = {
+                    let mo = &level.things[thing_idx];
+                    (mo.x, mo.y, mo.z, mo.height)
+                };
+                let blood_idx = crate::mobj::spawn_mobj(
+                    level,
+                    tx,
+                    ty,
+                    Fixed(tz.0.wrapping_add(th.0 / 2)),
+                    MobjType::MT_BLOOD,
+                    rng,
+                );
+                let r1 = level.p_random(rng, PrClass::PrCrush) as i32;
+                let r2 = level.p_random(rng, PrClass::PrCrush) as i32;
+                let r3 = level.p_random(rng, PrClass::PrCrush) as i32;
+                let r4 = level.p_random(rng, PrClass::PrCrush) as i32;
+                level.things[blood_idx].momx = Fixed((r1 - r2) << 12);
+                level.things[blood_idx].momy = Fixed((r3 - r4) << 12);
+            }
+            true
+        }
+    }
+}
+
+/// Boom `P_CheckSector` (`P_MAP.C:1630-1668`): visit actors through the moving
+/// sector's touching-thing list, restarting after each processed actor so
+/// removals/spawns (crushed dropped items, blood) stay consistent.
+fn change_sector_boom(
+    level: &mut Level,
+    body: &mut PlayerBody,
+    sec_idx: usize,
+    crunch: bool,
+    leveltime: u32,
+    rng: &mut DoomRng,
+) -> bool {
+    let mut nofit = false;
+
+    // Mark all things invalid.
+    let mut cur = level.boom_touch.sector_head(sec_idx);
+    while let Some(ni) = cur {
+        let node = level.boom_touch.nodes[ni];
+        level.boom_touch.nodes[ni].visited = false;
+        cur = node.snext;
+    }
+
+    loop {
+        let mut found = None;
+        let mut cur = level.boom_touch.sector_head(sec_idx);
+        while let Some(ni) = cur {
+            let node = level.boom_touch.nodes[ni];
+            if !node.visited {
+                found = Some((ni, node.actor));
+                break;
+            }
+            cur = node.snext;
+        }
+        let Some((ni, mut actor)) = found else {
+            break;
+        };
+        level.boom_touch.nodes[ni].visited = true;
+
+        if let crate::boom::BoomSecActor::Mobj(mi) = actor {
+            if mi >= level.things.len() || !level.things[mi].active {
+                continue;
+            }
+            if (level.things[mi].flags & crate::things::MF_NOBLOCKMAP) != 0 {
+                continue;
+            }
+            // A non-console player's touching node belongs to its mirror mobj,
+            // but the live body lives in `pbodies`; route it through the player
+            // branch so height/damage updates stay synchronized (voodoo dolls
+            // are not in `player_mobj` and stay on the mobj path).
+            if let Some(pi) = level
+                .player_mobj
+                .iter()
+                .position(|m| *m == Some(mi))
+            {
+                actor = crate::boom::BoomSecActor::Player(pi);
+            }
+        }
+        if pit_change_sector_actor(level, body, actor, crunch, leveltime, rng) {
+            nofit = true;
+        }
+    }
+
+    nofit
+}
+
+/// Vanilla `P_ChangeSector` + `PIT_ChangeSector` (`doom_og/p_map.c:1257-1338`),
+/// routed through Boom `P_CheckSector` (`P_MAP.C:1630-1668`) under `BOOM_MOVE`.
 ///
 /// Re-checks heights for all things in `sector.blockbox`, crushes dead bodies to
 /// `S_GIBS` (zeroing `height` and `radius` — enabling Arch-Vile ghosts), removes
@@ -2132,8 +2609,9 @@ pub fn change_sector(
     leveltime: u32,
     rng: &mut DoomRng,
 ) -> bool {
-    use crate::info::{MobjType, StateNum};
-    use crate::things::MF_DROPPED;
+    if level.compat.contains(CompatFlags::BOOM_MOVE) {
+        return change_sector_boom(level, body, sec_idx, crunch, leveltime, rng);
+    }
 
     let mut nofit = false;
     let blockbox = level.sectors[sec_idx].blockbox;
@@ -2155,118 +2633,13 @@ pub fn change_sector(
                 } else {
                     level.player_mobj.iter().position(|m| *m == Some(thing_idx))
                 };
-                if let Some(pi) = player_slot {
-                    let orig = body.player_index;
-                    crate::player::switch_active(level, body, pi);
-                    let fits = thing_height_clip(body, level);
-                    if pi != level.consoleplayer {
-                        if let Some(mi) = level.player_mobj[pi] {
-                            let mo = &mut level.things[mi];
-                            mo.z = body.z;
-                            mo.floorz = body.floorz;
-                            mo.ceilingz = body.ceilingz;
-                            mo.height = body.height;
-                            mo.radius = body.radius;
-                        }
-                    }
-                    if !fits {
-                        if body.mobj_health <= 0 {
-                            // Vanilla `PIT_ChangeSector` (`doom_og/p_map.c:1268-1279`):
-                            // crunch dead bodies to `S_GIBS` (zero height/radius, drop
-                            // solidity). The next height clip then uses the zero-radius
-                            // bounding box, matching corpse behavior under crushed floors.
-                            body.height = Fixed::ZERO;
-                            body.radius = Fixed::ZERO;
-                        } else if body.mobj_health > 0 {
-                            nofit = true;
-                            if crunch && (leveltime & 3) == 0 {
-                                crate::inter::damage_mobj(
-                                    level,
-                                    body,
-                                    TargetRef::Player(pi),
-                                    None,
-                                    None,
-                                    10,
-                                    rng,
-                                );
-                                let blood_idx = crate::mobj::spawn_mobj(
-                                    level,
-                                    body.x,
-                                    body.y,
-                                    Fixed(body.z.0.wrapping_add(crate::player::PLAYER_HEIGHT.0 / 2)),
-                                    MobjType::MT_BLOOD,
-                                    rng,
-                                );
-                                let r1 = rng.p_random() as i32;
-                                let r2 = rng.p_random() as i32;
-                                let r3 = rng.p_random() as i32;
-                                let r4 = rng.p_random() as i32;
-                                level.things[blood_idx].momx = Fixed((r1 - r2) << 12);
-                                level.things[blood_idx].momy = Fixed((r3 - r4) << 12);
-                            }
-                        }
-                    }
-                    crate::player::switch_active(level, body, orig);
-                    continue;
-                }
-                if !level.things[thing_idx].active {
-                    continue;
-                }
-                if thing_height_clip_mobj(level, body, thing_idx, rng) {
-                    continue;
-                }
-
-                // Crunch bodies to giblets
-                if level.things[thing_idx].health <= 0 {
-                    crate::mobj::set_mobj_state(level, body, thing_idx, StateNum::S_GIBS, rng);
-                    if level.things[thing_idx].active {
-                        level.things[thing_idx].flags &= !MF_SOLID;
-                        level.things[thing_idx].height = Fixed::ZERO;
-                        level.things[thing_idx].radius = Fixed::ZERO;
-                    }
-                    continue;
-                }
-
-                // Crunch dropped items
-                if (level.things[thing_idx].flags & MF_DROPPED) != 0 {
-                    crate::mobj::remove_mobj(level, thing_idx);
-                    continue;
-                }
-
-                if (level.things[thing_idx].flags & MF_SHOOTABLE) == 0 {
-                    continue;
-                }
-
-                nofit = true;
-
-                if crunch && (leveltime & 3) == 0 {
-                    crate::inter::damage_mobj(
-                        level,
-                        body,
-                        TargetRef::Mobj(thing_idx),
-                        None,
-                        None,
-                        10,
-                        rng,
-                    );
-                    let (tx, ty, tz, th) = {
-                        let mo = &level.things[thing_idx];
-                        (mo.x, mo.y, mo.z, mo.height)
-                    };
-                    let blood_idx = crate::mobj::spawn_mobj(
-                        level,
-                        tx,
-                        ty,
-                        Fixed(tz.0.wrapping_add(th.0 / 2)),
-                        MobjType::MT_BLOOD,
-                        rng,
-                    );
-                    let r1 = rng.p_random() as i32;
-                    let r2 = rng.p_random() as i32;
-                    let r3 = rng.p_random() as i32;
-                    let r4 = rng.p_random() as i32;
-                    level.things[blood_idx].momx = Fixed((r1 - r2) << 12);
-                    level.things[blood_idx].momy = Fixed((r3 - r4) << 12);
+                let actor = if let Some(pi) = player_slot {
+                    crate::boom::BoomSecActor::Player(pi)
+                } else {
+                    crate::boom::BoomSecActor::Mobj(thing_idx)
+                };
+                if pit_change_sector_actor(level, body, actor, crunch, leveltime, rng) {
+                    nofit = true;
                 }
             }
         }

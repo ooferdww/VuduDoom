@@ -151,6 +151,25 @@ pub struct DoomConfig {
     pub always_run: bool,
     /// Experimental horizontal-preserving anisotropic flat filtering (default off).
     pub aniso_flats: bool,
+
+    // Boom v2.02 config defaults (`boom202/M_MISC.C:193-244`). Stored in the
+    // same config file, parsed always, applied to gameplay only for cl9, and
+    // omitted when default so vanilla configs stay byte-for-byte compatible.
+    pub orig_doom_compatibility: bool,
+    /// 1-based default skill (`1=TYTD .. 5=NM`), clamped/validated 1..=5.
+    pub default_skill: i32,
+    pub pitched_sounds: bool,
+    /// Boom `translucency` config key (`default_translucency`).
+    pub translucency: bool,
+    /// Boom `tran_filter_pct` config key (0..=100), renderer-only.
+    pub tran_filter_pct: i32,
+    /// Boom `max_player_corpse` (default 32; negative = unlimited).
+    pub max_player_corpse: i32,
+    /// Boom `demo_insurance` config key (0..=2; runtime is ==1, recording is !=0).
+    pub demo_insurance: i32,
+    pub weapon_recoil: bool,
+    pub player_bobbing: bool,
+    pub monsters_remember: bool,
 }
 
 impl Default for DoomConfig {
@@ -219,6 +238,17 @@ impl Default for DoomConfig {
             show_fps: false,
             always_run: true,
             aniso_flats: false,
+
+            orig_doom_compatibility: false,
+            default_skill: 3,
+            pitched_sounds: false,
+            translucency: true,
+            tran_filter_pct: 66,
+            max_player_corpse: 32,
+            demo_insurance: 2,
+            weapon_recoil: true,
+            player_bobbing: true,
+            monsters_remember: true,
         }
     }
 }
@@ -370,6 +400,54 @@ impl DoomConfig {
             "show_fps" => self.show_fps = v != 0,
             "always_run" => self.always_run = v != 0,
             "aniso_flats" => self.aniso_flats = v != 0,
+            // Boom values use `M_LoadDefaults` range checks: an out-of-range
+            // value is ignored and leaves the current/default value intact.
+            "orig_doom_compatibility" => {
+                if v == 0 || v == 1 {
+                    self.orig_doom_compatibility = v != 0;
+                }
+            }
+            "default_skill" => {
+                if (1..=5).contains(&v) {
+                    self.default_skill = v;
+                }
+            }
+            "pitched_sounds" => {
+                if v == 0 || v == 1 {
+                    self.pitched_sounds = v != 0;
+                }
+            }
+            "translucency" => {
+                if v == 0 || v == 1 {
+                    self.translucency = v != 0;
+                }
+            }
+            "tran_filter_pct" => {
+                if (0..=100).contains(&v) {
+                    self.tran_filter_pct = v;
+                }
+            }
+            "max_player_corpse" => self.max_player_corpse = v,
+            "demo_insurance" => {
+                if (0..=2).contains(&v) {
+                    self.demo_insurance = v;
+                }
+            }
+            "weapon_recoil" => {
+                if v == 0 || v == 1 {
+                    self.weapon_recoil = v != 0;
+                }
+            }
+            "player_bobbing" => {
+                if v == 0 || v == 1 {
+                    self.player_bobbing = v != 0;
+                }
+            }
+            "monsters_remember" => {
+                if v == 0 || v == 1 {
+                    self.monsters_remember = v != 0;
+                }
+            }
             _ => {}
         }
     }
@@ -487,6 +565,39 @@ impl DoomConfig {
         // non-default presentation switches.
         if self.aniso_flats {
             wi!("aniso_flats", 1);
+        }
+
+        // Boom v2.02 gameplay/config defaults: omitted when default so an
+        // untouched vanilla config remains 42 lines, emitted once changed.
+        if self.orig_doom_compatibility {
+            wi!("orig_doom_compatibility", 1);
+        }
+        if self.default_skill != 3 {
+            wi!("default_skill", self.default_skill);
+        }
+        if self.pitched_sounds {
+            wi!("pitched_sounds", 1);
+        }
+        if !self.translucency {
+            wi!("translucency", 0);
+        }
+        if self.tran_filter_pct != 66 {
+            wi!("tran_filter_pct", self.tran_filter_pct);
+        }
+        if self.max_player_corpse != 32 {
+            wi!("max_player_corpse", self.max_player_corpse);
+        }
+        if self.demo_insurance != 2 {
+            wi!("demo_insurance", self.demo_insurance);
+        }
+        if !self.weapon_recoil {
+            wi!("weapon_recoil", 0);
+        }
+        if !self.player_bobbing {
+            wi!("player_bobbing", 0);
+        }
+        if !self.monsters_remember {
+            wi!("monsters_remember", 0);
         }
 
         out
@@ -960,5 +1071,74 @@ mod tests {
             assert_eq!(aspect.as_i32(), value);
         }
         assert_eq!(AspectRatio::from_i32(99), AspectRatio::Ratio4x3);
+    }
+
+    #[test]
+    fn boom_config_defaults_parse_and_roundtrip() {
+        let cfg = DoomConfig::default();
+        assert!(!cfg.orig_doom_compatibility);
+        assert_eq!(cfg.default_skill, 3);
+        assert!(!cfg.pitched_sounds);
+        assert!(cfg.translucency);
+        assert_eq!(cfg.tran_filter_pct, 66);
+        assert_eq!(cfg.max_player_corpse, 32);
+        assert_eq!(cfg.demo_insurance, 2);
+        assert!(cfg.weapon_recoil);
+        assert!(cfg.player_bobbing);
+        assert!(cfg.monsters_remember);
+
+        // Defaults keep the untouched vanilla 42-line config intact.
+        let default_text = cfg.to_vanilla_string();
+        assert_eq!(default_text.lines().count(), 42);
+        for key in [
+            "orig_doom_compatibility",
+            "default_skill",
+            "pitched_sounds",
+            "translucency",
+            "tran_filter_pct",
+            "max_player_corpse",
+            "demo_insurance",
+            "weapon_recoil",
+            "player_bobbing",
+            "monsters_remember",
+        ] {
+            assert!(!default_text.contains(key), "default config emitted {key}");
+        }
+
+        let mut custom = DoomConfig::default();
+        custom.orig_doom_compatibility = true;
+        custom.default_skill = 4;
+        custom.pitched_sounds = true;
+        custom.translucency = false;
+        custom.tran_filter_pct = 50;
+        custom.max_player_corpse = 0;
+        custom.demo_insurance = 1;
+        custom.weapon_recoil = false;
+        custom.player_bobbing = false;
+        custom.monsters_remember = false;
+        let text = custom.to_vanilla_string();
+        // Ten changed Boom keys over the 42 vanilla entries.
+        assert_eq!(text.lines().count(), 52);
+        let mut loaded = DoomConfig::default();
+        loaded.parse_str(&text);
+        assert_eq!(loaded, custom);
+
+        // `M_LoadDefaults` range checks: out-of-range values are ignored.
+        let mut ranged = DoomConfig::default();
+        ranged.parse_str(
+            "orig_doom_compatibility\t\t2\n\
+             default_skill\t\t6\n\
+             pitched_sounds\t\t-1\n\
+             translucency\t\t2\n\
+             tran_filter_pct\t\t101\n\
+             demo_insurance\t\t3\n\
+             weapon_recoil\t\t2\n\
+             player_bobbing\t\t2\n\
+             monsters_remember\t\t2\n",
+        );
+        assert_eq!(ranged, DoomConfig::default());
+        // `max_player_corpse` uses UL/UL (unbounded); negatives are valid.
+        ranged.parse_str("max_player_corpse\t\t-1\n");
+        assert_eq!(ranged.max_player_corpse, -1);
     }
 }
