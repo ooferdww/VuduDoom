@@ -116,6 +116,14 @@ impl WadStack {
         })
     }
 
+    /// True when both directory entries come from the same loaded WAD/source.
+    pub fn same_lump_source(&self, a: usize, b: usize) -> bool {
+        match (self.directory.get(a), self.directory.get(b)) {
+            (Some(a), Some(b)) => a.source_idx == b.source_idx,
+            _ => false,
+        }
+    }
+
     /// Enumerate every occurrence of `name` (case-insensitive) in stack order,
     /// returning `(global_lump_index, source_kind)`. Order is the same as the
     /// WAD directory/stack insertion order (IWAD/PWAD chunks are added

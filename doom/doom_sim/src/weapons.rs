@@ -668,13 +668,15 @@ pub fn switch_weapon(
 /// Boom `P_WeaponPreferred` (`P_PSPR.C:212-224`), used by `G_BuildTiccmd`.
 pub fn weapon_preferred(w1: usize, w2: usize) -> bool {
     const PREFER: [usize; 8] = [6, 9, 4, 3, 2, 8, 5, 7];
+    // `wp_*` values are zero-based while the preference table stores weapon
+    // key numbers (`wp + 1`), matching the C `++w1` / `++w2` once each.
     let w1 = w1 + 1;
     let w2 = w2 + 1;
     for &p in &PREFER {
-        if p + 1 == w2 {
+        if p == w2 {
             return false;
         }
-        if p + 1 == w1 {
+        if p == w1 {
             return true;
         }
     }
@@ -2005,5 +2007,17 @@ mod tests {
         assert_eq!(weapon_atk_state(WP_SHOTGUN), StateNum::S_SGUN1);
         assert_eq!(weapon_atk_state(WP_SUPERSHOTGUN), StateNum::S_DSGUN1);
         assert_eq!(weapon_atk_state(WP_CHAINGUN), StateNum::S_CHAIN1);
+    }
+
+    #[test]
+    fn weapon_preferred_matches_boom202_preference_table() {
+        // Boom default `weapon_preferences[0]`: keys 6,9,4,3,2,8,5,7.
+        assert!(weapon_preferred(WP_PLASMA, WP_BFG));
+        assert!(weapon_preferred(WP_SUPERSHOTGUN, WP_SHOTGUN));
+        assert!(weapon_preferred(WP_CHAINGUN, WP_SHOTGUN));
+        assert!(weapon_preferred(WP_SHOTGUN, WP_PISTOL));
+        assert!(weapon_preferred(WP_CHAINSAW, WP_FIST));
+        assert!(!weapon_preferred(WP_SHOTGUN, WP_SUPERSHOTGUN));
+        assert!(!weapon_preferred(WP_FIST, WP_CHAINSAW));
     }
 }

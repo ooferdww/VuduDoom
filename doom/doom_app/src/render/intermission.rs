@@ -574,6 +574,7 @@ mod tests {
             0,
             1,
             CompatFlags::EMPTY,
+            None,
         );
         let (fb_w, fb_h) = (1920usize, 1080usize);
         let layout = FrameLayout::new(fb_w, fb_h);

@@ -39,6 +39,18 @@ impl CompatLevel {
             Self::Vudu => ULTIMATE_DOOM_BASE,
         }
     }
+
+    /// Compose flags with the opt-in `-dsda` override. DSDA-Doom differs
+    /// from the original source ports only for Boom so far; other complevels
+    /// keep their unmodified flag sets.
+    pub fn flags_with_dsda(self, dsda: bool) -> CompatFlags {
+        let flags = self.flags();
+        if dsda && self == Self::Boom {
+            flags.union(CompatFlags::DSDA)
+        } else {
+            flags
+        }
+    }
 }
 
 /// Sim-facing compatibility feature bitset (`COMPAT_PLAN.md` §4).
@@ -85,6 +97,8 @@ impl CompatFlags {
     pub const BOOM_LOADING: Self = Self(1 << 15);
     /// Boom demo/savegame formats.
     pub const BOOM_DEMO_SAVE: Self = Self(1 << 16);
+    /// DSDA-Doom parity overrides opted into via `-dsda` (currently cl9 only).
+    pub const DSDA: Self = Self(1 << 17);
 
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0

@@ -319,12 +319,12 @@ pub fn ev_start_light_strobing(level: &mut Level, line_idx: usize, rng: &mut Doo
     let matching = level.find_sectors_by_tag(tag);
     let boom = level.compat.contains(CompatFlags::BOOM_SPECIALS);
     for sec_idx in matching {
-        let blocked = if boom {
-            crate::boom::sector_active(level, crate::boom::SectorClass::Lighting, sec_idx)
-        } else {
-            level.sectors[sec_idx].has_special_data
-        };
-        if blocked {
+        // Boom v2.02's light spawners never assign `sector->lightingdata`, so
+        // the `P_SectorActive(lighting_special, sec)` check in
+        // `EV_StartLightStrobing` always returns false and a new strobe is
+        // started even when a lighting thinker already exists. Vanilla keeps
+        // its `specialdata` check.
+        if !boom && level.sectors[sec_idx].has_special_data {
             continue;
         }
         spawn_strobe_flash(level, sec_idx, SLOWDARK, false, rng);

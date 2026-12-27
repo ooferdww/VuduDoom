@@ -101,6 +101,9 @@ fn kill_mobj_inner(
 ) {
     match target {
         TargetRef::Player(pi) => {
+            // `P_KillMobj` clears the target mobj's `MF_SHOOTABLE`/`MF_SOLID`
+            // flags unconditionally before the `target->player` block.
+            body.mobj_shootable = false;
             // Vanilla `P_KillMobj` (`p_inter.c:683-706`): player kills credit
             // `source->player->frags[target->player]`; environment kills
             // (`source == NULL`) credit the dying player's own frag row.
@@ -297,7 +300,7 @@ fn damage_mobj_inner(
             // Vanilla `P_DamageMobj` (`p_inter.c:787-791`): check
             // `MF_SHOOTABLE` and `target->health` (player->mo), not
             // `player_t.health` (which can be clamped to 0 by voodoo damage).
-            if body.mobj_health <= 0 {
+            if !body.mobj_shootable || body.mobj_health <= 0 {
                 return;
             }
             if level.skill == 0 {

@@ -11,7 +11,7 @@ use vudu_platform::{Key, WindowMode};
 
 use crate::config::{
     doom_key_name, is_reserved_key, joystick_button_name, mouse_button_name,
-    platform_key_to_doom_code, AspectRatio, DoomConfig,
+    platform_key_to_doom_code, AspectRatio, DoomConfig, SkyProjection,
 };
 use crate::render::{
     resolution_choices, resolution_matches_aspect, resolve_window_size, Framebuffer, VIRTUAL_WIDTH,
@@ -96,6 +96,7 @@ enum OptionField {
     FpsLimit,
     ShowFps,
     AnisoFlats,
+    SkyProjection,
     AlwaysRun,
     SfxVolume,
     MusicVolume,
@@ -151,6 +152,7 @@ const DISPLAY_ENTRIES: &[OptionEntry] = &[
     OptionEntry { field: OptionField::FpsLimit, label: "FPS Limit", alpha_key: 'f' },
     OptionEntry { field: OptionField::ShowFps, label: "Show FPS", alpha_key: 'p' },
     OptionEntry { field: OptionField::AnisoFlats, label: "Anisotropic Flats", alpha_key: 'n' },
+    OptionEntry { field: OptionField::SkyProjection, label: "Sky Projection", alpha_key: 'k' },
 ];
 
 const GAMEPLAY_ENTRIES: &[OptionEntry] = &[
@@ -318,6 +320,7 @@ pub struct Menu {
     pub fps_limit: i32,
     pub show_fps: bool,
     pub aniso_flats: bool,
+    pub sky_projection: SkyProjection,
     pub always_run: bool,
     pub key_right: i32,
     pub key_left: i32,
@@ -446,6 +449,7 @@ impl Menu {
             fps_limit: crate::timing::FPS_LIMIT_DEFAULT,
             show_fps: false,
             aniso_flats: false,
+            sky_projection: SkyProjection::Cylindrical,
             always_run: true,
             key_right: crate::config::KEY_RIGHTARROW,
             key_left: crate::config::KEY_LEFTARROW,
@@ -506,6 +510,7 @@ impl Menu {
         self.fps_limit = crate::timing::clamp_fps_limit(cfg.fps_limit);
         self.show_fps = cfg.show_fps;
         self.aniso_flats = cfg.aniso_flats;
+        self.sky_projection = cfg.sky_projection;
         self.always_run = cfg.always_run;
         self.default_skill = cfg.default_skill.clamp(1, 5);
         self.fps_editor = None;
@@ -571,6 +576,7 @@ impl Menu {
         cfg.fps_limit = crate::timing::clamp_fps_limit(self.fps_limit);
         cfg.show_fps = self.show_fps;
         cfg.aniso_flats = self.aniso_flats;
+        cfg.sky_projection = self.sky_projection;
         cfg.always_run = self.always_run;
         if self.boom_menu {
             cfg.default_skill = self.default_skill.clamp(1, 5);
@@ -1671,6 +1677,7 @@ impl Menu {
             OptionField::AnisoFlats => {
                 if self.aniso_flats { "ON" } else { "OFF" }.to_string()
             }
+            OptionField::SkyProjection => self.sky_projection.label().to_string(),
             OptionField::AlwaysRun => if self.always_run { "ON" } else { "OFF" }.to_string(),
             OptionField::SfxVolume => format!("{}", self.sfx_volume),
             OptionField::MusicVolume => format!("{}", self.music_volume),
@@ -1836,6 +1843,18 @@ impl Menu {
             OptionField::AnisoFlats => {
                 self.aniso_flats = !self.aniso_flats;
                 true
+            }
+            OptionField::SkyProjection => {
+                let current = self.sky_projection.as_i32() - 1;
+                let next = if dir == 0 {
+                    (current + 2) % 3
+                } else {
+                    (current + 1) % 3
+                };
+                let next = SkyProjection::from_i32(next + 1);
+                let changed = next != self.sky_projection;
+                self.sky_projection = next;
+                changed
             }
             OptionField::AlwaysRun => {
                 self.always_run = !self.always_run;
@@ -2744,6 +2763,7 @@ mod tests {
                     "FPS Limit",
                     "Show FPS",
                     "Anisotropic Flats",
+                    "Sky Projection",
                 ],
             ),
             (MenuPage::Gameplay, vec!["Always Run"]),
@@ -2850,6 +2870,7 @@ mod tests {
         assert_eq!((menu.resolution_width, menu.resolution_height), (0, 0));
         assert!(!menu.show_fps);
         assert!(!menu.aniso_flats);
+        assert_eq!(menu.sky_projection, SkyProjection::Cylindrical);
         assert!(menu.always_run);
         assert_eq!(menu.key_up, b'w' as i32);
         assert_eq!(menu.key_down, b's' as i32);
@@ -2877,6 +2898,7 @@ mod tests {
         cfg.resolution_height = 720;
         cfg.show_fps = true;
         cfg.aniso_flats = true;
+        cfg.sky_projection = SkyProjection::Vanilla;
         cfg.always_run = false;
         cfg.key_up = b'z' as i32;
         cfg.key_down = b'x' as i32;
@@ -2911,6 +2933,7 @@ mod tests {
         assert_eq!((menu.resolution_width, menu.resolution_height), (1280, 720));
         assert!(menu.show_fps);
         assert!(menu.aniso_flats);
+        assert_eq!(menu.sky_projection, SkyProjection::Vanilla);
         assert!(!menu.always_run);
         assert!(!menu.use_mouse);
         assert_eq!(menu.mouseb_fire, 2);
@@ -2967,6 +2990,55 @@ mod tests {
         assert!(loaded.aniso_flats);
         menu.sync_from_config(&loaded, (1920, 1080));
         assert!(menu.aniso_flats);
+    }
+
+    #[test]
+    fn display_sky_projection_cycles_labels_and_roundtrips() {
+        let mut menu = test_menu();
+        menu.sync_from_config(&DoomConfig::default(), (1920, 1080));
+        open_submenu(&mut menu, 0);
+        let index = display_index(OptionField::SkyProjection);
+        assert_eq!(menu.option_value(OptionField::SkyProjection), "CYLINDRICAL");
+
+        menu.item_on = index;
+        assert_eq!(
+            menu.handle_key(Key::Right, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert_eq!(menu.sky_projection, SkyProjection::Linear);
+        assert_eq!(menu.option_value(OptionField::SkyProjection), "LINEAR");
+        assert_eq!(
+            menu.handle_key(Key::Right, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert_eq!(menu.sky_projection, SkyProjection::Vanilla);
+        assert_eq!(menu.option_value(OptionField::SkyProjection), "VANILLA");
+        assert_eq!(
+            menu.handle_key(Key::Right, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert_eq!(menu.sky_projection, SkyProjection::Cylindrical);
+        assert_eq!(
+            menu.handle_key(Key::Left, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert_eq!(menu.sky_projection, SkyProjection::Vanilla);
+
+        // Alpha shortcut 'k' selects Sky Projection within Display.
+        menu.item_on = 0;
+        assert_eq!(menu.handle_key(Key::Char('k'), true, true, false, 0), None);
+        assert_eq!(menu.item_on, index);
+
+        let mut cfg = DoomConfig::default();
+        menu.write_to_config(&mut cfg);
+        assert_eq!(cfg.sky_projection, SkyProjection::Vanilla);
+        let text = cfg.to_vanilla_string();
+        assert!(text.contains("sky_projection\t\t3\n"));
+        let mut loaded = DoomConfig::default();
+        loaded.parse_str(&text);
+        assert_eq!(loaded.sky_projection, SkyProjection::Vanilla);
+        menu.sync_from_config(&loaded, (1920, 1080));
+        assert_eq!(menu.sky_projection, SkyProjection::Vanilla);
     }
 
     #[test]
@@ -3135,7 +3207,7 @@ mod tests {
         let uncapped_index = display_index(OptionField::UncappedFps);
         let fps_index = display_index(OptionField::FpsLimit);
         let show_index = display_index(OptionField::ShowFps);
-        assert_eq!(menu.page_items().len(), 10);
+        assert_eq!(menu.page_items().len(), 11);
         assert_eq!(menu.option_value(OptionField::UncappedFps), "ON");
         assert_eq!(menu.option_value(OptionField::FpsLimit), "120");
         assert_eq!(menu.page_items()[fps_index].status, 1);

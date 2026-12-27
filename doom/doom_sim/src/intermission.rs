@@ -3,9 +3,38 @@ use crate::demo::TicCmd;
 use crate::game_tables::GameTables;
 use crate::info::{MobjType, StateNum};
 use crate::player::{BT_ATTACK, BT_USE};
+use crate::umapinfo::{FinaleMode, InterText, MapInfo};
 
 pub const TICRATE: i32 = 35;
 pub const SHOWNEXTLOCDELAY: i32 = 4;
+
+/// Boom finale text timing (`f_finale.c:57-60`).
+const TEXTSPEED: f32 = 3.0;
+const TEXTWAIT: f32 = 250.0;
+const NEWTEXTSPEED: f32 = 0.01;
+const NEWTEXTWAIT: f32 = 1000.0;
+
+/// Shared `WI_checkForAccelerate` edge detector (`wi_stuff.c:1977-2006`).
+fn check_for_accelerate(cmd: &TicCmd, attackdown: &mut bool, usedown: &mut bool) -> bool {
+    let mut accelerate = false;
+    if (cmd.buttons & BT_ATTACK) != 0 {
+        if !*attackdown {
+            accelerate = true;
+        }
+        *attackdown = true;
+    } else {
+        *attackdown = false;
+    }
+    if (cmd.buttons & BT_USE) != 0 {
+        if !*usedown {
+            accelerate = true;
+        }
+        *usedown = true;
+    } else {
+        *usedown = false;
+    }
+    accelerate
+}
 
 /// Doom 1 par times in seconds (`g_game.c`: `pars[4][10]`, indexed `[episode][map]`).
 pub const PARS: [[i32; 10]; 4] = [
@@ -47,6 +76,64 @@ pub fn needs_commercial_finale(mode: GameMode, current_map: u8, exit: ExitKind) 
         (current_map, exit),
         (6, _) | (11, _) | (20, _) | (30, _) | (15, ExitKind::Secret) | (31, ExitKind::Secret)
     )
+}
+
+/// Source of the text-length used by a commercial finale screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinaleText {
+    Custom(usize),
+    LegacyCommercial,
+    TheEnd,
+}
+
+/// Result of `G_WorldDone` finale selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinaleDecision {
+    NextMap,
+    StartFinale(FinaleText),
+}
+
+/// Select whether exiting `current_map` starts a finale screen after the
+/// intermission. UMAPINFO intertext/finale overrides take priority over the
+/// built-in commercial text screens.
+pub fn prepare_finale(
+    mode: GameMode,
+    current_map: u8,
+    exit: ExitKind,
+    map_info: Option<&MapInfo>,
+) -> FinaleDecision {
+    if let Some(info) = map_info.filter(|info| info.present) {
+        let secret = exit == ExitKind::Secret;
+        let override_text = if secret {
+            info.intertext_secret.as_ref()
+        } else {
+            info.intertext.as_ref()
+        };
+        if let Some(text) = override_text {
+            return match text {
+                InterText::Clear => FinaleDecision::NextMap,
+                InterText::Text(t) => {
+                    FinaleDecision::StartFinale(FinaleText::Custom(t.len()))
+                }
+            };
+        }
+        if info.finale >= FinaleMode::Standard && !secret {
+            let source = match mode {
+                GameMode::Commercial
+                    if matches!(current_map, 6 | 11 | 20 | 30 | 15 | 31) =>
+                {
+                    FinaleText::LegacyCommercial
+                }
+                _ => FinaleText::TheEnd,
+            };
+            return FinaleDecision::StartFinale(source);
+        }
+    }
+    if needs_commercial_finale(mode, current_map, exit) {
+        FinaleDecision::StartFinale(FinaleText::LegacyCommercial)
+    } else {
+        FinaleDecision::NextMap
+    }
 }
 
 /// BEX string keys for the Doom II cast call names, parallel to [`CAST_ORDER`].
@@ -138,6 +225,10 @@ pub struct Finale {
     pub current_map: u8,
     pub next_map: u8,
     text_len: usize,
+    /// Boom `F_Ticker` finaletext wait stage (`f_finale.c:293-300`).
+    midstage: bool,
+    /// Shared `WI_checkForAccelerate` latch (`f_finale.c:335`).
+    acceleratestage: bool,
     // Doom II Cast Call (`f_finale.c:383-485`)
     pub cast_num: usize,
     pub cast_state: StateNum,
@@ -193,6 +284,8 @@ impl Finale {
             current_map,
             next_map,
             text_len: 0,
+            midstage: false,
+            acceleratestage: false,
             cast_num: 0,
             cast_state: StateNum::S_NULL,
             cast_tics: 0,
@@ -213,6 +306,8 @@ impl Finale {
             current_map,
             next_map: current_map,
             text_len,
+            midstage: false,
+            acceleratestage: false,
             cast_num: 0,
             cast_state: StateNum::S_NULL,
             cast_tics: 0,
@@ -222,6 +317,17 @@ impl Finale {
             cast_attacking: false,
             pending_sound: None,
         }
+    }
+
+    /// Install the commercial finale text length used by Boom's wait timer.
+    pub fn with_text_len(mut self, text_len: usize) -> Self {
+        self.text_len = text_len;
+        self
+    }
+
+    /// Whether Boom's finale text has advanced to the mid-stage wait.
+    pub fn midstage(&self) -> bool {
+        self.midstage
     }
 
     fn start_cast(&mut self, tables: &GameTables) {
@@ -341,6 +447,87 @@ impl Finale {
         self.tick(&merged, tables)
     }
 
+    /// Boom `Get_TextSpeed` (`f_finale.c:296-300`): the first button press
+    /// switches the text screen to its mid-stage wait, and later presses
+    /// accelerate out of that wait.
+    fn get_text_speed_boom(&mut self) -> f32 {
+        if self.midstage {
+            NEWTEXTSPEED
+        } else if self.acceleratestage {
+            self.midstage = true;
+            self.acceleratestage = false;
+            NEWTEXTSPEED
+        } else {
+            TEXTSPEED
+        }
+    }
+
+    fn tick_boom_commercial_inner(&mut self, cmd: &TicCmd, tables: &GameTables) -> bool {
+        self.count += 1;
+        if self.stage == 2 {
+            self.cast_ticker(cmd, tables);
+            return false;
+        }
+        let speed = self.get_text_speed_boom();
+        let wait = if self.midstage {
+            NEWTEXTWAIT
+        } else {
+            TEXTWAIT
+        };
+        let time_done = (self.count as f32) > (self.text_len as f32) * speed + wait;
+        if time_done || (self.midstage && self.acceleratestage) {
+            if self.midstage {
+                if self.current_map == 30 {
+                    self.start_cast(tables);
+                } else {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Boom `F_Ticker` (`f_finale.c:323-374`) for single-player commercial
+    /// finales. `demo_compatibility` is clear at cl9, so the text screen uses
+    /// `WI_checkForAccelerate` and `Get_TextSpeed` instead of Vanilla's
+    /// `finalecount > 50` button check.
+    pub fn tick_boom_commercial(
+        &mut self,
+        cmd: &TicCmd,
+        attackdown: &mut bool,
+        usedown: &mut bool,
+        tables: &GameTables,
+    ) -> bool {
+        if check_for_accelerate(cmd, attackdown, usedown) {
+            self.acceleratestage = true;
+        }
+        self.tick_boom_commercial_inner(cmd, tables)
+    }
+
+    /// Boom `F_Ticker` for multiplayer commercial finales.
+    pub fn tick_mp_boom(
+        &mut self,
+        cmds: &[Option<TicCmd>; crate::player::MAXPLAYERS],
+        players: &mut [crate::player::PlayerBody; crate::player::MAXPLAYERS],
+        playeringame: [bool; crate::player::MAXPLAYERS],
+        tables: &GameTables,
+    ) -> bool {
+        let mut merged = TicCmd::default();
+        for i in 0..crate::player::MAXPLAYERS {
+            if !playeringame[i] {
+                continue;
+            }
+            let Some(cmd) = cmds[i].as_ref() else {
+                continue;
+            };
+            merged.buttons |= cmd.buttons;
+            if check_for_accelerate(cmd, &mut players[i].attackdown, &mut players[i].usedown) {
+                self.acceleratestage = true;
+            }
+        }
+        self.tick_boom_commercial_inner(&merged, tables)
+    }
+
     /// Vanilla `F_Ticker` (`f_finale.c:207-249`): returns `true` when `ga_worlddone` fires.
     pub fn tick(&mut self, cmd: &TicCmd, tables: &GameTables) -> bool {
         if self.mode == GameMode::Commercial {
@@ -410,6 +597,7 @@ pub struct Intermission {
     target_par_sec: i32,
     pub current_map: u8,
     pub next_map: u8,
+    pub next_episode: u8,
     bcnt: i32,
     pending_sound: Option<crate::sound::SfxId>,
     // --- Multiplayer / Netgame intermission state (`wi_stuff.c`) ---
@@ -450,9 +638,13 @@ impl Intermission {
         secrets: i32,
         max_secrets: i32,
         compat: CompatFlags,
+        map_info: Option<&MapInfo>,
     ) -> Self {
-        let next_map = compute_next_map(mode, episode, current_map, exit, compat);
-        let par_sec = if mode == GameMode::Commercial {
+        let (next_episode, next_map) =
+            compute_next_map_with_info(mode, episode, current_map, exit, compat, map_info);
+        let par_sec = if let Some(info) = map_info.filter(|info| info.present) {
+            info.partime_sec.unwrap_or(0).max(0)
+        } else if mode == GameMode::Commercial {
             tables
                 .cpars
                 .get(current_map.saturating_sub(1) as usize)
@@ -503,6 +695,7 @@ impl Intermission {
             target_par_sec: par_sec,
             current_map,
             next_map,
+            next_episode,
             bcnt: 0,
             pending_sound: None,
             netgame: false,
@@ -545,6 +738,7 @@ impl Intermission {
         max_secrets: i32,
         compat: CompatFlags,
         dofrags_accum: &mut i32,
+        map_info: Option<&MapInfo>,
     ) -> Self {
         let mk = max_kills.max(1);
         let mi = max_items.max(1);
@@ -564,6 +758,7 @@ impl Intermission {
             players[0].secret_count as i32,
             ms,
             compat,
+            map_info,
         );
         wi.netgame = netgame;
         wi.deathmatch = deathmatch;
@@ -1041,6 +1236,28 @@ impl Intermission {
     }
 }
 
+/// UMAPINFO-aware variant of [`compute_next_map`], returning `(episode, map)`.
+pub fn compute_next_map_with_info(
+    mode: GameMode,
+    episode: u8,
+    current_map: u8,
+    exit: ExitKind,
+    compat: CompatFlags,
+    map_info: Option<&MapInfo>,
+) -> (u8, u8) {
+    if let Some(info) = map_info.filter(|info| info.present) {
+        let target = if exit == ExitKind::Secret {
+            info.next_secret.or(info.next)
+        } else {
+            info.next
+        };
+        if let Some(target) = target {
+            return (target.episode, target.map);
+        }
+    }
+    (episode, compute_next_map(mode, episode, current_map, exit, compat))
+}
+
 /// Vanilla `G_DoCompleted` next-map calculation (`g_game.c`), returning 1-based map number.
 pub fn compute_next_map(
     mode: GameMode,
@@ -1156,5 +1373,34 @@ mod tests {
         }
         assert_eq!(fin.cast_num, 1);
         assert_eq!(switch_sound, Some(SfxId::Posit2));
+    }
+
+    #[test]
+    fn boom_commercial_finale_requires_midstage_press_to_skip() {
+        let tables = GameTables::vanilla();
+        let mut fin = Finale::start(6, 7).with_text_len(100);
+        let mut press = TicCmd::default();
+        press.buttons = BT_USE;
+        let idle = TicCmd::default();
+        let mut attackdown = false;
+        let mut usedown = false;
+
+        // First press only advances the typewriter text into its mid-stage wait.
+        assert!(!fin.tick_boom_commercial(&press, &mut attackdown, &mut usedown, &tables));
+        assert!(fin.midstage());
+        // Holding the same button does not count as a second edge.
+        assert!(!fin.tick_boom_commercial(&press, &mut attackdown, &mut usedown, &tables));
+        assert!(!fin.tick_boom_commercial(&idle, &mut attackdown, &mut usedown, &tables));
+        // A fresh press in the mid-stage wait leaves the finale.
+        assert!(fin.tick_boom_commercial(&press, &mut attackdown, &mut usedown, &tables));
+
+        // MAP30 leaves the text screen into the cast call on the second press.
+        let mut map30 = Finale::start(30, 31).with_text_len(100);
+        let mut attackdown = false;
+        let mut usedown = false;
+        assert!(!map30.tick_boom_commercial(&press, &mut attackdown, &mut usedown, &tables));
+        assert!(!map30.tick_boom_commercial(&idle, &mut attackdown, &mut usedown, &tables));
+        assert!(!map30.tick_boom_commercial(&press, &mut attackdown, &mut usedown, &tables));
+        assert_eq!(map30.stage, 2);
     }
 }

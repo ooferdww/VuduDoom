@@ -2,6 +2,7 @@
 
 use crate::compat::CompatFlags;
 use crate::level::Level;
+use doom_wad::map::NO_INDEX;
 use doom_wad::stack::WadStack;
 
 /// 1 second in tics (`BUTTONTIME` in `p_spec.h`).
@@ -201,7 +202,7 @@ pub fn change_switch_texture(level: &mut Level, line_idx: usize, use_again: bool
     if changed {
         // Keep the full SideDef storage in sync with the runtime front-line fields.
         let line = level.lines[line_idx];
-        if line.sidenum[0] >= 0 {
+        if line.sidenum[0] != NO_INDEX {
             if let Some(side) = level.sides.get_mut(line.sidenum[0] as usize) {
                 side.top_tex = line.front_top_tex;
                 side.bottom_tex = line.front_bot_tex;
@@ -249,7 +250,7 @@ pub fn tick_buttons(level: &mut Level) {
                 None
             };
             if let Some((sidenum0, front_sec)) = restored {
-                if sidenum0 >= 0 {
+                if sidenum0 != NO_INDEX {
                     if let (Some(line), Some(side)) = (
                         level.lines.get(btn.line),
                         level.sides.get_mut(sidenum0 as usize),

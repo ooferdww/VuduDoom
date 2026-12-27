@@ -7,6 +7,13 @@ use doom_sim::compat::CompatFlags;
 use doom_sim::game_tables::GameTables;
 use doom_wad::stack::WadStack;
 
+/// Half-open vertical run of opaque texels within one texture column.
+#[derive(Clone, Copy, Debug)]
+pub struct OpaqueSpan {
+    pub start: u16,
+    pub end: u16,
+}
+
 /// Column-major 8-bit palettized wall texture (`columns[x * height + y]`).
 #[derive(Clone)]
 pub struct WallTexture {
@@ -14,6 +21,11 @@ pub struct WallTexture {
     pub height: usize,
     pub columns: Vec<u8>,
     pub opaque: Vec<bool>,
+    /// Flattened per-column opaque texel spans (for skipping transparent
+    /// masked-mid pixels without per-pixel mask tests in the renderer).
+    pub opaque_spans: Vec<OpaqueSpan>,
+    /// Offsets into `opaque_spans` for each column, length `width + 1`.
+    pub column_span_offsets: Vec<u32>,
 }
 
 impl WallTexture {
@@ -43,6 +55,35 @@ impl WallTexture {
         } else {
             None
         }
+    }
+
+    /// Rebuild flattened per-column opaque spans from `opaque`.
+    pub fn rebuild_opaque_spans(&mut self) {
+        let mut spans = Vec::new();
+        let mut offsets = Vec::with_capacity(self.width + 1);
+        offsets.push(0u32);
+        for x in 0..self.width {
+            let base = x * self.height;
+            let mut y = 0usize;
+            while y < self.height {
+                if self.opaque[base + y] {
+                    let start = y;
+                    y += 1;
+                    while y < self.height && self.opaque[base + y] {
+                        y += 1;
+                    }
+                    spans.push(OpaqueSpan {
+                        start: start as u16,
+                        end: y as u16,
+                    });
+                } else {
+                    y += 1;
+                }
+            }
+            offsets.push(spans.len() as u32);
+        }
+        self.opaque_spans = spans;
+        self.column_span_offsets = offsets;
     }
 
     /// Wrap a signed column coordinate horizontally into `0..width`.
@@ -189,13 +230,19 @@ struct SpriteFrame {
 }
 
 pub struct TextureAtlas {
-    textures: HashMap<[u8; 8], WallTexture>,
-    texture_names: Vec<[u8; 8]>,
-    texture_index: HashMap<[u8; 8], usize>,
+    textures: Vec<WallTexture>,
+    /// Normalized texture name -> dense texture id.
+    texture_ids: FastNameMap,
+    /// Normalized texture name -> first TEXTURE record index (animation base).
+    texture_index: FastNameMap,
+    /// TEXTURE record index -> dense texture id (preserves duplicate-name
+    /// `or_insert` semantics of the old `textures` map).
+    texture_rec_to_id: Vec<u32>,
     texture_anim: Vec<Option<usize>>,
-    flats: HashMap<[u8; 8], [u8; 4096]>,
+    flat_data: Vec<[u8; 4096]>,
+    flat_ids: FastNameMap,
     flat_names: Vec<[u8; 8]>,
-    flat_index: HashMap<[u8; 8], usize>,
+    flat_index: FastNameMap,
     flat_anim: Vec<Option<usize>>,
     anims: Vec<PicAnim>,
     colormap: Vec<u8>,
@@ -209,7 +256,8 @@ pub struct TextureAtlas {
     psprite_patches: HashMap<([u8; 4], u8), StoredPatch>,
     fx_sprites: HashMap<([u8; 4], u8), StoredPatch>,
     sprite_lumps: Vec<StoredPatch>,
-    sprites: HashMap<(usize, u8), SpriteFrame>,
+    /// Dense sprite table: `[sprite as usize][frame as usize]`.
+    sprites: Vec<Vec<SpriteFrame>>,
 }
 
 pub(crate) fn normalize_name(raw: &[u8]) -> [u8; 8] {
@@ -221,6 +269,126 @@ pub(crate) fn normalize_name(raw: &[u8]) -> [u8; 8] {
         out[i] = b.to_ascii_uppercase();
     }
     out
+}
+
+/// Open-addressed map from a normalized 8-byte WAD name to a dense integer
+/// id. Replaces hot per-seg/per-sprite `HashMap<[u8; 8], _>` SipHash lookups.
+/// Zero packed keys are treated as empty; callers never look up the empty
+/// name (raw names beginning with NUL are rejected before lookup).
+#[derive(Clone)]
+struct FastNameMap {
+    keys: Vec<u64>,
+    vals: Vec<u32>,
+    len: usize,
+}
+
+impl FastNameMap {
+    fn new() -> Self {
+        Self::with_capacity(16)
+    }
+
+    fn with_capacity(expected: usize) -> Self {
+        let mut cap = 16usize;
+        while cap < expected.saturating_mul(2) {
+            cap <<= 1;
+        }
+        Self {
+            keys: vec![0; cap],
+            vals: vec![0; cap],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn packed(name: &[u8; 8]) -> u64 {
+        u64::from_le_bytes(*name)
+    }
+
+    #[inline]
+    fn slot(key: u64, mask: usize) -> usize {
+        let mut x = key;
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        x ^= x >> 33;
+        (x as usize) & mask
+    }
+
+    fn grow(&mut self) {
+        let new_cap = (self.keys.len() * 2).max(16);
+        let old_keys = std::mem::replace(&mut self.keys, vec![0; new_cap]);
+        let old_vals = std::mem::replace(&mut self.vals, vec![0; new_cap]);
+        self.len = 0;
+        for (key, val) in old_keys.into_iter().zip(old_vals) {
+            if key != 0 {
+                self.insert_key(key, val);
+            }
+        }
+    }
+
+    fn insert_key(&mut self, key: u64, val: u32) -> u32 {
+        if key == 0 {
+            return val;
+        }
+        if (self.len + 1) * 10 >= self.keys.len() * 7 {
+            self.grow();
+        }
+        let mask = self.keys.len() - 1;
+        let mut slot = Self::slot(key, mask);
+        loop {
+            let cur = self.keys[slot];
+            if cur == 0 {
+                self.keys[slot] = key;
+                self.vals[slot] = val;
+                self.len += 1;
+                return val;
+            }
+            if cur == key {
+                let old = self.vals[slot];
+                self.vals[slot] = val;
+                return old;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn insert(&mut self, name: &[u8; 8], val: u32) {
+        self.insert_key(Self::packed(name), val);
+    }
+
+    fn insert_if_absent(&mut self, name: &[u8; 8], val: u32) -> u32 {
+        let key = Self::packed(name);
+        if key == 0 {
+            return val;
+        }
+        if let Some(existing) = self.get_key(key) {
+            return existing;
+        }
+        self.insert_key(key, val)
+    }
+
+    #[inline]
+    fn get_key(&self, key: u64) -> Option<u32> {
+        if key == 0 {
+            return None;
+        }
+        let mask = self.keys.len() - 1;
+        let mut slot = Self::slot(key, mask);
+        loop {
+            let cur = self.keys[slot];
+            if cur == 0 {
+                return None;
+            }
+            if cur == key {
+                return Some(self.vals[slot]);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn get(&self, name: &[u8; 8]) -> Option<u32> {
+        self.get_key(Self::packed(name))
+    }
 }
 
 fn name_to_str(name: &[u8; 8]) -> &str {
@@ -466,9 +634,11 @@ fn parse_texture_lump(
     lump: &[u8],
     pnames: &[[u8; 8]],
     stack: &WadStack,
-    out: &mut HashMap<[u8; 8], WallTexture>,
+    textures: &mut Vec<WallTexture>,
+    texture_ids: &mut FastNameMap,
     texture_names: &mut Vec<[u8; 8]>,
-    texture_index: &mut HashMap<[u8; 8], usize>,
+    texture_rec_to_id: &mut Vec<u32>,
+    texture_index: &mut FastNameMap,
 ) {
     if lump.len() < 4 {
         return;
@@ -500,6 +670,8 @@ fn parse_texture_lump(
             height,
             columns: vec![0u8; width * height],
             opaque: vec![false; width * height],
+            opaque_spans: Vec::new(),
+            column_span_offsets: Vec::new(),
         };
         let mut col_patch_count = vec![0u16; width];
         let mut resolved_patches: Vec<(i32, i32, &[u8])> = Vec::with_capacity(patch_count);
@@ -529,10 +701,20 @@ fn parse_texture_lump(
         for (origin_x, origin_y, patch_bytes) in resolved_patches {
             blit_patch_into_texture(&mut tex, origin_x, origin_y, patch_bytes, &col_patch_count);
         }
-        out.entry(name).or_insert(tex);
-        let idx = texture_names.len();
+        tex.rebuild_opaque_spans();
+        let id = match texture_ids.get(&name) {
+            Some(id) => id,
+            None => {
+                let id = textures.len() as u32;
+                textures.push(tex);
+                texture_ids.insert(&name, id);
+                id
+            }
+        };
+        let idx = texture_names.len() as u32;
         texture_names.push(name);
-        texture_index.entry(name).or_insert(idx);
+        texture_rec_to_id.push(id);
+        texture_index.insert_if_absent(&name, idx);
     }
 }
 
@@ -563,9 +745,11 @@ impl TextureAtlas {
             }
         }
 
-        let mut textures = HashMap::new();
+        let mut textures = Vec::new();
+        let mut texture_ids = FastNameMap::with_capacity(1024);
         let mut texture_names = Vec::new();
-        let mut texture_index = HashMap::new();
+        let mut texture_rec_to_id = Vec::new();
+        let mut texture_index = FastNameMap::with_capacity(1024);
         for lump_name in ["TEXTURE1", "TEXTURE2"] {
             if let Some(raw) = stack.lump_data_by_name(lump_name) {
                 parse_texture_lump(
@@ -573,7 +757,9 @@ impl TextureAtlas {
                     &pnames,
                     stack,
                     &mut textures,
+                    &mut texture_ids,
                     &mut texture_names,
+                    &mut texture_rec_to_id,
                     &mut texture_index,
                 );
             }
@@ -582,7 +768,7 @@ impl TextureAtlas {
         // Vanilla `R_InitFlats` (`r_data.c`) + PWAD `FF_START`/`FF_END` support:
         // scan all `F_START`/`FF_START` .. `F_END`/`FF_END` ranges across the WAD stack.
         let mut flat_names = Vec::new();
-        let mut flat_index = HashMap::new();
+        let mut flat_index = FastNameMap::with_capacity(1024);
         let mut in_flats = false;
         for lump_idx in 0..stack.num_lumps() {
             let Some(lname) = stack.lump_name(lump_idx) else {
@@ -607,10 +793,10 @@ impl TextureAtlas {
                 continue;
             }
             let name = normalize_name(lname.as_bytes());
-            let idx = flat_names.len();
+            let idx = flat_names.len() as u32;
             flat_names.push(name);
             if name[0] != 0 {
-                flat_index.insert(name, idx);
+                flat_index.insert(&name, idx);
             }
         }
 
@@ -647,16 +833,17 @@ impl TextureAtlas {
         let mut anims = Vec::new();
         let mut texture_anim = vec![None; texture_names.len()];
         let mut flat_anim = vec![None; flat_names.len()];
-        let mut flats = HashMap::new();
+        let mut flat_data: Vec<[u8; 4096]> = Vec::new();
+        let mut flat_ids = FastNameMap::with_capacity(1024);
         for (is_texture, end_key, start_key, speed) in anim_records {
             let (basepic, picnum) = if is_texture {
                 match (texture_index.get(&start_key), texture_index.get(&end_key)) {
-                    (Some(&s), Some(&e)) if e > s => (s, e),
+                    (Some(s), Some(e)) if e > s => (s as usize, e as usize),
                     _ => continue,
                 }
             } else {
                 match (flat_index.get(&start_key), flat_index.get(&end_key)) {
-                    (Some(&s), Some(&e)) if e > s => (s, e),
+                    (Some(s), Some(e)) if e > s => (s as usize, e as usize),
                     _ => continue,
                 }
             };
@@ -675,13 +862,15 @@ impl TextureAtlas {
                     // Pre-load all frames of active flat animations so intermediate frames
                     // are always available even if a map only places the first frame.
                     let fname = flat_names[i];
-                    if !flats.contains_key(&fname) {
+                    if flat_ids.get(&fname).is_none() {
                         let s = name_to_str(&fname);
                         if let Some(raw) = stack.lump_data_by_name(s) {
                             if raw.len() >= 4096 {
                                 let mut arr = [0u8; 4096];
                                 arr.copy_from_slice(&raw[..4096]);
-                                flats.insert(fname, arr);
+                                let id = flat_data.len() as u32;
+                                flat_data.push(arr);
+                                flat_ids.insert(&fname, id);
                             }
                         }
                     }
@@ -799,7 +988,7 @@ impl TextureAtlas {
             spr_prefix_map.insert(upper, idx);
         }
         let mut sprite_lumps: Vec<StoredPatch> = Vec::new();
-        let mut sprites: HashMap<(usize, u8), SpriteFrame> = HashMap::new();
+        let mut sprites: Vec<Vec<SpriteFrame>> = vec![Vec::new(); tables.sprnames.len()];
         let mut in_sprites = false;
         for lump_idx in 0..stack.num_lumps() {
             let Some(name_str) = stack.lump_name(lump_idx) else {
@@ -838,7 +1027,7 @@ impl TextureAtlas {
             let data_id = sprite_lumps.len();
             sprite_lumps.push(StoredPatch::new(raw.to_vec()));
 
-            let install = |sprites: &mut HashMap<(usize, u8), SpriteFrame>,
+            let install = |sprites: &mut Vec<Vec<SpriteFrame>>,
                            frame_ch: u8,
                            rot_ch: u8,
                            flipped: bool| {
@@ -846,8 +1035,12 @@ impl TextureAtlas {
                 if !(b'A'..=b']').contains(&f_up) {
                     return;
                 }
-                let frame = f_up - b'A';
-                let entry = sprites.entry((spr_idx, frame)).or_default();
+                let frame = (f_up - b'A') as usize;
+                let table = &mut sprites[spr_idx];
+                if table.len() <= frame {
+                    table.resize_with(frame + 1, SpriteFrame::default);
+                }
+                let entry = &mut table[frame];
                 if rot_ch == b'0' {
                     entry.rotate = false;
                     for r in 0..8 {
@@ -870,10 +1063,12 @@ impl TextureAtlas {
 
         Self {
             textures,
-            texture_names,
+            texture_ids,
             texture_index,
+            texture_rec_to_id,
             texture_anim,
-            flats,
+            flat_data,
+            flat_ids,
             flat_names,
             flat_index,
             flat_anim,
@@ -896,7 +1091,10 @@ impl TextureAtlas {
         frame: u8,
         rotation: usize,
     ) -> Option<(&[u8], bool)> {
-        let sf = self.sprites.get(&(sprite as usize, frame))?;
+        let sf = self
+            .sprites
+            .get(sprite as usize)?
+            .get(frame as usize)?;
         let rot = if sf.rotate { rotation & 7 } else { 0 };
         let id = sf.lump[rot]?;
         Some((self.sprite_lumps[id].raw.as_slice(), sf.flip[rot]))
@@ -910,7 +1108,10 @@ impl TextureAtlas {
         frame: u8,
         rotation: usize,
     ) -> Option<(&[u8], &DecodedPatch, bool)> {
-        let sf = self.sprites.get(&(sprite as usize, frame))?;
+        let sf = self
+            .sprites
+            .get(sprite as usize)?
+            .get(frame as usize)?;
         let rot = if sf.rotate { rotation & 7 } else { 0 };
         let id = sf.lump[rot]?;
         let stored = &self.sprite_lumps[id];
@@ -976,70 +1177,87 @@ impl TextureAtlas {
             .map(|v| v.as_slice())
     }
 
+    #[inline]
     pub fn get_texture(&self, raw_name: &[u8; 8]) -> Option<&WallTexture> {
         if raw_name[0] == 0 || raw_name[0] == b'-' {
             return None;
         }
         let key = normalize_name(raw_name);
-        self.textures.get(&key)
+        let id = self.texture_ids.get(&key)? as usize;
+        self.textures.get(id)
     }
 
     /// Vanilla `texturetranslation[pic]` (`P_UpdateSpecials` in `doom_og/p_spec.c:1100-1110`).
+    #[inline]
     pub fn get_texture_animated(&self, raw_name: &[u8; 8], level_time: i32) -> Option<&WallTexture> {
         if raw_name[0] == 0 || raw_name[0] == b'-' {
             return None;
         }
         let key = normalize_name(raw_name);
-        if let Some(&idx) = self.texture_index.get(&key) {
+        if let Some(idx) = self.texture_index.get(&key) {
+            let idx = idx as usize;
             if let Some(anim_idx) = self.texture_anim.get(idx).copied().flatten() {
                 let anim = &self.anims[anim_idx];
                 let step = (level_time.max(0) as usize) / anim.speed;
                 let pic = anim.basepic + ((step + idx) % anim.numpics);
-                if let Some(anim_name) = self.texture_names.get(pic) {
-                    return self.textures.get(anim_name);
+                if let Some(&id) = self.texture_rec_to_id.get(pic) {
+                    return self.textures.get(id as usize);
                 }
             }
         }
-        self.textures.get(&key)
+        let id = self.texture_ids.get(&key)? as usize;
+        self.textures.get(id)
     }
 
     /// Vanilla `flattranslation[pic]` (`P_UpdateSpecials` in `doom_og/p_spec.c:1100-1110`).
     /// Returns the resolved, normalized flat name too so render-side caches
     /// (mip chains) key on the actual animated frame rather than the base flat.
+    #[inline]
     pub fn get_flat_animated(
         &self,
         raw_name: &[u8; 8],
         level_time: i32,
     ) -> Option<([u8; 8], &[u8; 4096])> {
         let key = normalize_name(raw_name);
-        if let Some(&idx) = self.flat_index.get(&key) {
+        if let Some(idx) = self.flat_index.get(&key) {
+            let idx = idx as usize;
             if let Some(anim_idx) = self.flat_anim.get(idx).copied().flatten() {
                 let anim = &self.anims[anim_idx];
                 let step = (level_time.max(0) as usize) / anim.speed;
                 let pic = anim.basepic + ((step + idx) % anim.numpics);
                 if let Some(&anim_name) = self.flat_names.get(pic) {
-                    if let Some(flat) = self.flats.get(&anim_name) {
-                        return Some((anim_name, flat));
+                    if let Some(id) = self.flat_ids.get(&anim_name) {
+                        return self
+                            .flat_data
+                            .get(id as usize)
+                            .map(|flat| (anim_name, flat));
                     }
                 }
             }
         }
-        self.flats.get(&key).map(|flat| (key, flat))
+        self.flat_ids
+            .get(&key)
+            .and_then(|id| self.flat_data.get(id as usize))
+            .map(|flat| (key, flat))
     }
 
     pub fn get_or_load_flat(&mut self, stack: &WadStack, raw_name: &[u8; 8]) -> Option<&[u8; 4096]> {
         let key = normalize_name(raw_name);
-        if !self.flats.contains_key(&key) {
-            let s = name_to_str(&key);
-            if let Some(raw) = stack.lump_data_by_name(s) {
-                if raw.len() >= 4096 {
-                    let mut arr = [0u8; 4096];
-                    arr.copy_from_slice(&raw[..4096]);
-                    self.flats.insert(key, arr);
-                }
+        if let Some(id) = self.flat_ids.get(&key) {
+            return self.flat_data.get(id as usize);
+        }
+        let s = name_to_str(&key);
+        if let Some(raw) = stack.lump_data_by_name(s) {
+            if raw.len() >= 4096 {
+                let mut arr = [0u8; 4096];
+                arr.copy_from_slice(&raw[..4096]);
+                let id = self.flat_data.len() as u32;
+                self.flat_data.push(arr);
+                self.flat_ids.insert(&key, id);
+                return self.flat_data.get(id as usize);
             }
         }
-        self.flats.get(&key)
+        None
     }
 
     /// Map a palette index through Vanilla `COLORMAP` in index space (kept for
@@ -1058,13 +1276,15 @@ impl TextureAtlas {
     /// Minimal empty atlas for renderer unit tests (optional test colormap).
     pub(crate) fn test_atlas(colormap: Vec<u8>) -> Self {
         Self {
-            textures: HashMap::new(),
-            texture_names: Vec::new(),
-            texture_index: HashMap::new(),
+            textures: Vec::new(),
+            texture_ids: FastNameMap::new(),
+            texture_index: FastNameMap::new(),
+            texture_rec_to_id: Vec::new(),
             texture_anim: Vec::new(),
-            flats: HashMap::new(),
+            flat_data: Vec::new(),
+            flat_ids: FastNameMap::new(),
             flat_names: Vec::new(),
-            flat_index: HashMap::new(),
+            flat_index: FastNameMap::new(),
             flat_anim: Vec::new(),
             anims: Vec::new(),
             colormap,
@@ -1074,7 +1294,7 @@ impl TextureAtlas {
             psprite_patches: HashMap::new(),
             fx_sprites: HashMap::new(),
             sprite_lumps: Vec::new(),
-            sprites: HashMap::new(),
+            sprites: Vec::new(),
         }
     }
 
@@ -1120,6 +1340,8 @@ mod tests {
             height: 64,
             columns: vec![0; 64],
             opaque: vec![false; 64],
+            opaque_spans: Vec::new(),
+            column_span_offsets: Vec::new(),
         };
         blit_patch_into_texture(&mut tex, 0, 0, &patch, &[1]);
         assert!(!tex.opaque[4]);
@@ -1137,6 +1359,8 @@ mod tests {
             height: 8,
             columns: vec![0; 16],
             opaque: vec![false; 16],
+            opaque_spans: Vec::new(),
+            column_span_offsets: Vec::new(),
         };
         blit_patch_into_texture(&mut tex, 0, 0, &patch_a, &[2, 2]);
         blit_patch_into_texture(&mut tex, 0, 0, &patch_b, &[2, 2]);
@@ -1203,6 +1427,8 @@ mod tests {
             height: 300,
             columns: vec![0; 300],
             opaque: vec![false; 300],
+            opaque_spans: Vec::new(),
+            column_span_offsets: Vec::new(),
         };
         blit_patch_into_texture(&mut tex, 0, 0, &patch, &[1]);
         assert!(tex.opaque[199..200].iter().all(|&o| !o));
@@ -1222,6 +1448,8 @@ mod tests {
             height: 5,
             columns: (0..15).map(|i| i as u8).collect(),
             opaque: vec![true; 15],
+            opaque_spans: Vec::new(),
+            column_span_offsets: Vec::new(),
         };
         assert_eq!(tex.sample(3, 0), tex.sample(0, 0));
         assert_eq!(tex.sample(-1, 0), tex.sample(2, 0));

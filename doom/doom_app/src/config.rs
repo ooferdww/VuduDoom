@@ -79,10 +79,50 @@ impl AspectRatio {
     }
 }
 
+/// Sky horizontal/vertical projection mode in the Display menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SkyProjection {
+    /// Vanilla tangent horizontal projection plus per-column vertical
+    /// stretch toward the screen edges, completing the cylindrical look.
+    #[default]
+    Cylindrical,
+    /// Uniform linear sky columns with square texels.
+    Linear,
+    /// Original Doom/DSDA tangent projection.
+    Vanilla,
+}
+
+impl SkyProjection {
+    pub const fn as_i32(self) -> i32 {
+        match self {
+            Self::Cylindrical => 1,
+            Self::Linear => 2,
+            Self::Vanilla => 3,
+        }
+    }
+
+    pub const fn from_i32(value: i32) -> Self {
+        match value {
+            2 => Self::Linear,
+            3 => Self::Vanilla,
+            _ => Self::Cylindrical,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Cylindrical => "CYLINDRICAL",
+            Self::Linear => "LINEAR",
+            Self::Vanilla => "VANILLA",
+        }
+    }
+}
+
 /// Complete Vanilla Doom 1.10 `defaults[]` configuration table (all 41 entries)
 /// plus Vudu-only display/gameplay extensions (`window_mode`, `aspect_ratio`,
 /// `resolution_width`, `resolution_height`, `uncapped_fps`, `fps_limit`,
-/// `show_fps`, `always_run`, `aniso_flats`) persisted to the same `default.cfg`.
+/// `show_fps`, `always_run`, `aniso_flats`, `sky_projection`) persisted to the
+/// same `default.cfg`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DoomConfig {
     pub mouse_sensitivity: i32,
@@ -151,6 +191,8 @@ pub struct DoomConfig {
     pub always_run: bool,
     /// Experimental horizontal-preserving anisotropic flat filtering (default off).
     pub aniso_flats: bool,
+    /// Sky projection mode; omitted from the config when default (`Cylindrical`).
+    pub sky_projection: SkyProjection,
 
     // Boom v2.02 config defaults (`boom202/M_MISC.C:193-244`). Stored in the
     // same config file, parsed always, applied to gameplay only for cl9, and
@@ -238,6 +280,7 @@ impl Default for DoomConfig {
             show_fps: false,
             always_run: true,
             aniso_flats: false,
+            sky_projection: SkyProjection::Cylindrical,
 
             orig_doom_compatibility: false,
             default_skill: 3,
@@ -400,6 +443,7 @@ impl DoomConfig {
             "show_fps" => self.show_fps = v != 0,
             "always_run" => self.always_run = v != 0,
             "aniso_flats" => self.aniso_flats = v != 0,
+            "sky_projection" => self.sky_projection = SkyProjection::from_i32(v),
             // Boom values use `M_LoadDefaults` range checks: an out-of-range
             // value is ignored and leaves the current/default value intact.
             "orig_doom_compatibility" => {
@@ -565,6 +609,9 @@ impl DoomConfig {
         // non-default presentation switches.
         if self.aniso_flats {
             wi!("aniso_flats", 1);
+        }
+        if self.sky_projection != SkyProjection::Cylindrical {
+            wi!("sky_projection", self.sky_projection.as_i32());
         }
 
         // Boom v2.02 gameplay/config defaults: omitted when default so an
@@ -852,6 +899,7 @@ mod tests {
         assert_eq!(cfg.show_messages, 1);
         assert!(!cfg.show_fps);
         assert!(!cfg.aniso_flats);
+        assert_eq!(cfg.sky_projection, SkyProjection::Cylindrical);
         assert!(cfg.always_run);
     }
 
@@ -987,6 +1035,40 @@ mod tests {
         let mut missing = DoomConfig::default();
         missing.parse_str("mouse_sensitivity\t\t5\n");
         assert!(!missing.aniso_flats);
+    }
+
+    #[test]
+    fn sky_projection_defaults_cylindrical_and_roundtrips() {
+        let cfg = DoomConfig::default();
+        assert_eq!(cfg.sky_projection, SkyProjection::Cylindrical);
+        assert_eq!(cfg.sky_projection.as_i32(), 1);
+        let default_text = cfg.to_vanilla_string();
+        assert_eq!(default_text.lines().count(), 42);
+        assert!(!default_text.contains("sky_projection"));
+
+        for (mode, value, text_value) in [
+            (SkyProjection::Linear, 2, "sky_projection\t\t2\n"),
+            (SkyProjection::Vanilla, 3, "sky_projection\t\t3\n"),
+        ] {
+            assert_eq!(mode.as_i32(), value);
+            let mut changed = DoomConfig::default();
+            changed.sky_projection = mode;
+            let text = changed.to_vanilla_string();
+            assert_eq!(text.lines().count(), 43);
+            assert!(text.contains(text_value));
+            let mut loaded = DoomConfig::default();
+            loaded.parse_str(&text);
+            assert_eq!(loaded.sky_projection, mode);
+            assert_eq!(SkyProjection::from_i32(value), mode);
+        }
+
+        let mut missing = DoomConfig::default();
+        missing.parse_str("mouse_sensitivity\t\t5\n");
+        assert_eq!(missing.sky_projection, SkyProjection::Cylindrical);
+        let mut invalid = DoomConfig::default();
+        invalid.sky_projection = SkyProjection::Vanilla;
+        invalid.parse_str("sky_projection\t\t99\n");
+        assert_eq!(invalid.sky_projection, SkyProjection::Cylindrical);
     }
 
     #[test]

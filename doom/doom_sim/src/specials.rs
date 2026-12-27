@@ -19,6 +19,13 @@ pub const CEILSPEED: Fixed = Fixed(FRACUNIT);
 pub const ELEVATORSPEED: Fixed = Fixed(4 * FRACUNIT);
 
 #[inline]
+fn set_ceiling_pic(level: &mut Level, sec_idx: usize, pic: [u8; 8]) {
+    let sec = &mut level.sectors[sec_idx];
+    sec.ceiling_pic = pic;
+    sec.ceiling_is_sky = crate::level::is_sky_flat(&pic);
+}
+
+#[inline]
 fn boom_sector_blocked(level: &Level, class: crate::boom::SectorClass, sec: usize) -> bool {
     if level.compat.contains(CompatFlags::BOOM_SPECIALS) {
         crate::boom::sector_active(level, class, sec)
@@ -305,23 +312,38 @@ fn ev_do_floor_internal(
             FloorType::RaiseToTexture => {
                 // Vanilla `raiseToTexture` (`p_floor.c:372-401`): includes untextured (`-`)
                 // lower sides as texture `0` (`AASHITTY`/`AASTINKY`) due to `bottomtexture >= 0`.
-                let mut minsize = i32::MAX;
+                // Boom's non-compatibility model skips texture `0`, starts from 32000 and
+                // clamps the destination (`P_FLOOR.C:555-593`).
+                let mut minsize = if boom_specials {
+                    32000 * FRACUNIT
+                } else {
+                    i32::MAX
+                };
                 let num_lines = level.sectors[sec_idx].lines.len();
                 for i in 0..num_lines {
                     let li = level.sectors[sec_idx].lines[i];
                     let ld = level.lines[li];
                     if (ld.flags & ML_TWOSIDED) != 0 {
-                        let h0 = level.texture_height(&ld.front_bot_tex).0;
-                        if h0 < minsize {
-                            minsize = h0;
-                        }
-                        let h1 = level.texture_height(&ld.back_bot_tex).0;
-                        if h1 < minsize {
-                            minsize = h1;
+                        for raw in [&ld.front_bot_tex, &ld.back_bot_tex] {
+                            if boom_specials && (raw[0] == 0 || raw[0] == b'-') {
+                                continue;
+                            }
+                            let h = level.texture_height(raw).0;
+                            if h < minsize {
+                                minsize = h;
+                            }
                         }
                     }
                 }
-                (1, FLOORSPEED, Fixed(sec_floor.0.wrapping_add(minsize)))
+                if boom_specials {
+                    let mut dest = (sec_floor.0 >> 16).wrapping_add(minsize >> 16);
+                    if dest > 32000 {
+                        dest = 32000;
+                    }
+                    (1, FLOORSPEED, Fixed(dest.wrapping_shl(16)))
+                } else {
+                    (1, FLOORSPEED, Fixed(sec_floor.0.wrapping_add(minsize)))
+                }
             }
             FloorType::DonutRaise => (1, Fixed(FLOORSPEED.0 / 2), sec_floor),
             // Generalized floor variants are spawned by `boom::ev_do_gen_floor`.
@@ -674,6 +696,15 @@ pub fn ev_build_stairs(level: &mut Level, line_idx: usize, stair_type: StairType
         StairType::Build8 => (Fixed(FLOORSPEED.0 / 4), Fixed(8 * FRACUNIT)),
         StairType::Turbo16 => (Fixed(FLOORSPEED.0 * 4), Fixed(16 * FRACUNIT)),
     };
+    let boom = level.compat.contains(CompatFlags::BOOM_SPECIALS);
+    let crush = if boom {
+        match stair_type {
+            StairType::Build8 => CrushMode::None,
+            StairType::Turbo16 => CrushMode::True,
+        }
+    } else {
+        CrushMode::Uninitialized
+    };
 
     for start_sec in matching {
         if boom_sector_blocked(level, crate::boom::SectorClass::Floor, start_sec) {
@@ -690,8 +721,8 @@ pub fn ev_build_stairs(level: &mut Level, line_idx: usize, stair_type: StairType
         // the truthy value with `STAIRS_UNINITIALIZED_CRUSH_FIELD_VALUE = 10`
         // (`chocolate-doom/p_floor.c:511,560`), which is non-zero for
         // `P_ChangeSector` crush damage but not equal to `true` (1) for
-        // `T_MovePlane`'s blocked-plane test. PrBoom+/DSDA equivalent:
-        // `prboom2/src/p_floor.c:827-843` + `p_map.c:3113-3114`.
+        // `T_MovePlane`'s blocked-plane test. Boom cl9 initializes it explicitly
+        // (`boom202/P_FLOOR.C:739-746`).
         let idx = level.floors.len();
         level.floors.push(FloorThinker {
             sector: sec_idx,
@@ -699,7 +730,7 @@ pub fn ev_build_stairs(level: &mut Level, line_idx: usize, stair_type: StairType
             direction: 1,
             speed,
             dest_height: height,
-            crush: CrushMode::Uninitialized,
+            crush,
             new_special: 0,
             new_oldspecial: 0,
             texture: [0; 8],
@@ -725,10 +756,17 @@ pub fn ev_build_stairs(level: &mut Level, line_idx: usize, stair_type: StairType
                 if level.sectors[next_sec].floor_pic != texture {
                     continue;
                 }
-                // Vanilla quirk (`p_floor.c:531`): increment `height` before checking `specialdata`.
-                height += stairsize;
+                // Vanilla increments `height` before checking `specialdata`;
+                // Boom cl9 increments after the active check
+                // (`boom202/P_FLOOR.C:782-790`).
+                if !boom {
+                    height += stairsize;
+                }
                 if boom_sector_blocked(level, crate::boom::SectorClass::Floor, next_sec) {
                     continue;
+                }
+                if boom {
+                    height += stairsize;
                 }
                 sec_idx = next_sec;
                 level.sectors[sec_idx].has_special_data = true;
@@ -739,7 +777,7 @@ pub fn ev_build_stairs(level: &mut Level, line_idx: usize, stair_type: StairType
                     direction: 1,
                     speed,
                     dest_height: height,
-                    crush: CrushMode::Uninitialized,
+                    crush,
                     new_special: 0,
                     new_oldspecial: 0,
                     texture: [0; 8],
@@ -1256,12 +1294,12 @@ pub fn tick_single_ceiling(level: &mut Level, body: &mut PlayerBody, i: usize, r
                         {
                             level.sectors[c.sector].special = c.new_special;
                             level.sectors[c.sector].oldspecial = c.new_oldspecial;
-                            level.sectors[c.sector].ceiling_pic = c.texture;
+                            set_ceiling_pic(level, c.sector, c.texture);
                             level.sectors[c.sector].has_special_data = false;
                             c.active = false;
                         }
                         CeilingType::GenCeilingChg if boom => {
-                            level.sectors[c.sector].ceiling_pic = c.texture;
+                            set_ceiling_pic(level, c.sector, c.texture);
                             level.sectors[c.sector].has_special_data = false;
                             c.active = false;
                         }
@@ -1316,12 +1354,12 @@ pub fn tick_single_ceiling(level: &mut Level, body: &mut PlayerBody, i: usize, r
                         {
                             level.sectors[c.sector].special = c.new_special;
                             level.sectors[c.sector].oldspecial = c.new_oldspecial;
-                            level.sectors[c.sector].ceiling_pic = c.texture;
+                            set_ceiling_pic(level, c.sector, c.texture);
                             level.sectors[c.sector].has_special_data = false;
                             c.active = false;
                         }
                         CeilingType::GenCeilingChg if boom => {
-                            level.sectors[c.sector].ceiling_pic = c.texture;
+                            set_ceiling_pic(level, c.sector, c.texture);
                             level.sectors[c.sector].has_special_data = false;
                             c.active = false;
                         }
@@ -1433,6 +1471,7 @@ pub fn ev_teleport_actor(
             if !teleporter_bug {
                 body.z = body.floorz;
             }
+            body.viewz = body.z + body.viewheight;
             body.angle = d.angle;
             body.momx = Fixed::ZERO;
             body.momy = Fixed::ZERO;
@@ -1455,62 +1494,29 @@ pub fn ev_teleport_actor(
 
     // Vanilla `EV_Teleport` (`p_telept.c:111-118`) spawns 2 `MT_TFOG` mobjs:
     // source `(oldx, oldy, oldz)` and destination 20 map units ahead along `d.angle`,
-    // emitting `sfx_telept` at both locations. Each calls `P_SpawnMobj` (`P_Random()`).
-    let old_fog_origin = level.alloc_synthetic_origin_id();
-    level.teleport_fogs.push(crate::weapons::TeleportFog {
-        x: old_x,
-        y: old_y,
-        z: old_z,
-        step: 0,
-        tics: 6,
-        active: true,
-        origin_id: old_fog_origin,
-    });
-    let _ = level.p_random(rng, PrClass::PrLastlook);
-    level.emit_sound(
-        crate::sound::SfxId::Telept,
-        crate::sound::SoundOrigin::World {
-            x: old_x.0,
-            y: old_y.0,
-            id: old_fog_origin,
-        },
+    // emitting `sfx_telept` at both locations. Each calls `P_SpawnMobj` (`P_Random()`,
+    // via `spawn_mobj`) and is a real thinker that can be carried by scrollers,
+    // cross special lines, and expire through `S_TFOG..S_TFOG10`.
+    let old_fog_idx = crate::mobj::spawn_mobj(
+        level,
+        old_x,
+        old_y,
+        old_z,
+        crate::info::MobjType::MT_TFOG,
+        rng,
     );
+    level.emit_mobj_sound(old_fog_idx, crate::sound::SfxId::Telept);
     let dest_x = Fixed(d.x.0.wrapping_add(20 * crate::tables::fine_cosine(d.angle).0));
     let dest_y = Fixed(d.y.0.wrapping_add(20 * crate::tables::fine_sine(d.angle).0));
-    // The teleported actor keeps its stale z on cl4 (`TELEPORTER_BUG_UNFIXED`),
-    // but the destination fog is purely visual; spawning it at the stale source
-    // height leaves it floating at the old floor level and it quickly drops out
-    // of view as the player settles/falls to the destination floor. Place the
-    // destination fog at the destination sector floor (same as vanilla when
-    // thing->z is set to thing->floorz).
-    let dest_fog_z = if teleporter_bug {
-        level
-            .sectors
-            .get(d.sector)
-            .map(|s| s.floor_height)
-            .unwrap_or(new_z)
-    } else {
-        new_z
-    };
-    let dest_fog_origin = level.alloc_synthetic_origin_id();
-    level.teleport_fogs.push(crate::weapons::TeleportFog {
-        x: dest_x,
-        y: dest_y,
-        z: dest_fog_z,
-        step: 0,
-        tics: 6,
-        active: true,
-        origin_id: dest_fog_origin,
-    });
-    let _ = level.p_random(rng, PrClass::PrLastlook);
-    level.emit_sound(
-        crate::sound::SfxId::Telept,
-        crate::sound::SoundOrigin::World {
-            x: dest_x.0,
-            y: dest_y.0,
-            id: dest_fog_origin,
-        },
+    let dest_fog_idx = crate::mobj::spawn_mobj(
+        level,
+        dest_x,
+        dest_y,
+        new_z,
+        crate::info::MobjType::MT_TFOG,
+        rng,
     );
+    level.emit_mobj_sound(dest_fog_idx, crate::sound::SfxId::Telept);
     true
 }
 
@@ -2439,4 +2445,144 @@ pub fn tick_sector_thinkers(level: &mut Level, body: &mut PlayerBody, rng: &mut 
     tick_plats(level, body, rng);
     tick_ceilings(level, body, rng);
     tick_buttons(level);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::boom::{BoomOptions, BoomState};
+    use crate::compat::BOOM_LEVEL_BASE;
+    use crate::game_tables::GameTables;
+    use crate::player::NetGameConfig;
+    use doom_wad::map::{MapLumps, MapSector, MapSubsector};
+
+    #[test]
+    fn ceiling_texture_change_keeps_sky_cache_in_sync() {
+        let mut raw = Vec::new();
+        for value in [2i16, -3, 2, 1, 6, -1, 0, 5, -1] {
+            raw.extend_from_slice(&value.to_le_bytes());
+        }
+        let lumps = MapLumps {
+            things: vec![],
+            linedefs: vec![],
+            sidedefs: vec![],
+            vertexes: vec![],
+            blockmap_vertexes: vec![],
+            segs: vec![],
+            subsectors: vec![MapSubsector { num_segs: 0, first_seg: 0 }],
+            nodes: vec![],
+            sectors: vec![MapSector {
+                floor_height: 0,
+                ceiling_height: 128,
+                floor_pic: *b"FLOOR4_8",
+                ceiling_pic: *b"F_SKY1\0\0",
+                light_level: 160,
+                special: 0,
+                tag: 0,
+            }],
+            reject: vec![],
+            blockmap: raw,
+        };
+        let mut rng = DoomRng::new();
+        let mut level = Level::from_map_lumps_with_netgame_tables_boom(
+            &lumps,
+            1,
+            false,
+            NetGameConfig::default(),
+            BOOM_LEVEL_BASE,
+            GameTables::vanilla(),
+            BoomState::new(BoomOptions::default()),
+            &mut rng,
+        )
+        .expect("minimal boom level");
+        assert!(level.sectors[0].ceiling_is_sky);
+        set_ceiling_pic(&mut level, 0, *b"CEIL3_5\0");
+        assert!(!level.sectors[0].ceiling_is_sky);
+        set_ceiling_pic(&mut level, 0, *b"F_SKY1\0\0");
+        assert!(level.sectors[0].ceiling_is_sky);
+    }
+
+    #[test]
+    fn raise_to_texture_skips_texture_zero_in_boom_model() {
+        let mut raw = Vec::new();
+        for value in [2i16, -3, 2, 1, 6, -1, 0, 5, -1] {
+            raw.extend_from_slice(&value.to_le_bytes());
+        }
+        let lumps = MapLumps {
+            things: vec![],
+            linedefs: vec![],
+            sidedefs: vec![],
+            vertexes: vec![],
+            blockmap_vertexes: vec![],
+            segs: vec![],
+            subsectors: vec![MapSubsector { num_segs: 0, first_seg: 0 }],
+            nodes: vec![],
+            sectors: vec![MapSector {
+                floor_height: 0,
+                ceiling_height: 4096,
+                floor_pic: [0; 8],
+                ceiling_pic: [0; 8],
+                light_level: 160,
+                special: 0,
+                tag: 7,
+            }],
+            reject: vec![],
+            blockmap: raw,
+        };
+        let build = |compat| {
+            let mut rng = DoomRng::new();
+            let mut level = Level::from_map_lumps_with_netgame_tables_boom(
+                &lumps,
+                1,
+                false,
+                NetGameConfig::default(),
+                compat,
+                GameTables::vanilla(),
+                BoomState::new(BoomOptions::default()),
+                &mut rng,
+            )
+            .expect("minimal level");
+            level.texture0_height = Fixed::from_int(64);
+            level
+                .texture_heights
+                .insert(*b"BIGTEX\0\0", Fixed::from_int(128));
+            level.lines.push(crate::level::LineDef {
+                v1: crate::level::Vertex {
+                    x: Fixed::ZERO,
+                    y: Fixed::ZERO,
+                },
+                v2: crate::level::Vertex {
+                    x: Fixed::ZERO,
+                    y: Fixed::ZERO,
+                },
+                dx: Fixed::ZERO,
+                dy: Fixed::ZERO,
+                flags: ML_TWOSIDED,
+                special: 0,
+                tag: 7,
+                slopetype: crate::level::SlopeType::Horizontal,
+                bbox: [Fixed::ZERO; 4],
+                front_sector: Some(0),
+                back_sector: Some(0),
+                front_top_tex: [0; 8],
+                front_mid_tex: [0; 8],
+                front_bot_tex: *b"-\0\0\0\0\0\0\0",
+                back_top_tex: [0; 8],
+                back_mid_tex: [0; 8],
+                back_bot_tex: *b"BIGTEX\0\0",
+                sidenum: [0, 1],
+                tranlump: -1,
+                valid_count: 0,
+            });
+            level.sectors[0].lines.push(0);
+            assert!(ev_do_floor(&mut level, 0, FloorType::RaiseToTexture));
+            level.floors[0].dest_height
+        };
+
+        assert_eq!(build(BOOM_LEVEL_BASE), Fixed::from_int(128));
+        assert_eq!(
+            build(crate::compat::ULTIMATE_DOOM_BASE),
+            Fixed::from_int(64)
+        );
+    }
 }

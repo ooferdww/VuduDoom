@@ -202,6 +202,7 @@ pub struct DemoOverrunConfig {
     pub spechit_emulate: bool,
     pub reject_emulate: bool,
     pub intercept_emulate: bool,
+    pub missedbackside_emulate: bool,
 }
 
 impl Default for DemoOverrunConfig {
@@ -210,6 +211,7 @@ impl Default for DemoOverrunConfig {
             spechit_emulate: true,
             reject_emulate: true,
             intercept_emulate: true,
+            missedbackside_emulate: false,
         }
     }
 }
@@ -355,6 +357,9 @@ pub(crate) fn parse_demo_footer_overrun(after_marker: &[u8]) -> DemoOverrunConfi
         }
         if let Some(v) = parse_footer_set_int(cmdline, "overrun_intercept_emulate") {
             cfg.intercept_emulate = v != 0;
+        }
+        if let Some(v) = parse_footer_set_int(cmdline, "overrun_missedbackside_emulate") {
+            cfg.missedbackside_emulate = v != 0;
         }
         break;
     }

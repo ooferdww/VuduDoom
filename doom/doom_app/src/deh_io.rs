@@ -43,16 +43,14 @@ pub fn is_deh_or_bex_path(path: &str) -> bool {
         })
 }
 
-/// Map compat selection to parser behavior. DSDA's Boom parser mode uses
-/// case-sensitive field keys, `+`-only `Bits` delimiters, and 32-bit mobj
-/// flags in the Boom..Boom202 compatibility range; Vudu enables it for
-/// `-cl 9` (Boom) and keeps the default parser for the other levels.
+/// Map compat selection to parser behavior. Boom/cl9 accepts Boom's 32-bit
+/// mobj flag bits while keeping the default DEH key comparison and `Bits`
+/// delimiter behavior; the optional forced Boom-parser mode is not enabled
+/// by the compatibility level alone.
 pub fn parser_options(compat_level: CompatLevel, apply_cheats: bool) -> DehParserOptions {
     let mut options = DehParserOptions::vanilla();
     options.apply_cheats = apply_cheats;
     if compat_level == CompatLevel::Boom {
-        options.key_case_sensitive = true;
-        options.boom_bit_delimiters = true;
         options.boom_mobj_flags = true;
     }
     options
@@ -193,8 +191,8 @@ mod tests {
     #[test]
     fn parser_options_follow_compat_level_and_nocheats() {
         let boom = parser_options(CompatLevel::Boom, true);
-        assert!(boom.key_case_sensitive);
-        assert!(boom.boom_bit_delimiters);
+        assert!(!boom.key_case_sensitive);
+        assert!(!boom.boom_bit_delimiters);
         assert!(boom.boom_mobj_flags);
         assert!(boom.apply_cheats);
 
@@ -212,5 +210,25 @@ mod tests {
             assert!(!options.boom_mobj_flags);
             assert!(!options.apply_cheats);
         }
+    }
+
+    #[test]
+    fn boom_parser_options_preserve_first_bits_mnemonic() {
+        use doom_sim::info::{
+            MobjType, MF_COUNTKILL, MF_FLOAT, MF_NOGRAVITY, MF_SHOOTABLE, MF_SOLID,
+        };
+        let mut state = DehState::new();
+        let mut tables = GameTables::vanilla();
+        let data = b"Thing 25\nBits = SOLID+SHOOTABLE+NOGRAVITY+FLOAT+COUNTKILL\n";
+        let _ = state.apply_source(
+            &mut tables,
+            DehSource::file("boom_bits.deh", data),
+            None,
+            &parser_options(CompatLevel::Boom, true),
+        );
+        assert_eq!(
+            tables.mobjinfo[MobjType::MT_KEEN as usize].flags,
+            MF_SOLID | MF_SHOOTABLE | MF_NOGRAVITY | MF_FLOAT | MF_COUNTKILL
+        );
     }
 }

@@ -503,112 +503,6 @@ impl ShadeRow {
     }
 }
 
-/// Per-channel affine tint derived from one gamma-baked `PLAYPAL` flash
-/// palette relative to `PLAYPAL[0]`. Coefficients use Q8.8 fixed point.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FlashTint {
-    gain: [i32; 3],
-    bias: [i32; 3],
-    identity: bool,
-}
-
-impl FlashTint {
-    pub const IDENTITY: Self = Self {
-        gain: [256; 3],
-        bias: [0; 3],
-        identity: true,
-    };
-
-    /// Fit `flash_channel ≈ gain * base_channel + bias` per channel using
-    /// least squares over all 256 palette entries.
-    fn fit(base: &[u32; 256], flash: &[u32; 256]) -> Self {
-        if base == flash {
-            return Self::IDENTITY;
-        }
-        let mut gain = [0i32; 3];
-        let mut bias = [0i32; 3];
-        for (c, (gain_slot, bias_slot)) in gain.iter_mut().zip(bias.iter_mut()).enumerate() {
-            let shift = (2 - c) as u32 * 8;
-            let (a, b) = fit_affine_channel(base, flash, shift);
-            *gain_slot = (a * 256.0).round().clamp(-4096.0, 4096.0) as i32;
-            *bias_slot = (b * 256.0).round().clamp(-1_000_000.0, 1_000_000.0) as i32;
-        }
-        let identity = gain == [256; 3] && bias == [0; 3];
-        Self {
-            gain,
-            bias,
-            identity,
-        }
-    }
-
-    #[inline]
-    pub fn is_identity(&self) -> bool {
-        self.identity
-    }
-
-    #[inline]
-    fn channel(x: u32, gain: i32, bias: i32) -> u32 {
-        let v = ((x as i32) * gain + bias + 128) >> 8;
-        v.clamp(0, 255) as u32
-    }
-
-    /// Apply the tint to a packed `0x00RRGGBB` pixel with isolated channels
-    /// and independent saturation to `0..=255`.
-    #[inline]
-    #[allow(dead_code)] // Reference formula used by flash LUT equivalence tests.
-    pub fn apply(&self, pixel: u32) -> u32 {
-        if self.identity {
-            return pixel;
-        }
-        let [gr, gg, gb] = self.gain;
-        let [br, bg, bb] = self.bias;
-        let r = Self::channel((pixel >> 16) & 0xFF, gr, br);
-        let g = Self::channel((pixel >> 8) & 0xFF, gg, bg);
-        let b = Self::channel(pixel & 0xFF, gb, bb);
-        (r << 16) | (g << 8) | b
-    }
-
-    /// Precompute the exact per-channel output LUTs (`R<<16`, `G<<8`, `B`) for
-    /// this tint. Each entry uses the same integer channel formula as `apply`.
-    fn channel_luts(&self) -> [[u32; 256]; 3] {
-        let mut luts = [[0u32; 256]; 3];
-        if self.identity {
-            return luts;
-        }
-        for x in 0..256u32 {
-            luts[0][x as usize] = Self::channel(x, self.gain[0], self.bias[0]) << 16;
-            luts[1][x as usize] = Self::channel(x, self.gain[1], self.bias[1]) << 8;
-            luts[2][x as usize] = Self::channel(x, self.gain[2], self.bias[2]);
-        }
-        luts
-    }
-}
-
-/// Least-squares fit of a single channel: `y ≈ a * x + b`.
-fn fit_affine_channel(base: &[u32; 256], flash: &[u32; 256], shift: u32) -> (f64, f64) {
-    let n = base.len() as f64;
-    let mut sx = 0.0;
-    let mut sy = 0.0;
-    let mut sxx = 0.0;
-    let mut sxy = 0.0;
-    for i in 0..base.len() {
-        let x = ((base[i] >> shift) & 0xFF) as f64;
-        let y = ((flash[i] >> shift) & 0xFF) as f64;
-        sx += x;
-        sy += y;
-        sxx += x * x;
-        sxy += x * y;
-    }
-    let denom = n * sxx - sx * sx;
-    if denom.abs() < 1e-9 {
-        (0.0, sy / n)
-    } else {
-        let a = (n * sxy - sx * sy) / denom;
-        let b = (sy - a * sx) / n;
-        (a, b)
-    }
-}
-
 /// Gamma-baked lighting tables for one Boom custom colormap.
 struct BoomColorTables {
     source_rows: [[u32; 256]; 32],
@@ -750,13 +644,11 @@ fn build_nearest_pal_5bit(pal_u32: &[u32; 256]) -> Box<[u8; NEAREST_PAL_5BIT_SIZ
     lut
 }
 
-/// True-color palette/lighting tables built from the loaded `PLAYPAL` and
-/// `COLORMAP` lumps. Assets stay 8-bit indexed; these tables resolve an index
-/// to a gamma-baked `0x00RRGGBB` pixel.
-pub struct ColorTables {
-    /// Active gamma level these tables were built for.
-    pub gamma: usize,
-    /// Gamma-baked `PLAYPAL[0]` (base palette, flash index 0).
+/// True-color lighting and palette-recovery tables for one gamma-baked
+/// `PLAYPAL` entry. Assets stay 8-bit indexed; these tables resolve a palette
+/// index to a `0x00RRGGBB` pixel through the selected palette.
+pub struct PaletteTables {
+    /// Gamma-baked RGB for the active `PLAYPAL` entry.
     pub pal_u32: [u32; 256],
     /// Exact gamma-baked `COLORMAP` rows 0..=31.
     pub source_rows: [[u32; 256]; 32],
@@ -766,21 +658,15 @@ pub struct ColorTables {
     pub invuln_row: [u32; 256],
     /// Exact gamma-baked `COLORMAP` row 6 (Vanilla fuzz row).
     pub fuzz_row: [u32; 256],
-    /// Base palette index for each primary-colormap exact row entry.
+    /// Palette index for each primary-colormap exact row entry.
     index_source_rows: [[u8; 256]; 32],
-    /// Base palette index for primary `INVERSECOLORMAP` row 32.
+    /// Palette index for primary `INVERSECOLORMAP` row 32.
     index_invuln_row: [u8; 256],
-    /// Lazily resolved nearest base palette indices for the primary smooth
-    /// lighting rows, matching `palette_index_fast` on each interpolated RGB.
+    /// Lazily resolved nearest palette indices for the primary smooth lighting
+    /// rows, matching `palette_index_fast` on each interpolated RGB.
     primary_index_smooth: OnceLock<Box<[[u8; 256]; 256]>>,
-    /// Gamma-aware affine tints for `PLAYPAL` flash palettes 1..14.
-    pub flash_tints: [FlashTint; NUM_PALETTES],
-    /// Per-channel shifted output LUTs for each flash tint. Entry `c` maps an
-    /// 8-bit source channel directly to its already-shifted `0x00RRGGBB` lane,
-    /// bit-identical to `FlashTint::apply` but without per-pixel multiply/clamp.
-    flash_luts: Vec<[[u32; 256]; 3]>,
-    /// Deterministic `pal_u32` -> lowest source index map, used by parity fuzz
-    /// and exact translucent destination-index recovery.
+    /// Deterministic `pal_u32` -> lowest index map, used by parity fuzz and
+    /// exact translucent destination-index recovery.
     pal_hash_keys: [u32; PAL_HASH_SIZE],
     pal_hash_vals: [u8; PAL_HASH_SIZE],
     /// Lazily built 5-bit-per-channel RGB nearest-palette LUT for smooth
@@ -788,36 +674,20 @@ pub struct ColorTables {
     nearest_pal_5bit: OnceLock<Box<[u8; NEAREST_PAL_5BIT_SIZE]>>,
     /// Boom custom colormap lighting tables (`colormap` indices `1..`).
     extra_colormaps: Vec<BoomColorTables>,
-    /// Raw colormaps in Boom index order: primary `COLORMAP` at 0, then
-    /// `C_START`..`C_END` customs. Used for index-space translucency.
-    raw_colormaps: Vec<Vec<u8>>,
 }
 
-impl ColorTables {
-    /// Build all tables for `gamma` from `PLAYPAL` (through `pal`) and the raw
-    /// loaded `COLORMAP` lump. Missing/short colormap entries fall back to the
-    /// identity mapping (`c -> pal_u32[c]`), matching the old `shade()` safety.
-    pub fn build(pal: &Palette, colormap: &[u8], gamma: usize) -> Self {
-        Self::build_with_extra_colormaps(pal, colormap, &[], gamma)
-    }
-
-    /// Build tables including Boom custom colormaps (`C_START`..`C_END`).
-    pub fn build_with_extra_colormaps(
-        pal: &Palette,
-        colormap: &[u8],
-        extra_colormaps: &[Vec<u8>],
-        gamma: usize,
-    ) -> Self {
-        let gamma = gamma.min(NUM_GAMMA_LEVELS - 1);
-        let pal_u32 = pal.palettes[gamma][0];
-        let primary = BoomColorTables::build(&pal_u32, colormap);
-        let extra: Vec<BoomColorTables> = extra_colormaps
+impl PaletteTables {
+    fn build(pal_u32: &[u32; 256], raw_colormaps: &[Vec<u8>]) -> Self {
+        let colormap = raw_colormaps.first().map(Vec::as_slice).unwrap_or(&[]);
+        let primary = BoomColorTables::build(pal_u32, colormap);
+        let extra: Vec<BoomColorTables> = raw_colormaps
             .iter()
-            .map(|raw| BoomColorTables::build(&pal_u32, raw))
+            .skip(1)
+            .map(|raw| BoomColorTables::build(pal_u32, raw))
             .collect();
 
-        // Lowest source index wins when gamma/PLAYPAL produce duplicate RGB
-        // values (deterministic parity fallback; see COLOR32_AUDIT.md §6).
+        // Lowest index wins when gamma/PLAYPAL produce duplicate RGB values
+        // (deterministic parity fallback; see COLOR32_AUDIT.md §6).
         let mut pal_hash_keys = [PAL_HASH_EMPTY; PAL_HASH_SIZE];
         let mut pal_hash_vals = [0u8; PAL_HASH_SIZE];
         for (index, &color) in pal_u32.iter().enumerate() {
@@ -835,22 +705,8 @@ impl ColorTables {
             }
         }
 
-        let mut flash_tints = [FlashTint::IDENTITY; NUM_PALETTES];
-        for (p, slot) in flash_tints.iter_mut().enumerate().skip(1) {
-            *slot = FlashTint::fit(&pal.palettes[gamma][0], &pal.palettes[gamma][p]);
-        }
-        let flash_luts = flash_tints
-            .iter()
-            .map(|tint| tint.channel_luts())
-            .collect();
-
-        let mut raw_colormaps = Vec::with_capacity(1 + extra_colormaps.len());
-        raw_colormaps.push(colormap.to_vec());
-        raw_colormaps.extend(extra_colormaps.iter().cloned());
-
         Self {
-            gamma,
-            pal_u32,
+            pal_u32: *pal_u32,
             source_rows: primary.source_rows,
             smooth_rows: primary.smooth_rows,
             invuln_row: primary.invuln_row,
@@ -858,18 +714,78 @@ impl ColorTables {
             index_source_rows: primary.index_source_rows,
             index_invuln_row: primary.index_invuln_row,
             primary_index_smooth: OnceLock::new(),
-            flash_tints,
-            flash_luts,
             pal_hash_keys,
             pal_hash_vals,
             nearest_pal_5bit: OnceLock::new(),
             extra_colormaps: extra,
+        }
+    }
+}
+
+impl std::ops::Deref for ColorTables {
+    type Target = PaletteTables;
+
+    #[inline]
+    fn deref(&self) -> &PaletteTables {
+        &self.active
+    }
+}
+
+/// True-color palette/lighting tables built from the loaded `PLAYPAL` and
+/// `COLORMAP` lumps. Tables are built per `PLAYPAL` entry on first use and
+/// cached so palette flashes remain exact at every gamma level without
+/// affine post-processing.
+pub struct ColorTables {
+    /// Active gamma level these tables were built for.
+    pub gamma: usize,
+    /// Gamma-baked `PLAYPAL[0]` used for untinted bars/backdrop corners.
+    base_pal_u32: [u32; 256],
+    /// Currently selected `PLAYPAL` index (`0` = base palette).
+    active_palette: usize,
+    active: Box<PaletteTables>,
+    palette_cache: Vec<Option<Box<PaletteTables>>>,
+    /// Raw colormaps in Boom index order: primary `COLORMAP` at 0, then
+    /// `C_START`..`C_END` customs. Used for index-space translucency.
+    raw_colormaps: Vec<Vec<u8>>,
+}
+
+impl ColorTables {
+    /// Build all tables for `gamma` from `PLAYPAL` (through `pal`) and the raw
+    /// loaded `COLORMAP` lump. Missing/short colormap entries fall back to the
+    /// identity mapping (`c -> pal_u32[c]`), matching the old `shade()` safety.
+    #[allow(dead_code)] // Used by focused tests; runtime includes Boom custom colormaps.
+    pub fn build(pal: &Palette, colormap: &[u8], gamma: usize) -> Self {
+        Self::build_with_extra_colormaps(pal, colormap, &[], gamma)
+    }
+
+    /// Build tables including Boom custom colormaps (`C_START`..`C_END`).
+    pub fn build_with_extra_colormaps(
+        pal: &Palette,
+        colormap: &[u8],
+        extra_colormaps: &[Vec<u8>],
+        gamma: usize,
+    ) -> Self {
+        let gamma = gamma.min(NUM_GAMMA_LEVELS - 1);
+        let base_pal_u32 = pal.palettes[gamma][0];
+        let mut raw_colormaps = Vec::with_capacity(1 + extra_colormaps.len());
+        raw_colormaps.push(colormap.to_vec());
+        raw_colormaps.extend(extra_colormaps.iter().cloned());
+        let active = Box::new(PaletteTables::build(&base_pal_u32, &raw_colormaps));
+        let palette_cache: Vec<Option<Box<PaletteTables>>> =
+            (0..NUM_PALETTES).map(|_| None).collect();
+        Self {
+            gamma,
+            base_pal_u32,
+            active_palette: 0,
+            active,
+            palette_cache,
             raw_colormaps,
         }
     }
 
     /// Rebuild the tables only when the gamma level actually changed.
     /// Returns `true` when a rebuild happened.
+    #[allow(dead_code)] // Used by focused tests; runtime preserves Boom custom colormaps.
     pub fn sync_gamma(&mut self, pal: &Palette, colormap: &[u8], gamma: usize) -> bool {
         let gamma = gamma.min(NUM_GAMMA_LEVELS - 1);
         if self.gamma == gamma {
@@ -894,6 +810,57 @@ impl ColorTables {
         }
         *self = Self::build_with_extra_colormaps(pal, colormap, extra_colormaps, gamma);
         true
+    }
+
+    /// Currently selected `PLAYPAL` index (`0` = base palette).
+    #[inline]
+    pub fn active_palette_index(&self) -> usize {
+        self.active_palette
+    }
+
+    /// Gamma-baked RGB of a `PLAYPAL[0]` entry, independent of the active
+    /// flash palette (used for untinted display letterbox rows).
+    #[inline]
+    pub fn base_pal_color(&self, index: u8) -> u32 {
+        self.base_pal_u32[index as usize]
+    }
+
+    /// Select the gamma-baked `PLAYPAL` entry used by all subsequent draws.
+    /// Tables for each palette index are built once and cached; selecting
+    /// palette `0` restores the base palette. Out-of-range indices fall back
+    /// to palette `0`. Returns `true` when the active palette changed.
+    pub fn select_palette(&mut self, pal: &Palette, palette_idx: usize) -> bool {
+        let palette_idx = if palette_idx < NUM_PALETTES {
+            palette_idx
+        } else {
+            0
+        };
+        if palette_idx == self.active_palette {
+            return false;
+        }
+        let pal_u32 = pal.palettes[self.gamma][palette_idx];
+        let next = match self.palette_cache[palette_idx].take() {
+            Some(tables) => tables,
+            None => Box::new(PaletteTables::build(&pal_u32, &self.raw_colormaps)),
+        };
+        let previous_idx = self.active_palette;
+        let previous = std::mem::replace(&mut self.active, next);
+        self.palette_cache[previous_idx] = Some(previous);
+        self.active_palette = palette_idx;
+        true
+    }
+
+    /// Raw 256-byte selected-colormap row for index-space translucency.
+    #[inline]
+    pub fn raw_colormap_row(&self, cm: usize, shade: ShadeRow) -> Option<&[u8]> {
+        let row = match shade {
+            ShadeRow::Smooth(level) => ((level as usize) * 31 + 127) / 255,
+            ShadeRow::Fixed(row) => (row as usize).min(31),
+            ShadeRow::Invulnerable => 32,
+        };
+        let raw = self.raw_colormaps.get(cm).or_else(|| self.raw_colormaps.first())?;
+        let base = row.saturating_mul(256);
+        raw.get(base..base + 256)
     }
 
     #[inline]
@@ -996,19 +963,6 @@ impl ColorTables {
         }
     }
 
-    /// Raw 256-byte selected-colormap row for index-space translucency.
-    #[inline]
-    pub fn raw_colormap_row(&self, cm: usize, shade: ShadeRow) -> Option<&[u8]> {
-        let row = match shade {
-            ShadeRow::Smooth(level) => ((level as usize) * 31 + 127) / 255,
-            ShadeRow::Fixed(row) => (row as usize).min(31),
-            ShadeRow::Invulnerable => 32,
-        };
-        let raw = self.raw_colormaps.get(cm).or_else(|| self.raw_colormaps.first())?;
-        let base = row.saturating_mul(256);
-        raw.get(base..base + 256)
-    }
-
     /// Exact base-palette lookup in the open-addressing table.
     #[inline(always)]
     fn lookup_exact_pal(&self, color: u32) -> Option<u8> {
@@ -1105,157 +1059,6 @@ impl ColorTables {
             .map(|e| &e.fuzz_row)
             .unwrap_or(&self.fuzz_row);
         self.fuzz_shade_with_row(row, color)
-    }
-
-    #[inline]
-    fn apply_flash_lut(luts: &[[u32; 256]; 3], src: &[u32], out: &mut [u32]) {
-        let [rlut, glut, blut] = luts;
-        for (dst, &px) in out.iter_mut().zip(src.iter()) {
-            *dst = rlut[((px >> 16) & 0xFF) as usize]
-                | glut[((px >> 8) & 0xFF) as usize]
-                | blut[(px & 0xFF) as usize];
-        }
-    }
-
-    #[inline]
-    fn active_flash_lut(&self, pal_idx: usize) -> Option<&[[u32; 256]; 3]> {
-        if pal_idx == 0 {
-            return None;
-        }
-        let tint = self.flash_tints.get(pal_idx)?;
-        if tint.is_identity() {
-            return None;
-        }
-        self.flash_luts.get(pal_idx)
-    }
-
-    /// Apply the gamma-aware affine flash tint for `pal_idx` into `out`.
-    /// Returns `false` (and leaves `out` untouched) for palette 0, out-of-range
-    /// palettes, or identity/missing flash palettes.
-    pub fn apply_flash(&self, pal_idx: usize, src: &[u32], out: &mut [u32]) -> bool {
-        let Some(luts) = self.active_flash_lut(pal_idx) else {
-            return false;
-        };
-        Self::apply_flash_lut(luts, src, out);
-        true
-    }
-
-    /// Apply the active flash tint only inside an explicit target-space
-    /// rectangle `(x0..x1, y0..y1)`. Pixels outside stay at the base palette.
-    /// Malformed/short buffers fall back to a full-frame tint like `apply_flash`.
-    #[allow(clippy::too_many_arguments)]
-    fn apply_flash_region(
-        &self,
-        pal_idx: usize,
-        src: &[u32],
-        out: &mut [u32],
-        width: usize,
-        height: usize,
-        x0: usize,
-        x1: usize,
-        y0: usize,
-        y1: usize,
-    ) -> bool {
-        let Some(luts) = self.active_flash_lut(pal_idx) else {
-            return false;
-        };
-        let Some(total) = width.checked_mul(height) else {
-            Self::apply_flash_lut(luts, src, out);
-            return true;
-        };
-        if width == 0
-            || height == 0
-            || src.len() < total
-            || out.len() < total
-        {
-            // Preserve the original full-tint fallback for malformed/empty/
-            // short buffers.
-            Self::apply_flash_lut(luts, src, out);
-            return true;
-        }
-        let x0 = x0.min(width);
-        let x1 = x1.min(width);
-        let y0 = y0.min(height);
-        let y1 = y1.min(height);
-        let [rlut, glut, blut] = luts;
-        for y in 0..height {
-            let row = y * width;
-            let dst_row = &mut out[row..row + width];
-            let src_row = &src[row..row + width];
-            if y < y0 || y >= y1 || x0 >= x1 {
-                dst_row.copy_from_slice(src_row);
-                continue;
-            }
-            if x0 > 0 {
-                dst_row[..x0].copy_from_slice(&src_row[..x0]);
-            }
-            if x1 < width {
-                dst_row[x1..].copy_from_slice(&src_row[x1..]);
-            }
-            for x in x0..x1 {
-                let px = src_row[x];
-                dst_row[x] = rlut[((px >> 16) & 0xFF) as usize]
-                    | glut[((px >> 8) & 0xFF) as usize]
-                    | blut[(px & 0xFF) as usize];
-            }
-        }
-        // Match the old full-frame tint pass for any trailing elements past a
-        // valid layout-sized pixel region.
-        let min_len = src.len().min(out.len());
-        if min_len > total {
-            Self::apply_flash_lut(luts, &src[total..min_len], &mut out[total..min_len]);
-        }
-        true
-    }
-
-    /// Like `apply_flash`, but only tints pixels inside the centered 4:3
-    /// `layout.content` rectangle. Pixels outside `content` are copied through
-    /// untinted.
-    #[allow(dead_code)] // Kept for content-only flash regression coverage; automap uses `apply_flash_automap`.
-    pub fn apply_flash_content_only(
-        &self,
-        pal_idx: usize,
-        src: &[u32],
-        out: &mut [u32],
-        layout: FrameLayout,
-    ) -> bool {
-        let content = layout.content;
-        self.apply_flash_region(
-            pal_idx,
-            src,
-            out,
-            layout.target_width,
-            layout.target_height,
-            content.x,
-            content.right(),
-            content.y,
-            content.bottom(),
-        )
-    }
-
-    /// Automap palette flash: tint the full-width map and statusbar band
-    /// (`content.y..content.bottom()` across the entire target width). On
-    /// targets taller than 4:3 the top/bottom letterbox bars remain untinted;
-    /// 16:9/4:3 automap frames are tinted completely like gameplay.
-    pub fn apply_flash_automap(
-        &self,
-        pal_idx: usize,
-        src: &[u32],
-        out: &mut [u32],
-        layout: FrameLayout,
-    ) -> bool {
-        let content = layout.content;
-        self.apply_flash_region(
-            pal_idx,
-            src,
-            out,
-            layout.target_width,
-            layout.target_height,
-            0,
-            layout.target_width,
-            content.y,
-            content.bottom(),
-        )
     }
 }
 
@@ -2819,11 +2622,9 @@ mod tests {
         assert_ne!(true_color & 0x00FF_FFFF, 0);
 
         // The palette-0 present path passes `fb.pixels` directly without an
-        // indexed 8-bit remap; apply_flash(0, ...) intentionally does nothing.
-        let mut out = vec![0u32; fb.pixels.len()];
-        assert!(!tables.apply_flash(0, &fb.pixels, &mut out));
+        // indexed 8-bit remap or a post-process draw.
+        assert_eq!(tables.active_palette_index(), 0);
         assert_eq!(fb.pixels[2 * 4 + 1], true_color);
-        assert_eq!(out[2 * 4 + 1], 0);
     }
 
     fn test_playpal(base: impl Fn(usize) -> [u8; 3]) -> Vec<u8> {
@@ -2986,77 +2787,103 @@ mod tests {
     }
 
     #[test]
-    fn flash_tints_cover_pain_bonus_radiation_and_identity() {
-        let mut pal = Palette::from_playpal(&vec![0u8; NUM_PALETTES * 768]);
-        let mut base = [0u32; 256];
-        for i in 0..256usize {
-            let r = i as u32;
-            let g = 255 - i as u32;
-            let b = (i * 7 % 256) as u32;
-            base[i] = (r << 16) | (g << 8) | b;
+    fn palette_selection_switches_exact_rows_at_every_gamma() {
+        let mut playpal = vec![0u8; NUM_PALETTES * 768];
+        for p in 0..NUM_PALETTES {
+            for i in 0..256usize {
+                let ofs = p * 768 + i * 3;
+                playpal[ofs] = ((i * 37 + p * 23 + p * p * 7) % 256) as u8;
+                playpal[ofs + 1] = ((i * 13 + 255 + 512 - p * 31) % 256) as u8;
+                playpal[ofs + 2] = ((i * 91 + p * 53 + 17) % 256) as u8;
+            }
         }
-        pal.palettes[0][0] = base;
-        // Synthetic affine flash palettes: red pain, gold bonus, green rad.
-        let mut pain = [0u32; 256];
-        let mut bonus = [0u32; 256];
-        let mut rad = [0u32; 256];
-        for i in 0..256usize {
-            let r = (base[i] >> 16) & 0xFF;
-            let g = (base[i] >> 8) & 0xFF;
-            let b = base[i] & 0xFF;
-            pain[i] = (r << 16) | ((g / 2) << 8) | (b / 4);
-            bonus[i] = (r << 16) | (((g * 3) / 4) << 8) | (b / 2);
-            rad[i] = ((r / 4) << 16) | (g << 8) | (b / 4);
+        let pal = Palette::from_playpal(&playpal);
+        let colormap: Vec<u8> = (0..34 * 256).map(|i| ((i * 7 + 13) % 256) as u8).collect();
+        for gamma in 0..NUM_GAMMA_LEVELS {
+            let mut tables = ColorTables::build(&pal, &colormap, gamma);
+            assert_eq!(tables.active_palette_index(), 0);
+            assert_eq!(tables.pal_u32, pal.palettes[gamma][0]);
+            for palette_idx in 1..NUM_PALETTES {
+                assert!(tables.select_palette(&pal, palette_idx));
+                assert_eq!(tables.active_palette_index(), palette_idx);
+                assert_eq!(tables.pal_u32, pal.palettes[gamma][palette_idx]);
+                assert_eq!(
+                    tables.base_pal_color(0),
+                    pal.palettes[gamma][0][0],
+                    "base palette color must stay independent of the active flash"
+                );
+                let active = &pal.palettes[gamma][palette_idx];
+                for row in 0..32 {
+                    for c in 0..256 {
+                        let mapped = colormap[row * 256 + c] as usize;
+                        assert_eq!(
+                            tables.source_rows[row][c],
+                            active[mapped],
+                            "gamma {gamma} palette {palette_idx} row {row} col {c}"
+                        );
+                        assert_eq!(
+                            tables.index_row_for_colormap(0, ShadeRow::Fixed(row as u8))[c],
+                            mapped as u8,
+                            "exact index row must follow the raw colormap"
+                        );
+                    }
+                }
+                for c in 0..256 {
+                    assert_eq!(
+                        tables.invuln_row[c],
+                        active[colormap[32 * 256 + c] as usize]
+                    );
+                }
+                assert_eq!(tables.fuzz_row, tables.source_rows[6]);
+                // Smooth lighting interpolates the active flash palette's
+                // exact endpoint colors, independent of gamma curvature.
+                for lvl in [0usize, 1, 63, 127, 128, 200, 255] {
+                    let t = lvl as f64 * 31.0 / 255.0;
+                    let r0 = t.floor() as usize;
+                    let r1 = (r0 + 1).min(31);
+                    let w = (((t - r0 as f64) * 256.0).round() as u32).min(256);
+                    for c in [0usize, 1, 37, 128, 255] {
+                        let expected = lerp_rgb_u32(
+                            tables.source_rows[r0][c],
+                            tables.source_rows[r1][c],
+                            w,
+                        );
+                        assert_eq!(
+                            tables.smooth_rows[lvl][c], expected,
+                            "smooth gamma {gamma} palette {palette_idx} lvl {lvl} col {c}"
+                        );
+                    }
+                }
+                let color = active[37];
+                let first = active.iter().position(|&c| c == color).unwrap();
+                assert_eq!(tables.palette_index(color) as usize, first);
+                assert_eq!(tables.fuzz_shade(color), tables.fuzz_row[first]);
+                assert!(!tables.select_palette(&pal, palette_idx));
+            }
+            assert!(tables.select_palette(&pal, 0));
+            assert_eq!(tables.active_palette_index(), 0);
+            assert_eq!(tables.pal_u32, pal.palettes[gamma][0]);
+            assert!(!tables.select_palette(&pal, NUM_PALETTES));
+            assert_eq!(tables.active_palette_index(), 0);
         }
-        pal.palettes[0][1] = pain;
-        pal.palettes[0][9] = bonus;
-        pal.palettes[0][13] = rad;
-        pal.palettes[0][5] = base;
-        let tables = ColorTables::build(&pal, &[], 0);
 
-        let pixel = 0x00C8_6432; // (200, 100, 50)
-        let mut out = [0u32; 1];
-        assert!(tables.apply_flash(1, &[pixel], &mut out));
-        let (r, g, b) = ((out[0] >> 16) & 0xFF, (out[0] >> 8) & 0xFF, out[0] & 0xFF);
-        assert!(r.abs_diff(200) <= 1 && g.abs_diff(50) <= 2 && b.abs_diff(13) <= 2);
-        assert!(tables.apply_flash(9, &[pixel], &mut out));
-        let (r, g, b) = ((out[0] >> 16) & 0xFF, (out[0] >> 8) & 0xFF, out[0] & 0xFF);
-        assert!(r.abs_diff(200) <= 1 && g.abs_diff(75) <= 2 && b.abs_diff(25) <= 2);
-        assert!(tables.apply_flash(13, &[pixel], &mut out));
-        let (r, g, b) = ((out[0] >> 16) & 0xFF, (out[0] >> 8) & 0xFF, out[0] & 0xFF);
-        assert!(r.abs_diff(50) <= 2 && g.abs_diff(100) <= 1 && b.abs_diff(13) <= 2);
-        // Identity flash and palette 0 skip the post-process.
-        assert!(tables.flash_tints[5].is_identity());
-        out[0] = 0x00123456;
-        assert!(!tables.apply_flash(5, &[pixel], &mut out));
-        assert_eq!(out[0], 0x00123456);
-        assert!(!tables.apply_flash(0, &[pixel], &mut out));
-        assert_eq!(out[0], 0x00123456);
-    }
-
-    #[test]
-    fn flash_tint_isolates_channels_and_saturates_independently() {
-        let saturate = FlashTint {
-            gain: [1024, 512, 256],
-            bias: [0, 0, 0],
-            identity: false,
-        };
-        assert_eq!(saturate.apply(0x00FF_8040), 0x00FF_FF40);
-
-        let darken = FlashTint {
-            gain: [0, 0, 0],
-            bias: [-512, -512, -512],
-            identity: false,
-        };
-        assert_eq!(darken.apply(0x0010_2030), 0);
-
-        // Scaling only red must not bleed into green or blue lanes.
-        let red_only = FlashTint {
-            gain: [512, 256, 256],
-            bias: [0, 0, 0],
-            identity: false,
-        };
-        assert_eq!(red_only.apply(0x0010_2030), 0x0020_2030);
+        // Cached palette tables survive selection changes but are rebuilt for
+        // the new gamma after sync_gamma.
+        let mut tables = ColorTables::build(&pal, &colormap, 0);
+        assert!(tables.select_palette(&pal, 3));
+        assert!(tables.sync_gamma(&pal, &colormap, 2));
+        assert_eq!(tables.active_palette_index(), 0);
+        assert_eq!(tables.pal_u32, pal.palettes[2][0]);
+        assert!(tables.select_palette(&pal, 3));
+        assert_eq!(tables.pal_u32, pal.palettes[2][3]);
+        for row in 0..32 {
+            for c in 0..256 {
+                assert_eq!(
+                    tables.source_rows[row][c],
+                    pal.palettes[2][3][colormap[row * 256 + c] as usize]
+                );
+            }
+        }
     }
 
     #[test]
@@ -3160,146 +2987,106 @@ mod tests {
     }
 
     #[test]
-    fn flash_content_only_keeps_bars_and_wings_untinted() {
-        let mut pal = Palette::from_playpal(&vec![0u8; NUM_PALETTES * 768]);
-        let mut base = [0u32; 256];
-        for i in 0..256usize {
-            let r = i as u32;
-            let g = 255 - i as u32;
-            let b = (i * 7 % 256) as u32;
-            base[i] = (r << 16) | (g << 8) | b;
+    fn palette_flash_keeps_smooth_lighting_interpolated_with_exact_fixed_rows() {
+        let playpal = test_playpal(|i| [i as u8, 255 - i as u8, (i * 3 % 256) as u8]);
+        let pal = Palette::from_playpal(&playpal);
+        let primary: Vec<u8> = (0..34 * 256).map(|i| ((i * 5 + 1) % 256) as u8).collect();
+        let extra: Vec<u8> = (0..34 * 256).map(|i| ((i * 11 + 7) % 256) as u8).collect();
+        let mut tables = ColorTables::build_with_extra_colormaps(
+            &pal,
+            &primary,
+            std::slice::from_ref(&extra),
+            2,
+        );
+        let levels = [0u8, 1, 7, 8, 63, 127, 128, 200, 255];
+        for level in levels {
+            let exact = ((level as usize) * 31 + 127) / 255;
+            assert_eq!(
+                tables.row_for_colormap(0, ShadeRow::Smooth(level)),
+                &tables.smooth_rows[level as usize]
+            );
+            assert_eq!(
+                tables.raw_colormap_row(0, ShadeRow::Smooth(level)).unwrap(),
+                &primary[exact * 256..exact * 256 + 256]
+            );
         }
-        pal.palettes[0][0] = base;
-        let mut pain = [0u32; 256];
-        for i in 0..256usize {
-            let r = (base[i] >> 16) & 0xFF;
-            let g = (base[i] >> 8) & 0xFF;
-            let b = base[i] & 0xFF;
-            pain[i] = (r << 16) | ((g / 2) << 8) | (b / 4);
-        }
-        pal.palettes[0][1] = pain;
-        let tables = ColorTables::build(&pal, &[], 0);
 
-        let pixel = 0x00C8_6432;
-        let mut expected_tinted = [0u32; 1];
-        assert!(tables.apply_flash(1, &[pixel], &mut expected_tinted));
-        let tinted_pixel = expected_tinted[0];
-        assert_ne!(tinted_pixel, pixel);
-
-        for (w, h) in [(1920usize, 1080usize), (1280, 1024)] {
-            let layout = FrameLayout::new(w, h);
-            let src = vec![pixel; w * h];
-            let mut full = vec![0u32; w * h];
-            let mut content_only = vec![0u32; w * h];
-            let mut automap = vec![0u32; w * h];
-            assert!(tables.apply_flash(1, &src, &mut full));
-            assert!(tables.apply_flash_content_only(1, &src, &mut content_only, layout));
-            assert!(tables.apply_flash_automap(1, &src, &mut automap, layout));
-
-            for y in 0..h {
-                for x in 0..w {
-                    let in_content = x >= layout.content.x
-                        && x < layout.content.right()
-                        && y >= layout.content.y
-                        && y < layout.content.bottom();
-                    assert_eq!(
-                        full[y * w + x],
-                        tinted_pixel,
-                        "gameplay flash must tint full frame ({x},{y}) at {w}x{h}"
-                    );
-                    let expected = if in_content { tinted_pixel } else { pixel };
-                    assert_eq!(
-                        content_only[y * w + x],
-                        expected,
-                        "content-only flash ({x},{y}) at {w}x{h}"
-                    );
-                    // Automap tints the full width of the content-height band
-                    // (including side wings); only tall-target letterbox rows
-                    // stay at the base palette.
-                    let in_automap_band =
-                        y >= layout.content.y && y < layout.content.bottom();
-                    let expected_automap = if in_automap_band {
-                        tinted_pixel
-                    } else {
-                        pixel
-                    };
-                    assert_eq!(
-                        automap[y * w + x],
-                        expected_automap,
-                        "automap flash ({x},{y}) at {w}x{h}"
-                    );
-                }
+        assert!(tables.select_palette(&pal, 4));
+        for level in levels {
+            let exact = ((level as usize) * 31 + 127) / 255;
+            let t = level as f64 * 31.0 / 255.0;
+            let r0 = t.floor() as usize;
+            let r1 = (r0 + 1).min(31);
+            let w = (((t - r0 as f64) * 256.0).round() as u32).min(256);
+            let smooth = tables.row_for_colormap(0, ShadeRow::Smooth(level));
+            assert_eq!(smooth, &tables.smooth_rows[level as usize]);
+            let extra_r0 = tables.row_for_colormap(1, ShadeRow::Fixed(r0 as u8));
+            let extra_r1 = tables.row_for_colormap(1, ShadeRow::Fixed(r1 as u8));
+            let extra_smooth = tables.row_for_colormap(1, ShadeRow::Smooth(level));
+            for c in 0..256 {
+                assert_eq!(
+                    smooth[c],
+                    lerp_rgb_u32(tables.source_rows[r0][c], tables.source_rows[r1][c], w)
+                );
+                assert_eq!(
+                    tables.index_row_for_colormap(0, ShadeRow::Smooth(level))[c],
+                    tables.palette_index_fast(smooth[c])
+                );
+                assert_eq!(extra_smooth[c], lerp_rgb_u32(extra_r0[c], extra_r1[c], w));
             }
-
-            // Palette 0 leaves the scratch buffer untouched and reports no work.
-            let mut untouched = vec![0x0012_3456u32; w * h];
-            assert!(!tables.apply_flash_content_only(0, &src, &mut untouched, layout));
-            assert!(!tables.apply_flash_automap(0, &src, &mut untouched, layout));
-            assert!(untouched.iter().all(|&p| p == 0x0012_3456));
+            assert_eq!(
+                tables.raw_colormap_row(0, ShadeRow::Smooth(level)).unwrap(),
+                &primary[exact * 256..exact * 256 + 256]
+            );
         }
+        assert_eq!(
+            tables.row_for_colormap(0, ShadeRow::Fixed(3)),
+            &tables.source_rows[3]
+        );
+        assert_eq!(
+            tables.row_for_colormap(0, ShadeRow::Invulnerable),
+            &tables.invuln_row
+        );
+
+        assert!(tables.select_palette(&pal, 0));
+        assert_eq!(
+            tables.row_for_colormap(0, ShadeRow::Smooth(127)),
+            &tables.smooth_rows[127]
+        );
     }
 
     #[test]
-    fn flash_luts_match_affine_tint_for_every_channel_and_gamma() {
-        let mut playpal = vec![0u8; NUM_PALETTES * 768];
-        for p in 0..NUM_PALETTES {
-            for i in 0..256usize {
-                let ofs = p * 768 + i * 3;
-                // Distinct palette entries per flash palette so several tints
-                // are non-identity and all channels exercise clamping/wrap.
-                playpal[ofs] = ((i * 37 + p * 23 + p * p * 7) % 256) as u8;
-                playpal[ofs + 1] = ((i * 13 + 255 - p * 31) % 256) as u8;
-                playpal[ofs + 2] = ((i * 91 + p * 53 + 17) % 256) as u8;
-            }
-        }
+    fn palette_selection_rebuilds_boom_custom_colormaps() {
+        let playpal = test_playpal(|i| [i as u8, 255 - i as u8, (i * 3 % 256) as u8]);
         let pal = Palette::from_playpal(&playpal);
-        let mut samples = Vec::with_capacity(256 * 4);
-        for v in 0..256u32 {
-            samples.push(v << 16);
-            samples.push(v << 8);
-            samples.push(v);
-        }
-        for i in 0..256u32 {
-            samples.push(
-                (i << 16)
-                    | (((i * 37 + 11) % 256) << 8)
-                    | ((i * 91 + 7) % 256),
+        let primary: Vec<u8> = (0..34 * 256).map(|i| ((i * 5 + 1) % 256) as u8).collect();
+        let extra: Vec<u8> = (0..34 * 256).map(|i| ((i * 11 + 7) % 256) as u8).collect();
+        let mut tables =
+            ColorTables::build_with_extra_colormaps(&pal, &primary, std::slice::from_ref(&extra), 2);
+        assert!(tables.select_palette(&pal, 5));
+        let active = &pal.palettes[2][5];
+        for row in 0..32usize {
+            for c in 0..256 {
+                let shaded = extra[row * 256 + c] as usize;
+                assert_eq!(
+                    tables.row_for_colormap(1, ShadeRow::Fixed(row as u8))[c],
+                    active[shaded]
+                );
+                assert_eq!(
+                    tables.index_row_for_colormap(1, ShadeRow::Fixed(row as u8))[c],
+                    shaded as u8
+                );
+            }
+            assert_eq!(
+                tables.raw_colormap_row(1, ShadeRow::Fixed(row as u8)).unwrap(),
+                &extra[row * 256..row * 256 + 256]
             );
         }
-        for gamma in 0..NUM_GAMMA_LEVELS {
-            let tables = ColorTables::build(&pal, &[], gamma);
-            for pal_idx in 1..NUM_PALETTES {
-                let tint = tables.flash_tints[pal_idx];
-                let mut out = vec![0xA5A5_A5A5u32; samples.len()];
-                let applied = tables.apply_flash(pal_idx, &samples, &mut out);
-                assert_eq!(applied, !tint.is_identity(), "palette {pal_idx} gamma {gamma}");
-                if applied {
-                    for (i, &src_px) in samples.iter().enumerate() {
-                        assert_eq!(
-                            out[i],
-                            tint.apply(src_px),
-                            "palette {pal_idx} gamma {gamma} sample {i} px {src_px:#08x}"
-                        );
-                    }
-                } else {
-                    assert!(out.iter().all(|&p| p == 0xA5A5_A5A5));
-                }
-            }
-        }
-        // Gamma rebuild must replace the cached flash LUTs as well as tints.
-        let mut tables = ColorTables::build(&pal, &[], 0);
-        assert!(tables.sync_gamma(&pal, &[], 2));
-        for pal_idx in 1..NUM_PALETTES {
-            let tint = tables.flash_tints[pal_idx];
-            let mut out = vec![0u32; samples.len()];
-            let applied = tables.apply_flash(pal_idx, &samples, &mut out);
-            assert_eq!(applied, !tint.is_identity());
-            if applied {
-                for (i, &src_px) in samples.iter().enumerate() {
-                    assert_eq!(out[i], tint.apply(src_px));
-                }
-            }
-        }
+        // Missing custom colormap index falls back to the primary tables.
+        assert_eq!(
+            tables.row_for_colormap(9, ShadeRow::Fixed(3)),
+            tables.row(ShadeRow::Fixed(3))
+        );
     }
 
     #[test]

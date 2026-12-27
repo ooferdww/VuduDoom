@@ -29,6 +29,13 @@ struct SightTrace {
     bbox: [Fixed; 4],
 }
 
+/// Synthetic "null sector" heights used by the Vanilla missed-backside
+/// overrun emulation. Values are the little-endian 32-bit words read from the
+/// emulated DOS memory dump (`dos622`): offset 0 = floorheight, offset 4 =
+/// ceilingheight, interpreted as `fixed_t`.
+const NULL_SECTOR_FLOOR_HEIGHT: Fixed = Fixed(0x0019_9257);
+const NULL_SECTOR_CEILING_HEIGHT: Fixed = Fixed(0x0070_06F4);
+
 /// Vanilla `P_DivlineSide` (`doom_og/p_sight.c:54-99`).
 /// Returns side 0 (front), 1 (back), or 2 (on).
 ///
@@ -81,6 +88,24 @@ pub fn intercept_vector2(v2: &DivLine, v1: &DivLine) -> Fixed {
     let num = Fixed(v1.x.0.wrapping_sub(v2.x.0) >> 8).mul(v1.dy)
         + Fixed(v2.y.0.wrapping_sub(v1.y.0) >> 8).mul(v1.dx);
     num.div(den)
+}
+
+/// Resolve the back-sector heights used by a two-sided sight trace. A missing
+/// back side uses the synthetic null sector only when Vanilla missed-backside
+/// overrun emulation is active and Boom compatibility is not.
+fn sight_back_sector_heights(
+    back_sector: Option<usize>,
+    compat: CompatFlags,
+    missedbackside_emulate: bool,
+    sector_heights: impl Fn(usize) -> Option<(Fixed, Fixed)>,
+) -> Option<(Fixed, Fixed)> {
+    match back_sector {
+        Some(idx) => sector_heights(idx),
+        None if !compat.contains(CompatFlags::BOOM_BASE) && missedbackside_emulate => {
+            Some((NULL_SECTOR_FLOOR_HEIGHT, NULL_SECTOR_CEILING_HEIGHT))
+        }
+        None => None,
+    }
 }
 
 /// Vanilla `P_CrossSubsector` (`doom_og/p_sight.c:135-248`).
@@ -141,30 +166,39 @@ fn cross_subsector(level: &mut Level, num: usize, trace: &mut SightTrace) -> boo
             return false;
         }
 
-        let Some(back_idx) = seg.back_sector else {
+        // Missed back side on two-sided lines: with the Vanilla overrun
+        // emulation active, sight checks use the synthetic null sector.
+        let Some((back_floor, back_ceiling)) = sight_back_sector_heights(
+            seg.back_sector,
+            level.compat,
+            level.overrun_missedbackside_emulate,
+            |idx| {
+                level
+                    .sectors
+                    .get(idx)
+                    .map(|back| (back.floor_height, back.ceiling_height))
+            },
+        ) else {
             return false;
         };
-        let (Some(front), Some(back)) = (
-            level.sectors.get(seg.front_sector),
-            level.sectors.get(back_idx),
-        ) else {
+        let Some(front) = level.sectors.get(seg.front_sector) else {
             return false;
         };
 
         // No wall to block sight with?
-        if front.floor_height == back.floor_height && front.ceiling_height == back.ceiling_height {
+        if front.floor_height == back_floor && front.ceiling_height == back_ceiling {
             continue;
         }
 
-        let opentop = if front.ceiling_height < back.ceiling_height {
+        let opentop = if front.ceiling_height < back_ceiling {
             front.ceiling_height
         } else {
-            back.ceiling_height
+            back_ceiling
         };
-        let openbottom = if front.floor_height > back.floor_height {
+        let openbottom = if front.floor_height > back_floor {
             front.floor_height
         } else {
-            back.floor_height
+            back_floor
         };
 
         // Quick test for totally closed doors.
@@ -174,14 +208,14 @@ fn cross_subsector(level: &mut Level, num: usize, trace: &mut SightTrace) -> boo
 
         let frac = intercept_vector2(&trace.strace, &divl);
 
-        if front.floor_height != back.floor_height {
+        if front.floor_height != back_floor {
             let slope = (openbottom - trace.sightzstart).div(frac);
             if slope > trace.bottomslope {
                 trace.bottomslope = slope;
             }
         }
 
-        if front.ceiling_height != back.ceiling_height {
+        if front.ceiling_height != back_ceiling {
             let slope = (opentop - trace.sightzstart).div(frac);
             if slope < trace.topslope {
                 trace.topslope = slope;
@@ -198,11 +232,11 @@ fn cross_subsector(level: &mut Level, num: usize, trace: &mut SightTrace) -> boo
 
 /// Vanilla `P_CrossBSPNode` (`doom_og/p_sight.c:257-290`).
 fn cross_bsp_node(level: &mut Level, bspnum: i32, trace: &mut SightTrace) -> bool {
-    if (bspnum & (NF_SUBSECTOR as i32)) != 0 {
+    if (bspnum & NF_SUBSECTOR) != 0 {
         if bspnum == -1 {
             return cross_subsector(level, 0, trace);
         }
-        return cross_subsector(level, (bspnum & !(NF_SUBSECTOR as i32)) as usize, trace);
+        return cross_subsector(level, (bspnum & !NF_SUBSECTOR) as usize, trace);
     }
 
     let Some(bsp) = level.nodes.get(bspnum as usize).copied() else {
@@ -223,7 +257,7 @@ fn cross_bsp_node(level: &mut Level, bspnum: i32, trace: &mut SightTrace) -> boo
     }
 
     // Cross the starting side.
-    if !cross_bsp_node(level, bsp.children[side as usize] as i32, trace) {
+    if !cross_bsp_node(level, bsp.children[side as usize], trace) {
         return false;
     }
 
@@ -234,7 +268,7 @@ fn cross_bsp_node(level: &mut Level, bspnum: i32, trace: &mut SightTrace) -> boo
     }
 
     // Cross the ending side.
-    cross_bsp_node(level, bsp.children[(side ^ 1) as usize] as i32, trace)
+    cross_bsp_node(level, bsp.children[(side ^ 1) as usize], trace)
 }
 
 /// Boom `P_CheckSight` (`P_SIGHT.C:233-246`) heightsec blocking check.
@@ -500,5 +534,40 @@ mod tests {
             None,
             None
         ));
+    }
+
+    #[test]
+    fn missed_backside_sight_uses_null_sector_only_for_vanilla_overrun() {
+        let real = |_idx: usize| Some((Fixed::from_int(1), Fixed::from_int(2)));
+        assert_eq!(
+            sight_back_sector_heights(
+                None,
+                CompatFlags::EMPTY,
+                true,
+                real
+            ),
+            Some((NULL_SECTOR_FLOOR_HEIGHT, NULL_SECTOR_CEILING_HEIGHT))
+        );
+        assert_eq!(
+            sight_back_sector_heights(None, CompatFlags::EMPTY, false, real),
+            None
+        );
+        assert_eq!(
+            sight_back_sector_heights(None, CompatFlags::BOOM_BASE, true, real),
+            None
+        );
+        assert_eq!(
+            sight_back_sector_heights(Some(3), CompatFlags::EMPTY, true, real),
+            Some((Fixed::from_int(1), Fixed::from_int(2)))
+        );
+        assert_eq!(
+            sight_back_sector_heights(
+                Some(3),
+                CompatFlags::EMPTY,
+                true,
+                |_| None
+            ),
+            None
+        );
     }
 }

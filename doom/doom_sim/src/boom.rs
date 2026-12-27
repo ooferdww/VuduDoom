@@ -15,6 +15,7 @@ use crate::level::{Level, ThinkerRef};
 use crate::player::{MessageKey, PlayerBody};
 use crate::rng::DoomRng;
 use crate::sound::SfxId;
+use doom_wad::map::NO_INDEX;
 use crate::specials::{
     CeilingThinker, CeilingType, FloorThinker, FloorType, PlatStatus, PlatThinker, PlatType,
     CEILSPEED, FLOORSPEED, PLATSPEED, PLATWAIT,
@@ -41,6 +42,8 @@ pub const BOOM_DEMO_HEADER_SIZE: usize = 1
     + BOOM_MIN_MAXPLAYERS;
 /// `G_RecordDemo` enforces a minimum `-maxdemo` buffer of `0x20000` bytes.
 pub const BOOM_MIN_MAX_DEMO_SIZE: usize = 0x20000;
+/// Boom grows the demo buffer by 128 KiB whenever it nears capacity.
+pub const BOOM_DEMO_GROW_SIZE: usize = 128 * 1024;
 /// Default game seed before Boom's local wall-clock shuffle.
 pub const BOOM_DEFAULT_RNGSEED: u32 = 1993;
 
@@ -771,6 +774,10 @@ pub fn boom_touch_set_mobj(level: &mut crate::level::Level, thing_idx: usize) {
     if thing_idx >= level.things.len() {
         return;
     }
+    // Boom 2.02 `P_CreateSecNodeList` writes the global `tmthing` and never
+    // restores it, so a spawn inside `PIT_CheckThing` (e.g. a dropped item)
+    // leaves `tmthing` pointing at the new thing when the caller resumes.
+    level.tmthing = Some(thing_idx);
     let (x, y, radius, subsector) = {
         let t = &level.things[thing_idx];
         (t.x, t.y, t.radius, t.subsector)
@@ -835,17 +842,23 @@ pub fn friction_from_line(dx: Fixed, dy: Fixed) -> (Fixed, i32) {
 
 /// Boom `P_SpawnSpecials` post-thinker line scan (`P_SPEC.C:2494-2522`):
 /// property-transfer lines assign `heightsec` (242), `floorlightsec` (213),
-/// and `ceilinglightsec` (261) from the first sidedef's sector to all tagged
+/// `ceilinglightsec` (261), and sky-transfer line (271/272) to all tagged
 /// sectors. No thinkers are created.
 pub fn spawn_boom_property_lines(level: &mut crate::level::Level) {
     let num_lines = level.lines.len();
     for line_idx in 0..num_lines {
         let ld = level.lines[line_idx];
+        if ld.special == 271 || ld.special == 272 {
+            for s in level.find_sectors_by_tag(ld.tag) {
+                level.sectors[s].sky_line = Some(line_idx);
+            }
+            continue;
+        }
         let target = match ld.special {
             242 | 213 | 261 => ld.special,
             _ => continue,
         };
-        if ld.sidenum[0] < 0 {
+        if ld.sidenum[0] == NO_INDEX {
             continue;
         }
         let Some(sec) = level
@@ -2147,9 +2160,13 @@ pub fn ev_do_gen_crusher(level: &mut Level, line_idx: usize) -> bool {
     rtn
 }
 
-fn spawn_gen_door(level: &mut Level, line_idx: usize, sec_idx: usize) {
-    let line = level.lines[line_idx];
-    let value = (line.special as u16).wrapping_sub(GEN_DOOR_BASE);
+fn spawn_gen_door(
+    level: &mut Level,
+    special: i16,
+    sec_idx: usize,
+    line_idx: Option<usize>,
+) {
+    let value = (special as u16).wrapping_sub(GEN_DOOR_BASE);
     let delay = (value & DOOR_DELAY) >> 8;
     let kind = (value & DOOR_KIND) >> 5;
     let sped = (value & DOOR_SPEED) >> 3;
@@ -2232,7 +2249,7 @@ fn spawn_gen_door(level: &mut Level, line_idx: usize, sec_idx: usize) {
         top_wait,
         top_countdown: 0,
         active: true,
-        line: Some(line_idx),
+        line: line_idx,
     });
     level.thinker_order.push(ThinkerRef::Door(idx));
     if sfx != SfxId::None {
@@ -2241,34 +2258,47 @@ fn spawn_gen_door(level: &mut Level, line_idx: usize, sec_idx: usize) {
     }
 }
 
-/// Boom `EV_DoGenDoor` (`P_GENLIN.C:1067-1185`).
-pub fn ev_do_gen_door(level: &mut Level, line_idx: usize) -> bool {
-    let line = level.lines[line_idx];
-    let value = (line.special as u16).wrapping_sub(GEN_DOOR_BASE);
+/// Boom `EV_DoGenDoor` with an explicit special/tag (also used by
+/// UMAPINFO `bossaction`). `line_idx` is only the source line for door
+/// lighting metadata.
+pub fn ev_do_gen_door_special(
+    level: &mut Level,
+    special: i16,
+    tag: i16,
+    line_idx: Option<usize>,
+) -> bool {
+    let value = (special as u16).wrapping_sub(GEN_DOOR_BASE);
     let trig = value & TRIGGER_TYPE;
     let manual = trig == TRIG_PUSH_ONCE || trig == TRIG_PUSH_MANY;
     let mut rtn = false;
 
     if manual {
-        let Some(sec) = line.back_sector else {
+        let Some(sec) = line_idx.and_then(|i| level.lines.get(i)).and_then(|l| l.back_sector)
+        else {
             return false;
         };
         if sector_active(level, SectorClass::Ceiling, sec) {
             return false;
         }
-        spawn_gen_door(level, line_idx, sec);
+        spawn_gen_door(level, special, sec, line_idx);
         return true;
     }
 
-    let matching = level.find_sectors_by_tag(line.tag);
+    let matching = level.find_sectors_by_tag(tag);
     for sec in matching {
         if sector_active(level, SectorClass::Ceiling, sec) {
             continue;
         }
         rtn = true;
-        spawn_gen_door(level, line_idx, sec);
+        spawn_gen_door(level, special, sec, line_idx);
     }
     rtn
+}
+
+/// Boom `EV_DoGenDoor` (`P_GENLIN.C:1067-1185`).
+pub fn ev_do_gen_door(level: &mut Level, line_idx: usize) -> bool {
+    let line = level.lines[line_idx];
+    ev_do_gen_door_special(level, line.special, line.tag, Some(line_idx))
 }
 
 fn spawn_gen_locked_door(level: &mut Level, line_idx: usize, sec_idx: usize) {
@@ -2963,7 +2993,7 @@ fn add_wall_scroller(
     let Some(ld) = level.lines.get(line_idx).copied() else {
         return;
     };
-    if ld.sidenum[0] < 0 {
+    if ld.sidenum[0] == NO_INDEX {
         return;
     }
     let mut x = ld.dx.0.wrapping_abs();
@@ -2999,7 +3029,7 @@ pub fn spawn_boom_scrollers(level: &mut crate::level::Level) {
         let mut special = ld.special as i32;
         let mut control = None;
         let mut accel = false;
-        let front_sector = if ld.sidenum[0] >= 0 {
+        let front_sector = if ld.sidenum[0] != NO_INDEX {
             level
                 .sides
                 .get(ld.sidenum[0] as usize)
@@ -3076,7 +3106,7 @@ pub fn spawn_boom_scrollers(level: &mut crate::level::Level) {
                 }
             }
             255 => {
-                if ld.sidenum[0] >= 0 {
+                if ld.sidenum[0] != NO_INDEX {
                     let si = ld.sidenum[0] as usize;
                     if let Some(side) = level.sides.get(si).copied() {
                         add_scroller(
@@ -3092,7 +3122,7 @@ pub fn spawn_boom_scrollers(level: &mut crate::level::Level) {
                 }
             }
             48 => {
-                if ld.sidenum[0] >= 0 {
+                if ld.sidenum[0] != NO_INDEX {
                     add_scroller(
                         level,
                         ScrollType::Side,
@@ -3105,7 +3135,7 @@ pub fn spawn_boom_scrollers(level: &mut crate::level::Level) {
                 }
             }
             85 => {
-                if ld.sidenum[0] >= 0 {
+                if ld.sidenum[0] != NO_INDEX {
                     add_scroller(
                         level,
                         ScrollType::Side,
@@ -3113,6 +3143,53 @@ pub fn spawn_boom_scrollers(level: &mut crate::level::Level) {
                         Fixed::ZERO,
                         None,
                         ld.sidenum[0] as usize,
+                        accel,
+                    );
+                }
+            }
+            // Tag-controlled side scrollers: speed comes from the control
+            // line's front sidedef offsets divided by 8; 1025/1026 track the
+            // front sector's height and 1026 accelerates.
+            1024 | 1025 | 1026 => {
+                if ld.tag == 0 {
+                    continue;
+                }
+                let Some(front_si) = (ld.sidenum[0] != NO_INDEX)
+                    .then_some(ld.sidenum[0] as usize)
+                else {
+                    continue;
+                };
+                let Some(front_side) = level.sides.get(front_si).copied() else {
+                    continue;
+                };
+                let control = if special > 1024 {
+                    Some(front_side.sector)
+                } else {
+                    None
+                };
+                let accel = special == 1026;
+                let dx = Fixed(front_side.texture_offset.0.wrapping_neg() / 8);
+                let dy = Fixed(front_side.row_offset.0 / 8);
+                let targets = level.find_lines_by_tag(ld.tag);
+                for target in targets {
+                    if target == i {
+                        continue;
+                    }
+                    let Some(target_side) = level
+                        .lines
+                        .get(target)
+                        .map(|l| l.sidenum[0])
+                        .filter(|&side| side != NO_INDEX)
+                    else {
+                        continue;
+                    };
+                    add_scroller(
+                        level,
+                        ScrollType::Side,
+                        dx,
+                        dy,
+                        control,
+                        target_side as usize,
                         accel,
                     );
                 }
@@ -3896,8 +3973,7 @@ impl BoomDemoRecorder {
             return false;
         }
         if self.buffer.len() > self.max_size.saturating_sub(16) {
-            self.finish();
-            return false;
+            self.max_size = self.max_size.saturating_add(BOOM_DEMO_GROW_SIZE);
         }
         let bytes = encode_short_tic(cmd);
         self.buffer.extend_from_slice(&bytes);
@@ -4596,7 +4672,7 @@ mod tests {
         data.extend_from_slice(&[50, (-24i8) as u8, 0xfe, 0x05]);
         data.push(DEMOMARKER);
         // Minimal DSDA-style footer with a PWAD directory containing CMDLINE.
-        let cmdline = b"-set overrun_spechit_emulate=0";
+        let cmdline = b"-set overrun_spechit_emulate=0 -set overrun_missedbackside_emulate=1";
         let mut footer = Vec::new();
         let pwad_ofs = 0usize;
         footer.extend_from_slice(b"PWAD");
@@ -4622,6 +4698,8 @@ mod tests {
         assert!(!demo.overrun.spechit_emulate);
         assert!(demo.overrun.reject_emulate);
         assert!(demo.overrun.intercept_emulate);
+        assert!(demo.overrun.missedbackside_emulate);
+        assert!(!DemoOverrunConfig::default().missedbackside_emulate);
     }
 
     #[test]
@@ -4670,17 +4748,24 @@ mod tests {
     }
 
     #[test]
-    fn recorder_full_buffer_finishes_without_committing_tic() {
+    fn recorder_grows_buffer_instead_of_stopping_at_capacity() {
         let header = BoomDemoHeader::default();
-        let mut recorder =
-            BoomDemoRecorder::new(header, BOOM_DEMO_HEADER_SIZE + 1).unwrap();
+        let mut recorder = BoomDemoRecorder::new(header, BOOM_MIN_MAX_DEMO_SIZE).unwrap();
         let mut cmd = TicCmd::default();
-        assert!(!recorder.write_tic(&mut cmd));
-        assert!(recorder.is_finished());
-        let bytes = recorder.finish();
-        assert_eq!(bytes.len(), BOOM_DEMO_HEADER_SIZE + 1);
+        for _ in 0..33_000 {
+            assert!(recorder.write_tic(&mut cmd));
+        }
+        assert!(!recorder.is_finished());
+        assert_eq!(recorder.tics_written(), 33_000);
+        assert_eq!(
+            recorder.len(),
+            BOOM_DEMO_HEADER_SIZE + 33_000 * 4
+        );
+        assert!(recorder.max_size > BOOM_MIN_MAX_DEMO_SIZE);
+        let bytes = recorder.finish().to_vec();
         assert_eq!(*bytes.last().unwrap(), DEMOMARKER);
-        assert_eq!(recorder.tics_written(), 0);
+        let parsed = BoomDemo::parse(&bytes).unwrap();
+        assert_eq!(parsed.tics.len(), 33_000);
     }
 
     #[test]
@@ -4925,6 +5010,114 @@ mod tests {
         assert!(!boom_thing_blocks(MF_SOLID, 0)); // non-solid thing
         assert!(!boom_thing_blocks(MF_SOLID, MF_SOLID | MF_NOCLIP));
         assert!(!boom_thing_blocks(MF_SOLID | MF_NOCLIP, MF_SOLID));
+    }
+
+    #[test]
+    fn sky_transfer_property_lines_gate_to_cl9_and_leave_rng_untouched() {
+        use crate::compat::{
+            CompatFlags, BOOM_LEVEL_BASE, DOOM2_BASE, FINAL_DOOM_BASE, ULTIMATE_DOOM_BASE,
+        };
+        use crate::player::NetGameConfig;
+        use doom_wad::map::{
+            MapLinedef, MapLumps, MapSector, MapSidedef, MapSubsector, MapVertex, NO_INDEX,
+        };
+
+        let mut raw = Vec::new();
+        for value in [2i16, -3, 2, 1, 6, -1, 0, 5, -1] {
+            raw.extend_from_slice(&value.to_le_bytes());
+        }
+        let sector = |tag| MapSector {
+            floor_height: 0,
+            ceiling_height: 128,
+            floor_pic: *b"FLOOR4_8",
+            ceiling_pic: *b"F_SKY1\0\0",
+            light_level: 160,
+            special: 0,
+            tag,
+        };
+        let side = |sector, top_tex| MapSidedef {
+            texture_offset: 4,
+            row_offset: 5,
+            top_texture: top_tex,
+            bottom_texture: [0; 8],
+            mid_texture: [0; 8],
+            sector,
+        };
+        let line = |special, tag, side_idx| MapLinedef {
+            v1: 0,
+            v2: 1,
+            flags: 0,
+            special,
+            tag,
+            sidenum: [side_idx, NO_INDEX],
+        };
+        let lumps = MapLumps {
+            things: vec![],
+            linedefs: vec![
+                line(272, 7, 0),
+                line(272, 0, 1),
+                line(242, 9, 1),
+                line(271, 7, 1),
+            ],
+            sidedefs: vec![
+                side(0, *b"SKYTRN1\0"),
+                side(1, *b"SKYTRN2\0"),
+            ],
+            vertexes: vec![MapVertex::from_map_units(0, 0), MapVertex::from_map_units(64, 0)],
+            blockmap_vertexes: vec![],
+            segs: vec![],
+            subsectors: vec![MapSubsector { num_segs: 0, first_seg: 0 }],
+            nodes: vec![],
+            sectors: vec![sector(0), sector(7), sector(7), sector(9)],
+            reject: vec![],
+            blockmap: raw,
+        };
+        let build = |compat| {
+            let mut rng = DoomRng::new();
+            Level::from_map_lumps_with_netgame_tables_boom(
+                &lumps,
+                1,
+                false,
+                NetGameConfig::default(),
+                compat,
+                GameTables::vanilla(),
+                BoomState::new(BoomOptions::default()),
+                &mut rng,
+            )
+            .expect("minimal boom level")
+        };
+
+        for compat in [
+            DOOM2_BASE,
+            ULTIMATE_DOOM_BASE,
+            FINAL_DOOM_BASE,
+            BOOM_LEVEL_BASE.difference(CompatFlags::BOOM_LOADING),
+        ] {
+            let level = build(compat);
+            assert!(level.sectors.iter().all(|s| s.sky_line.is_none()));
+            assert!(level.sectors.iter().all(|s| s.heightsec.is_none()));
+        }
+
+        let mut level = build(BOOM_LEVEL_BASE);
+        assert_eq!(level.sectors[0].sky_line, Some(1));
+        assert_eq!(level.sectors[1].sky_line, Some(3));
+        assert_eq!(level.sectors[2].sky_line, Some(3));
+        assert_eq!(level.sectors[3].sky_line, None);
+        assert_eq!(level.sectors[3].heightsec, Some(1));
+
+        for sec in &mut level.sectors {
+            sec.sky_line = None;
+        }
+        let rng_before = level.boom.rng.clone();
+        let thinkers_before = level.thinker_order.clone();
+        spawn_boom_property_lines(&mut level);
+        assert_eq!(level.boom.rng, rng_before);
+        assert_eq!(level.thinker_order, thinkers_before);
+        assert_eq!(level.sectors[0].sky_line, Some(1));
+        assert_eq!(level.sectors[1].sky_line, Some(3));
+        assert_eq!(level.sectors[2].sky_line, Some(3));
+        assert_eq!(level.sectors[3].sky_line, None);
+        assert_eq!(level.sectors[3].heightsec, Some(1));
     }
 
     #[test]

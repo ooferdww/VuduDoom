@@ -384,6 +384,7 @@ pub fn load_slot_with_tables(
         raw_fast,
         raw_respawn,
         false,
+        false,
     )
 }
 
@@ -403,6 +404,7 @@ pub fn load_slot_with_tables_fast(
     raw_fast: bool,
     raw_respawn: bool,
     current_fast: bool,
+    force_blockmap_rebuild: bool,
 ) -> Result<LoadedGame, LoadFailure> {
     let Some(path) = DoomConfig::save_slot_path(slot) else {
         return Err(LoadFailure::visible(format!(
@@ -421,6 +423,7 @@ pub fn load_slot_with_tables_fast(
         raw_fast,
         raw_respawn,
         current_fast,
+        force_blockmap_rebuild,
     )
 }
 
@@ -474,6 +477,7 @@ fn load_slot_from_path_with_tables(
         raw_fast,
         raw_respawn,
         false,
+        false,
     )
 }
 
@@ -489,6 +493,7 @@ fn load_slot_from_path_with_tables_fast(
     raw_fast: bool,
     raw_respawn: bool,
     current_fast: bool,
+    force_blockmap_rebuild: bool,
 ) -> Result<LoadedGame, LoadFailure> {
     let data = read_bounded(path, slot)?;
 
@@ -504,12 +509,13 @@ fn load_slot_from_path_with_tables_fast(
     }
 
     let map_name = crate::format_map_name(mode, header.episode, header.map);
-    let lumps = MapLumps::load(stack, &map_name).ok_or_else(|| {
-        LoadFailure::visible(format!(
-            "Save slot {} references map {} which is not present in the loaded WAD stack",
-            slot, map_name
-        ))
-    })?;
+    let lumps = MapLumps::load_with_options_ex(stack, &map_name, true, force_blockmap_rebuild)
+        .ok_or_else(|| {
+            LoadFailure::visible(format!(
+                "Save slot {} references map {} which is not present in the loaded WAD stack",
+                slot, map_name
+            ))
+        })?;
 
     // Fresh staging RNG/base map: live RNG is never passed or consumed.
     // For cl9, `game_tables` reflects Boom's persistent `G_SetFastParms`

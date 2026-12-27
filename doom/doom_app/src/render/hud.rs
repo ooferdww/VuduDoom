@@ -853,7 +853,7 @@ mod tests {
     }
 
     #[test]
-    fn fps_overlay_is_drawn_before_flash_tinting() {
+    fn fps_overlay_resolves_through_selected_palette() {
         use crate::render::{ColorTables, Palette, NUM_PALETTES};
 
         let mut pal = Palette::from_playpal(&vec![0u8; NUM_PALETTES * 768]);
@@ -873,85 +873,45 @@ mod tests {
             pain[i] = (r << 16) | ((g / 2) << 8) | (b / 4);
         }
         pal.palettes[0][1] = pain;
-        let tables = ColorTables::build(&pal, &[], 0);
+        let mut tables = ColorTables::build(&pal, &[], 0);
 
         let hud = test_overlay_hud();
         let (w, h) = (1920usize, 1080usize);
-        let layout = FrameLayout::new(w, h);
         let sentinel = 0x00CAFEB0;
+        let base_expected = shade_recolor_pixel(
+            base[FPS_OVERLAY_COLOR_NORMAL as usize],
+            base[7],
+        );
+        let pain_expected = shade_recolor_pixel(
+            pain[FPS_OVERLAY_COLOR_NORMAL as usize],
+            pain[7],
+        );
+        assert_ne!(base_expected, pain_expected);
+
         let mut fb = Framebuffer::new(w, h);
         fb.clear_u32(sentinel);
         hud.draw_fps_overlay(&mut fb, &tables.pal_u32, Some(120));
-        let overlay: Vec<(usize, u32)> = fb
-            .pixels
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|&(_, px)| px != sentinel)
-            .collect();
-        assert!(!overlay.is_empty());
-
-        let tint = &tables.flash_tints[1];
-        assert!(!tint.is_identity());
-        let mut full = vec![0u32; w * h];
-        assert!(tables.apply_flash(1, &fb.pixels, &mut full));
-        for &(idx, base_px) in &overlay {
-            assert_eq!(
-                full[idx],
-                tint.apply(base_px),
-                "gameplay full-frame flash must tint the overlay"
-            );
-        }
-        let mut content = vec![0u32; w * h];
-        assert!(tables.apply_flash_content_only(1, &fb.pixels, &mut content, layout));
-        let mut outside_content = 0usize;
-        for &(idx, base_px) in &overlay {
-            let x = idx % w;
-            let y = idx / w;
-            let in_content = x >= layout.content.x
-                && x < layout.content.right()
-                && y >= layout.content.y
-                && y < layout.content.bottom();
-            if in_content {
-                assert_eq!(
-                    content[idx],
-                    tint.apply(base_px),
-                    "automap content-only flash tints overlay pixels inside content"
-                );
-            } else {
-                outside_content += 1;
-                assert_eq!(
-                    content[idx], base_px,
-                    "overlay pixels in widescreen side area stay untinted like bars"
-                );
+        let mut overlay = 0usize;
+        for &px in &fb.pixels {
+            if px != sentinel {
+                overlay += 1;
+                assert_eq!(px, base_expected);
             }
         }
-        assert!(
-            outside_content > 0,
-            "16:9 top-right overlay extends beyond the centered 4:3 content"
-        );
-        assert_eq!(content[0], sentinel, "bars stay untinted in content-only flash");
+        assert!(overlay > 0);
 
-        // On a 4:3 target the whole overlay is inside content and is tinted by
-        // the content-only flash.
-        let mut fb4 = Framebuffer::new(640, 480);
-        fb4.clear_u32(sentinel);
-        hud.draw_fps_overlay(&mut fb4, &tables.pal_u32, Some(120));
-        let mut content4 = vec![0u32; 640 * 480];
-        assert!(tables.apply_flash_content_only(1, &fb4.pixels, &mut content4, FrameLayout::new(640, 480)));
-        for (idx, &base_px) in fb4.pixels.iter().enumerate() {
-            if base_px != sentinel {
-                assert_eq!(content4[idx], tint.apply(base_px));
+        assert!(tables.select_palette(&pal, 1));
+        let mut fb_pain = Framebuffer::new(w, h);
+        fb_pain.clear_u32(sentinel);
+        hud.draw_fps_overlay(&mut fb_pain, &tables.pal_u32, Some(120));
+        let mut pain_overlay = 0usize;
+        for &px in &fb_pain.pixels {
+            if px != sentinel {
+                pain_overlay += 1;
+                assert_eq!(px, pain_expected);
             }
         }
-
-        // Wipe/base-palette path: palette 0 reports no work; overlay remains in
-        // its base-palette color.
-        let mut untouched = vec![0u32; w * h];
-        assert!(!tables.apply_flash(0, &fb.pixels, &mut untouched));
-        for &(idx, base_px) in &overlay {
-            assert_eq!(fb.pixels[idx], base_px);
-        }
+        assert_eq!(pain_overlay, overlay);
     }
 
     #[test]

@@ -30,6 +30,12 @@ pub fn doom1_finale_text_len(episode: u8, deh: &DehState) -> usize {
     deh.string_c_bytes(doom1_finale_text_key(episode)).len()
 }
 
+/// Returns the byte length of the commercial finale text for `current_map`.
+pub fn commercial_finale_text_len(mission: Mission, current_map: u8, deh: &DehState) -> usize {
+    deh.string_c_bytes(commercial_finale_text_key(mission, current_map))
+        .len()
+}
+
 #[inline]
 fn commercial_finale_text_key(mission: Mission, current_map: u8) -> &'static str {
     let index = match current_map {
@@ -213,10 +219,15 @@ impl FinaleRenderer {
             fb.fill_flat_64(pal_u32, &arr);
         }
 
-        // Typewriter text reveal (`f_finale.c:293-326`).
+        // Typewriter text reveal (`f_finale.c:293-326`). Boom's mid-stage
+        // wait displays the full text immediately.
         let mut cx: i32 = 10;
         let mut cy: i32 = 10;
-        let count = ((fin.count - 10) / TEXTSPEED).max(0) as usize;
+        let count = if fin.midstage() {
+            usize::MAX
+        } else {
+            ((fin.count - 10) / TEXTSPEED).max(0) as usize
+        };
 
         for &ch in text.iter().take(count) {
             if ch == b'\n' {

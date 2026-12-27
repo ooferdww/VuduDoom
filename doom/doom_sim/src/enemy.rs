@@ -108,9 +108,10 @@ fn target_health(level: &Level, body: &PlayerBody, t: TargetRef) -> i32 {
 #[inline]
 fn target_is_shootable(level: &Level, body: &PlayerBody, t: TargetRef) -> bool {
     match t {
-        // Vanilla `A_Chase`/`A_Look` test `target->flags & MF_SHOOTABLE`, which
-        // follows the main player mobj health (`player->mo->health`).
-        TargetRef::Player(pi) => crate::player::pbody(level, body, pi).mobj_health > 0,
+        // Vanilla `A_Chase`/`A_Look` test `target->flags & MF_SHOOTABLE`.
+        // Player mobj health can be restored by a voodoo-doll health pickup
+        // after death without restoring the cleared flag.
+        TargetRef::Player(pi) => crate::player::pbody(level, body, pi).mobj_shootable,
         TargetRef::Mobj(i) => {
             i < level.things.len()
                 && level.things[i].active
@@ -355,6 +356,11 @@ pub fn p_move(
 
         level.things[actor_idx].movedir = DI_NODIR;
         let mut good = false;
+        // Boom `P_Move` (`P_ENEMY.C:268-271`) loops `while (numspechit--)`.
+        // `P_TeleportMove` (`P_MAP.C`) resets global `numspechit = 0` at entry,
+        // so a teleport special truncates the remaining blocked lines even when
+        // the destination is blocked. Mirror that with `level.spechit_reset`.
+        level.spechit_reset = false;
         // Phase 6 expands monster `P_UseSpecialLine`; for now handle standard monster-usable door (special 1).
         for &line_idx in res.spechit.iter().rev() {
             let special = level.lines[line_idx].special;
@@ -362,6 +368,9 @@ pub fn p_move(
             let _ = (special, flags);
             if crate::doors::use_special_line_mobj(level, body, actor_idx, line_idx, rng) {
                 good = true;
+            }
+            if level.spechit_reset {
+                break;
             }
         }
         if level.compat.contains(CompatFlags::BOOM_AI) {
@@ -734,7 +743,12 @@ pub fn a_chase(level: &mut Level, body: &mut PlayerBody, actor_idx: usize, rng: 
 
     // Chase towards target
     level.things[actor_idx].movecount -= 1;
-    if level.things[actor_idx].movecount < 0 || !p_move(level, body, actor_idx, rng) {
+    let moved = if level.things[actor_idx].movecount < 0 {
+        false
+    } else {
+        p_move(level, body, actor_idx, rng)
+    };
+    if level.things[actor_idx].movecount < 0 || !moved {
         new_chase_dir(level, body, actor_idx, rng);
     }
 
@@ -1136,10 +1150,15 @@ pub fn a_skel_missile(
 
 /// Vanilla `A_Tracer` (`doom_og/p_enemy.c:1021-1090`).
 pub fn a_tracer(level: &mut Level, body: &PlayerBody, actor_idx: usize, rng: &mut DoomRng) {
-    // Vanilla `A_Tracer` (`doom_og/p_enemy.c:1029`) checks the global `gametic`,
-    // which does not reset on level transitions (same in Doom 2 v1.9,
-    // `chocolate-doom/p_enemy.c:1029`, `prboom2/src/p_enemy.c:1759`).
-    if (level.game_time & 3) != 0 {
+    // Vanilla checks the global gametic. Boom instead subtracts the logic
+    // time base captured when the level starts, keeping the cadence aligned
+    // with global gametic across pauses while resetting at level transitions.
+    let logictic = if level.compat.contains(CompatFlags::BOOM_BASE) {
+        level.game_time.wrapping_sub(level.boom.levelstarttic)
+    } else {
+        level.game_time
+    };
+    if (logictic & 3) != 0 {
         return;
     }
 
@@ -1853,10 +1872,54 @@ pub fn a_keen_die(level: &mut Level, actor_idx: usize) {
     ev_do_door_by_tag(level, 666, DoorType::Open);
 }
 
+fn boss_death_ready(
+    level: &Level,
+    body: &PlayerBody,
+    actor_idx: usize,
+    mtype: MobjType,
+) -> bool {
+    // Make sure at least one in-game player is alive for victory (`p_enemy.c: A_BossDeath`)
+    let any_alive = (0..crate::player::MAXPLAYERS)
+        .any(|i| level.playeringame[i] && crate::player::pbody(level, body, i).health > 0);
+    if !any_alive {
+        return false;
+    }
+
+    // Check if any other boss of the same type is still alive
+    for (i, mo) in level.things.iter().enumerate() {
+        if i != actor_idx && mo.active && mo.mobj_type == mtype && mo.health > 0 {
+            return false;
+        }
+    }
+    true
+}
+
 /// Vanilla `A_BossDeath` (`doom_og/p_enemy.c:1609-1756`,
 /// `chocolate-doom/p_enemy.c:1620-1778`).
 pub fn a_boss_death(level: &mut Level, body: &PlayerBody, actor_idx: usize) {
     let mtype = level.things[actor_idx].mobj_type;
+
+    if level.compat.contains(CompatFlags::BOOM_BASE) {
+        if level.umap_info.boss_actions_clear {
+            return;
+        }
+        if !level.umap_info.boss_actions.is_empty() {
+            let matching: Vec<_> = level
+                .umap_info
+                .boss_actions
+                .iter()
+                .copied()
+                .filter(|action| action.mobj_type == mtype)
+                .collect();
+            if matching.is_empty() || !boss_death_ready(level, body, actor_idx, mtype) {
+                return;
+            }
+            for action in matching {
+                crate::umapinfo::execute_boss_action(level, action);
+            }
+            return;
+        }
+    }
 
     // `CheckBossEnd` (`chocolate-doom/p_enemy.c:1620-1664`):
     // - Commercial (Doom II / Final Doom): only MAP07 mancubus/arachnotron.
@@ -1885,18 +1948,8 @@ pub fn a_boss_death(level: &mut Level, body: &PlayerBody, actor_idx: usize) {
         return;
     }
 
-    // Make sure at least one in-game player is alive for victory (`p_enemy.c: A_BossDeath`)
-    let any_alive = (0..crate::player::MAXPLAYERS)
-        .any(|i| level.playeringame[i] && crate::player::pbody(level, body, i).health > 0);
-    if !any_alive {
+    if !boss_death_ready(level, body, actor_idx, mtype) {
         return;
-    }
-
-    // Check if any other boss of the same type is still alive
-    for (i, mo) in level.things.iter().enumerate() {
-        if i != actor_idx && mo.active && mo.mobj_type == mtype && mo.health > 0 {
-            return;
-        }
     }
 
     // Victory actions (`chocolate-doom/p_enemy.c:1720-1773`).
@@ -2135,4 +2188,106 @@ pub fn a_spawn_fly(
     let (nx, ny) = (level.things[new_idx].x, level.things[new_idx].y);
     crate::collision::teleport_move(level, body, TargetRef::Mobj(new_idx), nx, ny, rng);
     remove_mobj(level, actor_idx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::boom::{BoomOptions, BoomState};
+    use crate::compat::{BOOM_LEVEL_BASE, ULTIMATE_DOOM_BASE};
+    use crate::game_tables::GameTables;
+    use crate::mobj::ONFLOORZ;
+    use crate::player::{NetGameConfig, PlayerBody};
+    use doom_wad::map::{MapLumps, MapSector, MapSubsector};
+
+    fn minimal_level(compat: CompatFlags, rng: &mut DoomRng) -> Level {
+        let mut raw = Vec::new();
+        for value in [2i16, -3, 2, 1, 6, -1, 0, 5, -1] {
+            raw.extend_from_slice(&value.to_le_bytes());
+        }
+        let lumps = MapLumps {
+            things: vec![],
+            linedefs: vec![],
+            sidedefs: vec![],
+            vertexes: vec![],
+            blockmap_vertexes: vec![],
+            segs: vec![],
+            subsectors: vec![MapSubsector { num_segs: 0, first_seg: 0 }],
+            nodes: vec![],
+            sectors: vec![MapSector {
+                floor_height: 0,
+                ceiling_height: 128,
+                floor_pic: [0; 8],
+                ceiling_pic: [0; 8],
+                light_level: 160,
+                special: 0,
+                tag: 0,
+            }],
+            reject: vec![],
+            blockmap: raw,
+        };
+        Level::from_map_lumps_with_netgame_tables_boom(
+            &lumps,
+            1,
+            false,
+            NetGameConfig::default(),
+            compat,
+            GameTables::vanilla(),
+            BoomState::new(BoomOptions::default()),
+            rng,
+        )
+        .expect("minimal level")
+    }
+
+    #[test]
+    fn a_tracer_uses_boom_logic_base_and_vanilla_game_ticks() {
+        let body = PlayerBody::spawn(
+            Fixed::ZERO,
+            Fixed::ZERO,
+            Fixed::ZERO,
+            Fixed::from_int(128),
+            0,
+        );
+
+        // Boom uses global game time relative to its logic base, not level_time.
+        let mut rng = DoomRng::new();
+        let mut level = minimal_level(BOOM_LEVEL_BASE, &mut rng);
+        let actor = spawn_mobj(
+            &mut level,
+            Fixed::from_int(3),
+            Fixed::from_int(-3),
+            ONFLOORZ,
+            MobjType::MT_POSSESSED,
+            &mut rng,
+        );
+        level.boom.levelstarttic = 2;
+        level.level_time = 4;
+        level.game_time = 3;
+        a_tracer(&mut level, &body, actor, &mut rng);
+        assert!(level.puffs.is_empty());
+        level.level_time = 1;
+        level.game_time = 6;
+        a_tracer(&mut level, &body, actor, &mut rng);
+        assert_eq!(level.puffs.len(), 1);
+
+        // Vanilla keeps the global game tic base.
+        let mut rng = DoomRng::new();
+        let mut level = minimal_level(ULTIMATE_DOOM_BASE, &mut rng);
+        let actor = spawn_mobj(
+            &mut level,
+            Fixed::from_int(3),
+            Fixed::from_int(-3),
+            ONFLOORZ,
+            MobjType::MT_POSSESSED,
+            &mut rng,
+        );
+        level.level_time = 4;
+        level.game_time = 1;
+        a_tracer(&mut level, &body, actor, &mut rng);
+        assert!(level.puffs.is_empty());
+        level.level_time = 1;
+        level.game_time = 4;
+        a_tracer(&mut level, &body, actor, &mut rng);
+        assert_eq!(level.puffs.len(), 1);
+    }
 }

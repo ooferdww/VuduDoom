@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
+use doom_wad::map::{NF_SUBSECTOR, NO_INDEX};
 use doom_wad::stack::WadStack;
 
 use crate::boom::{
@@ -1428,14 +1429,8 @@ fn write_world(
         w.write_i16(line.tag)?;
         for j in 0..2 {
             let side_idx = line.sidenum[j];
-            if side_idx == -1 {
+            if side_idx == NO_INDEX {
                 continue;
-            }
-            if side_idx < 0 {
-                return fail(
-                    "line.sidenum",
-                    format!("invalid negative sidenum {} ({} not -1)", side_idx, j),
-                );
             }
             let side = level.sides.get(side_idx as usize).ok_or_else(|| {
                 SaveError::new(
@@ -1511,10 +1506,10 @@ fn read_world(
         let mut sides = [None, None];
         for j in 0..2 {
             let side_idx = base_line.sidenum[j];
-            if side_idx == -1 {
+            if side_idx == NO_INDEX {
                 continue;
             }
-            if side_idx < 0 || side_idx as usize >= base.sides.len() {
+            if side_idx as usize >= base.sides.len() {
                 return fail(
                     "world.line.sidenum",
                     format!("base map sidenum {} invalid", side_idx),
@@ -1697,6 +1692,15 @@ impl<'a> SyntheticMobj<'a> {
             PlayerState::Live | PlayerState::Reborn => StateNum::S_PLAY,
         };
         let st = tables.states[state_to_index(state) as usize];
+        let mut flags = info.flags;
+        if !body.mobj_shootable {
+            flags &= !(crate::things::MF_SHOOTABLE
+                | crate::things::MF_FLOAT
+                | crate::things::MF_SKULLFLY
+                | crate::things::MF_NOGRAVITY
+                | crate::things::MF_SOLID);
+            flags |= crate::things::MF_CORPSE | crate::things::MF_DROPOFF;
+        }
         let spawnpoint = MapThingSpawn {
             x: 0,
             y: 0,
@@ -1721,7 +1725,7 @@ impl<'a> SyntheticMobj<'a> {
             mobj_type: MobjType::MT_PLAYER,
             tics: st.tics,
             state,
-            flags: info.flags,
+            flags,
             health: body.mobj_health,
             movedir: 0,
             movecount: 0,
@@ -3307,17 +3311,14 @@ pub fn apply_vanilla_staging(
         let mut mapped = [None, None];
         for j in 0..2 {
             let side_num = line.sidenum[j];
-            let present_in_base = side_num != -1;
+            let present_in_base = side_num != NO_INDEX;
             if present_in_base != save.world.lines[i].sides[j].is_some() {
                 return fail(
                     "apply",
                     format!("staging map side presence mismatch at line {} side {}", i, j),
                 );
             }
-            if side_num < -1 {
-                return fail("apply", format!("invalid base map sidenum {}", side_num));
-            }
-            if side_num >= 0 {
+            if side_num != NO_INDEX {
                 let side_idx = side_num as usize;
                 if side_idx >= level.sides.len() {
                     return fail("apply", format!("base map sidenum {} out of range", side_num));
@@ -3497,6 +3498,7 @@ pub fn apply_vanilla_staging(
     // Canonical `player->mo->health` comes from the saved player mobj record,
     // separate from `player_t.health` (`prec.health`).
     new_body.mobj_health = pmo.health;
+    new_body.mobj_shootable = (pmo.flags & crate::things::MF_SHOOTABLE) != 0;
     new_body.armorpoints = prec.armorpoints;
     new_body.armortype = prec.armortype;
     new_body.player_state = prec.player_state;
@@ -4459,6 +4461,32 @@ fn hash_spawnpoint(h: &mut u64, sp: &MapThingSpawn) {
     hash_i32(h, sp.options as i32);
 }
 
+/// Hash an absent side as legacy `-1` so existing save fingerprints stay stable.
+#[inline]
+fn legacy_sidenum_hash(side: u16) -> i32 {
+    if side == NO_INDEX {
+        -1
+    } else {
+        side as i32
+    }
+}
+
+/// Normalize widened 32-bit BSP children to the legacy 16-bit leaf encoding for
+/// fingerprint compatibility with saves created before extended nodes.
+#[inline]
+fn legacy_node_child_hash(child: i32) -> i32 {
+    if child == -1 {
+        return 0xFFFF;
+    }
+    if (child & NF_SUBSECTOR) != 0 {
+        let idx = child & !NF_SUBSECTOR;
+        if idx <= 0x7FFF {
+            return 0x8000 | idx;
+        }
+    }
+    child
+}
+
 /// Deterministic identity of immutable base-map geometry only (excluding
 /// map-derived mutable/map-thing lists such as `teleport_dests`/starts).
 fn immutable_world_fingerprint(level: &Level) -> u64 {
@@ -4495,8 +4523,8 @@ fn immutable_world_fingerprint(level: &Level) -> u64 {
         }
         hash_option_index(&mut h, line.front_sector);
         hash_option_index(&mut h, line.back_sector);
-        hash_i32(&mut h, line.sidenum[0] as i32);
-        hash_i32(&mut h, line.sidenum[1] as i32);
+        hash_i32(&mut h, legacy_sidenum_hash(line.sidenum[0]));
+        hash_i32(&mut h, legacy_sidenum_hash(line.sidenum[1]));
     }
     hash_u32(&mut h, level.segs.len() as u32);
     for seg in &level.segs {
@@ -4520,7 +4548,7 @@ fn immutable_world_fingerprint(level: &Level) -> u64 {
             for k in 0..4 {
                 hash_i32(&mut h, node.bbox[side][k].0);
             }
-            hash_i32(&mut h, node.children[side] as i32);
+            hash_i32(&mut h, legacy_node_child_hash(node.children[side]));
         }
     }
     hash_u32(&mut h, level.blockmap.orgx.0 as u32);
@@ -4969,6 +4997,7 @@ fn write_player_section(w: &mut Writer, p: &PlayerBody) -> SaveResult<()> {
     w.write_i32(wp.flash_sx.0)?;
     w.write_i32(wp.flash_sy.0)?;
     w.write_i32(p.mobj_health)?;
+    write_bool(w, p.mobj_shootable)?;
     Ok(())
 }
 
@@ -5782,6 +5811,7 @@ fn read_player_section(r: &mut Reader<'_>, tables: &GameTables) -> SaveResult<Pl
     let flash_sx = Fixed(r.read_i32("player.flash.sx")?);
     let flash_sy = Fixed(r.read_i32("player.flash.sy")?);
     let mobj_health = r.read_i32("player.mobj_health")?;
+    let mobj_shootable = read_bool_u8(r, "player.mobj_shootable")?;
 
     let mut body = PlayerBody::spawn_with_tables(
         tables,
@@ -5819,6 +5849,7 @@ fn read_player_section(r: &mut Reader<'_>, tables: &GameTables) -> SaveResult<Pl
     body.bonuscount = bonuscount;
     body.health = health;
     body.mobj_health = mobj_health;
+    body.mobj_shootable = mobj_shootable;
     body.armorpoints = armorpoints;
     body.armortype = armortype;
     body.player_state = player_state;
@@ -8826,7 +8857,7 @@ fn verify_vanilla_core_loaded(
                 continue;
             };
             let side_num = line.sidenum[j];
-            if side_num < 0 || side_num as usize >= level.sides.len() {
+            if side_num == NO_INDEX || side_num as usize >= level.sides.len() {
                 return fail(
                     "consistency.vanilla.world",
                     format!("line {} side {} has invalid sidenum {}", i, j, side_num),

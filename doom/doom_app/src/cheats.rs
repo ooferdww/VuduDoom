@@ -1712,7 +1712,7 @@ mod tests {
     }
 
     fn boom_test_level() -> Level {
-        use doom_wad::map::{MapLinedef, MapLumps, MapSector, MapSidedef, MapVertex};
+        use doom_wad::map::{MapLinedef, MapLumps, MapSector, MapSidedef, MapVertex, NO_INDEX};
 
         let side = MapSidedef {
             texture_offset: 0,
@@ -1728,22 +1728,24 @@ mod tests {
             flags: 0,
             special: 0,
             tag: 0,
-            sidenum: [0, -1],
+            sidenum: [0, NO_INDEX],
         };
         // Minimal valid 1x1 blockmap header: org (0,0), width 1, height 1.
         let mut blockmap = vec![0u8; 8];
         blockmap[4..6].copy_from_slice(&1i16.to_le_bytes());
         blockmap[6..8].copy_from_slice(&1i16.to_le_bytes());
+        let vertexes = vec![
+            MapVertex::from_map_units(-128, -128),
+            MapVertex::from_map_units(128, -128),
+            MapVertex::from_map_units(128, 128),
+            MapVertex::from_map_units(-128, 128),
+        ];
         let lumps = MapLumps {
             things: vec![],
             linedefs: vec![line(0, 1), line(1, 2), line(2, 3), line(3, 0)],
             sidedefs: vec![side],
-            vertexes: vec![
-                MapVertex { x: -128, y: -128 },
-                MapVertex { x: 128, y: -128 },
-                MapVertex { x: 128, y: 128 },
-                MapVertex { x: -128, y: 128 },
-            ],
+            blockmap_vertexes: vertexes.clone(),
+            vertexes,
             segs: vec![],
             subsectors: vec![],
             nodes: vec![],
@@ -2125,13 +2127,14 @@ mod tests {
         boom_feed(&mut BoomCheatSystem::new(), b"idbeholdv", &c, &mut body, &mut level, &mut rng, &deh);
         assert_eq!(body.invulnerability_tics, 1);
 
-        // Boom `cheat_pw` special cases strength and allmap.
+        // Boom `cheat_pw` special cases strength and allmap. Strength calls
+        // `P_GiveBody(100)`, which clamps at `maxhealth` (20 + 100 -> 100).
         body.health = 20;
         body.mobj_health = 20;
         body.strength_tics = 0;
         boom_feed(&mut BoomCheatSystem::new(), b"idbeholds", &c, &mut body, &mut level, &mut rng, &deh);
-        assert_eq!(body.health, 120);
-        assert_eq!(body.mobj_health, 120);
+        assert_eq!(body.health, 100);
+        assert_eq!(body.mobj_health, 100);
         assert_eq!(body.strength_tics, 1);
         assert_eq!(body.message, Some(MessageKey::CheatBeholdX));
         boom_feed(&mut BoomCheatSystem::new(), b"idbeholds", &c, &mut body, &mut level, &mut rng, &deh);
@@ -2460,7 +2463,7 @@ mod tests {
         body.mobj_health = 20;
         body.strength_tics = 0;
         let r = boom_feed(&mut BoomCheatSystem::new(), b"tntweap1", &c, &mut body, &mut level, &mut rng, &deh);
-        assert_eq!(body.health, 120);
+        assert_eq!(body.health, 100);
         assert_eq!(body.strength_tics, 1);
         assert_eq!(body.message, Some(MessageKey::CheatBeholdX));
         assert_eq!(r.effects.hud_message, None);
@@ -2564,7 +2567,11 @@ mod tests {
             }
             assert_eq!(body.kill_count as usize, count);
             for mo in &level.things {
-                assert!(mo.health <= 0);
+                // Possessed deaths drop MT_CLIP items, which are intentionally
+                // left alive; only the spawned monsters should be dead.
+                if mo.mobj_type == MobjType::MT_POSSESSED {
+                    assert!(mo.health <= 0);
+                }
             }
         }
     }

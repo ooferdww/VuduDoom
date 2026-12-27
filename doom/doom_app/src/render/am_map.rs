@@ -53,10 +53,22 @@ const LEVEL_INIT_SCALE_DIV: Fixed = Fixed(45875); // (int)(0.7 * FRACUNIT)
 const FINIT_WIDTH: i32 = VIRTUAL_WIDTH as i32;
 const FINIT_HEIGHT: i32 = VIRTUAL_VIEW_HEIGHT as i32;
 
-const PLAYERRADIUS: i32 = 16 * FRACUNIT;
+/// Map-space coordinates keep `MAPBITS` integer map units and `FRACBITS`
+/// fractional bits, i.e. world 16.16 coordinates shifted right by
+/// `FRACTOMAPBITS`. This keeps pan/zoom window coordinates and map extents in
+/// range on large maps and wide map frames.
+const MAPBITS: i32 = 12;
+const FRACTOMAPBITS: i32 = FRACBITS - MAPBITS;
+const PLAYERRADIUS: i32 = 16 << MAPBITS;
 const MAPBLOCKUNITS: i32 = 128;
-const MAPBLOCKSIZE: Fixed = Fixed(MAPBLOCKUNITS << FRACBITS);
+const MAPBLOCKSIZE: Fixed = Fixed(MAPBLOCKUNITS << MAPBITS);
 const MAXINT: i32 = i32::MAX;
+
+/// Convert a world 16.16 fixed coordinate to automap map-space fixed.
+#[inline]
+fn world_to_map(v: Fixed) -> Fixed {
+    Fixed(v.0 >> FRACTOMAPBITS)
+}
 
 // Vanilla key codes (`doomdef.h`).
 const KEY_TAB: u8 = 9;
@@ -397,7 +409,10 @@ impl Automap {
 
     #[inline]
     fn mtof(&self, x: Fixed) -> i32 {
-        x.mul(self.scale_mtof).0 >> FRACBITS
+        // 64-bit intermediate prevents overflow when scaling map-space
+        // coordinates by the automap zoom factor.
+        let prod = (x.0 as i64) * (self.scale_mtof.0 as i64);
+        ((prod >> FRACBITS) >> FRACBITS) as i32
     }
 
     // These transforms produce coordinates local to the map frame
@@ -474,6 +489,12 @@ impl Automap {
         if max_y < min_y || max_y.0 == -MAXINT {
             max_y = min_y;
         }
+
+        // Store map bounds in automap map-space units.
+        min_x = world_to_map(min_x);
+        min_y = world_to_map(min_y);
+        max_x = world_to_map(max_x);
+        max_y = world_to_map(max_y);
 
         let mut max_w = max_x - min_x;
         let mut max_h = max_y - min_y;
@@ -581,8 +602,8 @@ impl Automap {
         self.m_w = self.ftom(self.f_w);
         self.m_h = self.ftom(self.f_h);
 
-        self.m_x = body.x - half(self.m_w);
-        self.m_y = body.y - half(self.m_h);
+        self.m_x = world_to_map(body.x) - half(self.m_w);
+        self.m_y = world_to_map(body.y) - half(self.m_h);
         self.change_window_loc();
 
         self.old_m_x = self.m_x;
@@ -632,8 +653,8 @@ impl Automap {
             self.m_x = self.old_m_x;
             self.m_y = self.old_m_y;
         } else {
-            self.m_x = body.x - half(self.m_w);
-            self.m_y = body.y - half(self.m_h);
+            self.m_x = world_to_map(body.x) - half(self.m_w);
+            self.m_y = world_to_map(body.y) - half(self.m_h);
         }
         self.m_x2 = self.m_x + self.m_w;
         self.m_y2 = self.m_y + self.m_h;
@@ -681,6 +702,8 @@ impl Automap {
     /// Center the map window on a target player position using the vanilla
     /// framebuffer-pixel quantization (`FTOM(MTOF(x))`).
     fn set_follow_target(&mut self, x: Fixed, y: Fixed) {
+        let x = world_to_map(x);
+        let y = world_to_map(y);
         if self.f_oldloc_x != x || self.f_oldloc_y != y {
             let fb_x = self.mtof(x);
             let fb_y = self.mtof(y);
@@ -1196,8 +1219,8 @@ impl Automap {
     }
 
     fn draw_grid(&self, fb: &mut Framebuffer, level: &Level, color: u32) {
-        let bmaporgx = level.blockmap.orgx;
-        let bmaporgy = level.blockmap.orgy;
+        let bmaporgx = world_to_map(level.blockmap.orgx);
+        let bmaporgy = world_to_map(level.blockmap.orgy);
 
         // Vertical grid lines. Keep C's truncating signed `%` here: Vanilla
         // `AM_drawGrid` adds `BLOCK - negative_remainder`, which skips the
@@ -1257,12 +1280,12 @@ impl Automap {
         for (i, line) in level.lines.iter().enumerate() {
             let ml = MLine {
                 a: MPoint {
-                    x: line.v1.x,
-                    y: line.v1.y,
+                    x: world_to_map(line.v1.x),
+                    y: world_to_map(line.v1.y),
                 },
                 b: MPoint {
-                    x: line.v2.x,
-                    y: line.v2.y,
+                    x: world_to_map(line.v2.x),
+                    y: world_to_map(line.v2.y),
                 },
             };
             let seen = mapped.get(i).copied().unwrap_or(false)
@@ -1418,6 +1441,7 @@ impl Automap {
         let (body_x, body_y, body_angle) = frame
             .map(|f| (f64_to_fixed(f.view_x), f64_to_fixed(f.view_y), f.body_angle))
             .unwrap_or((body.x, body.y, body.angle));
+        let (body_x, body_y) = (world_to_map(body_x), world_to_map(body_y));
         if !level.netgame {
             let lineguy: &[MLine] = if self.cheating != 0 {
                 &CHEAT_PLAYER_ARROW
@@ -1453,7 +1477,7 @@ impl Automap {
             let (x, y, angle) = if i == body.player_index {
                 (body_x, body_y, body_angle)
             } else {
-                (p.x, p.y, p.angle)
+                (world_to_map(p.x), world_to_map(p.y), p.angle)
             };
             self.draw_line_character(
                 fb,
@@ -1488,11 +1512,11 @@ impl Automap {
                 self.draw_line_character(
                     fb,
                     &THIN_TRIANGLE,
-                    Fixed(16 << FRACBITS),
+                    Fixed(16 << MAPBITS),
                     angle,
                     color,
-                    tx,
-                    ty,
+                    world_to_map(tx),
+                    world_to_map(ty),
                 );
                 t = mobj.snext;
             }
@@ -1977,7 +2001,11 @@ mod tests {
     }
 
     fn test_level() -> Level {
-        use doom_wad::map::{MapLinedef, MapLumps, MapSector, MapSidedef, MapVertex};
+        test_level_bounds(-128, -128, 128, 128)
+    }
+
+    fn test_level_bounds(min_x: i32, min_y: i32, max_x: i32, max_y: i32) -> Level {
+        use doom_wad::map::{MapLinedef, MapLumps, MapSector, MapSidedef, MapVertex, NO_INDEX};
 
         let side = MapSidedef {
             texture_offset: 0,
@@ -1993,22 +2021,24 @@ mod tests {
             flags: 0,
             special: 0,
             tag: 0,
-            sidenum: [0, -1],
+            sidenum: [0, NO_INDEX],
         };
         // Minimal valid 3x3 blockmap header: org (0,0), width 1, height 1.
         let mut blockmap = vec![0u8; 8];
         blockmap[4..6].copy_from_slice(&1i16.to_le_bytes());
         blockmap[6..8].copy_from_slice(&1i16.to_le_bytes());
+        let vertexes = vec![
+            MapVertex::from_map_units(min_x, min_y),
+            MapVertex::from_map_units(max_x, min_y),
+            MapVertex::from_map_units(max_x, max_y),
+            MapVertex::from_map_units(min_x, max_y),
+        ];
         let lumps = MapLumps {
             things: vec![],
             linedefs: vec![line(0, 1), line(1, 2), line(2, 3), line(3, 0)],
             sidedefs: vec![side],
-            vertexes: vec![
-                MapVertex { x: -128, y: -128 },
-                MapVertex { x: 128, y: -128 },
-                MapVertex { x: 128, y: 128 },
-                MapVertex { x: -128, y: 128 },
-            ],
+            blockmap_vertexes: vertexes.clone(),
+            vertexes,
             segs: vec![],
             subsectors: vec![],
             nodes: vec![],
@@ -2099,8 +2129,9 @@ mod tests {
         frame.view_y = 0.0;
         am.draw_interpolated(&mut fb, &pal, &level, &body, &mapped, Some(&frame));
         let center = am.m_x + half(am.m_w);
+        let expected_x = world_to_map(Fixed::from_int(64));
         assert!(
-            (center - Fixed::from_int(64)).0.abs() <= FRACUNIT,
+            (center - expected_x).0.abs() <= FRACUNIT,
             "follow camera must center on interpolated view x"
         );
         let first_m_x = am.m_x;
@@ -2180,6 +2211,52 @@ mod tests {
         am.followplayer = true;
         let _ = am.handle_active_keydown(KEY_LEFTARROW, &body, false, true);
         assert_eq!(am.m_paninc, mp(0, 0));
+    }
+
+    #[test]
+    fn large_map_wide_frame_automap_window_stays_in_range() {
+        // Eviternity-sized bounds that previously overflowed the 16.16
+        // map-space window at a 1920x907 map frame.
+        let level = test_level_bounds(-14000, -13000, 14000, 15000);
+        let body = test_body();
+        let mut pal = [0u32; 256];
+        for (i, slot) in pal.iter_mut().enumerate().skip(1) {
+            *slot = 0x0001_0000 | ((i as u32) << 8) | (255 - i as u32);
+        }
+        let mapped = vec![true; level.lines.len()];
+
+        for (fb_w, fb_h) in [(1920usize, 1080usize), (320, 200)] {
+            let mut fb = Framebuffer::new(fb_w, fb_h);
+            let mut am = Automap::new();
+            am.start(1, 1, &level, &body, fb_w, fb_h);
+            assert!(am.m_w.0 > 0, "{fb_w}x{fb_h} m_w overflow: {}", am.m_w.0);
+            assert!(am.m_h.0 > 0, "{fb_w}x{fb_h} m_h overflow: {}", am.m_h.0);
+            assert!(am.m_x2 > am.m_x);
+            assert!(am.m_y2 > am.m_y);
+            assert!(am.scale_mtof.0 > 0 && am.scale_ftom.0 > 0);
+
+            am.grid = true;
+            am.draw(&mut fb, &pal, &level, &body, &mapped);
+
+            // At the fully zoomed-out scale both map extents must fit inside
+            // the map frame without wrapping.
+            am.scale_mtof = am.min_scale_mtof;
+            am.scale_ftom = Fixed::ONE.div(am.scale_mtof);
+            am.m_x = am.min_x;
+            am.m_y = am.min_y;
+            am.m_w = am.max_w;
+            am.m_h = am.max_h;
+            am.m_x2 = am.max_x;
+            am.m_y2 = am.max_y;
+            let left = am.cxmtof(am.min_x);
+            let right = am.cxmtof(am.max_x);
+            let top = am.cymtof(am.max_y);
+            let bottom = am.cymtof(am.min_y);
+            assert_eq!(left, 0, "{fb_w}x{fb_h} left");
+            assert!(right > 0 && right <= am.f_w, "{fb_w}x{fb_h} right={right}");
+            assert!(top >= 0 && top < am.f_h, "{fb_w}x{fb_h} top={top}");
+            assert_eq!(bottom, am.f_h, "{fb_w}x{fb_h} bottom");
+        }
     }
 
     #[test]

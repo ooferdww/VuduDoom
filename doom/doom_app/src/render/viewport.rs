@@ -11,10 +11,12 @@ use doom_sim::intermission::GameMode;
 use doom_sim::level::Level;
 use doom_sim::player::PlayerBody;
 use doom_wad::map::{
-    MapLumps, MapNode, ML_DONTPEGBOTTOM, ML_DONTPEGTOP, ML_MAPPED, NF_SUBSECTOR,
+    MapLumps, MapNode, MAP_FRACBITS, MAP_FRACUNIT, ML_DONTPEGBOTTOM, ML_DONTPEGTOP, ML_MAPPED,
+    NF_SUBSECTOR, NO_INDEX,
 };
 use doom_wad::stack::WadStack;
 
+use crate::config::SkyProjection;
 use crate::render::interp::{f64_to_fixed, rad_to_bam, RenderFrameState};
 use crate::render::textures::{normalize_name, wrap_texture_v, TextureAtlas, WallTexture};
 use crate::render::{
@@ -50,6 +52,33 @@ fn floor_to_i32(value: f64) -> i32 {
     truncated - (value < truncated as f64) as i32
 }
 
+/// Convert a sidedef texture offset in map fixed units to a sky angle offset.
+#[inline]
+fn sky_texture_offset_rad(texture_offset: f64) -> f64 {
+    texture_offset * (std::f64::consts::TAU / 65536.0)
+}
+
+/// Vertical sky texel coordinate from a scaled row delta and column factor.
+#[inline]
+fn sky_row_at_delta(delta: f64, texture_mid: f64, vfactor: f64) -> i32 {
+    floor_to_i32(texture_mid + delta * vfactor)
+}
+
+/// Vertical sky texel coordinate at screen row `y`.
+#[inline]
+fn sky_texture_row(y: usize, centery: f64, vscale: f64, texture_mid: f64) -> i32 {
+    let delta = (((y as f64) + 0.5) - centery) * vscale;
+    sky_row_at_delta(delta, texture_mid, 1.0)
+}
+
+/// Angular step per rendered sky column in radians. Matching the horizontal
+/// step to one vertical sky texel per virtual row keeps sky texels square on
+/// screen instead of slightly wide.
+#[inline]
+fn sky_column_angle_step(sky_vscale: f64, detail_shift: usize) -> f64 {
+    (std::f64::consts::TAU / 1024.0) * sky_vscale * (1usize << detail_shift) as f64
+}
+
 /// Exact `value.ceil() as i32` without a libm call, including saturation and
 /// NaN handling identical to Rust's float-to-int cast.
 #[inline(always)]
@@ -82,8 +111,12 @@ fn sample_wall_pow2(
 ) -> (u32, u8) {
     let v = floor_to_i32(v_anchor - world_z);
     let ty = ((v as u32) as usize) & height_mask;
-    let src = col[ty] as usize;
-    (row[src], index_row[src])
+    // SAFETY: `ty` is masked into `0..height` and `col.len() == height`;
+    // `src` is a u8 so it is always within the fixed 256-entry rows.
+    unsafe {
+        let src = *col.get_unchecked(ty) as usize;
+        (*row.get_unchecked(src), *index_row.get_unchecked(src))
+    }
 }
 
 /// Sample one column pixel for a non-power-of-two-height wall texture.
@@ -99,8 +132,267 @@ fn sample_wall_wrapped(
 ) -> (u32, u8) {
     let v = floor_to_i32(v_anchor - world_z);
     let ty = wrap_texture_v(v, height);
-    let src = col[ty] as usize;
-    (row[src], index_row[src])
+    // SAFETY: `wrap_texture_v` returns a row in `0..height` matching `col`,
+    // and `src` is a u8 within the fixed 256-entry colormap rows.
+    unsafe {
+        let src = *col.get_unchecked(ty) as usize;
+        (*row.get_unchecked(src), *index_row.get_unchecked(src))
+    }
+}
+
+/// Dummy index row used when palette-index tracking is disabled (cl2-4 and
+/// Boom frames without translucent sources). Its values are never written to
+/// the framebuffer, so the compiler eliminates the index lookups.
+static ZERO_INDEX_ROW: [u8; 256] = [0u8; 256];
+
+/// One deferred wall tier draw for the 4-column row-major batch. The exact
+/// per-pixel f64 sampling from `draw_tex_col` is retained at flush time; only
+/// the framebuffer write order changes (4 adjacent columns written per row).
+#[derive(Clone, Copy)]
+struct WallBatchCmd {
+    col: u8,
+    tier: u8,
+    y0: i32,
+    y1: i32,
+    u: i32,
+    v_anchor: f64,
+    inv_focal: f64,
+    shade: ShadeRow,
+}
+
+struct WallBatch {
+    start_x: usize,
+    cols: u8,
+    cmd_len: usize,
+    cmds: [WallBatchCmd; 12],
+}
+
+impl WallBatch {
+    fn new() -> Self {
+        Self {
+            start_x: 0,
+            cols: 0,
+            cmd_len: 0,
+            cmds: [WallBatchCmd {
+                col: 0,
+                tier: 0,
+                y0: 0,
+                y1: 0,
+                u: 0,
+                v_anchor: 0.0,
+                inv_focal: 0.0,
+                shade: ShadeRow::Invulnerable,
+            }; 12],
+        }
+    }
+}
+
+#[derive(Default)]
+struct WallBatchScratch {
+    /// `[row * 4 + column]` sampled RGB values (L1-resident tile).
+    px: Vec<u32>,
+    /// `[row * 4 + column]` palette indices when tracking is active.
+    idx: Vec<u8>,
+    /// Per-row 4-bit mask of columns written in the current batch.
+    mask: Vec<u8>,
+}
+
+/// Sample one deferred wall-tier command into the 4-column scratch tile using
+/// the exact same f64 texel sampling as `draw_tex_col`.
+#[allow(clippy::too_many_arguments)]
+fn sample_wall_cmd_into_scratch<const TRACK_INDICES: bool>(
+    cmd: &WallBatchCmd,
+    slot: usize,
+    tex: Option<&WallTexture>,
+    row: &[u32; 256],
+    index_row: &[u8; 256],
+    vz: f64,
+    half_h: f64,
+    y0: i32,
+    y1_write: i32,
+    scratch: &mut WallBatchScratch,
+) {
+    if y0 >= y1_write {
+        return;
+    }
+    let mut z = (y0 as f64) + 0.5 - half_h;
+    let row_base = tex.and_then(|t| {
+        if t.width > 0 && t.height > 0 {
+            let x_tex = t.wrap_u(cmd.u);
+            Some((x_tex * t.height, t))
+        } else {
+            None
+        }
+    });
+    if let Some((col_base, t)) = row_base {
+        let height = t.height;
+        let col = &t.columns[col_base..col_base + height];
+        let bit = 1u8 << slot;
+        if height.is_power_of_two() {
+            let height_mask = height - 1;
+            for y in y0..y1_write {
+                let world_z = vz - z * cmd.inv_focal;
+                let (px, out_idx) = sample_wall_pow2(
+                    cmd.v_anchor,
+                    world_z,
+                    col,
+                    height_mask,
+                    row,
+                    index_row,
+                );
+                let off = (y as usize) * 4 + slot;
+                scratch.px[off] = px;
+                if TRACK_INDICES {
+                    scratch.idx[off] = out_idx;
+                }
+                scratch.mask[y as usize] |= bit;
+                z += 1.0;
+            }
+        } else {
+            for y in y0..y1_write {
+                let world_z = vz - z * cmd.inv_focal;
+                let (px, out_idx) = sample_wall_wrapped(
+                    cmd.v_anchor,
+                    world_z,
+                    col,
+                    height,
+                    row,
+                    index_row,
+                );
+                let off = (y as usize) * 4 + slot;
+                scratch.px[off] = px;
+                if TRACK_INDICES {
+                    scratch.idx[off] = out_idx;
+                }
+                scratch.mask[y as usize] |= bit;
+                z += 1.0;
+            }
+        }
+    } else {
+        // Missing texture uses palette idx 84; zero-sized textures behave
+        // like `sample()` returning 0 (matches `draw_tex_col`).
+        let src = if tex.is_some() { 0 } else { 84 };
+        let constant = row[src];
+        let constant_idx = index_row[src];
+        let bit = 1u8 << slot;
+        for y in y0..y1_write {
+            let off = (y as usize) * 4 + slot;
+            scratch.px[off] = constant;
+            if TRACK_INDICES {
+                scratch.idx[off] = constant_idx;
+            }
+            scratch.mask[y as usize] |= bit;
+        }
+    }
+}
+
+/// Flush up to 4 adjacent wall columns row-major from the scratch tile into
+/// the framebuffer. Output values and per-column overwrite order are identical
+/// to writing each column directly.
+#[allow(clippy::too_many_arguments)]
+fn flush_wall_batch(
+    fb: &mut Framebuffer,
+    tables: &ColorTables,
+    view: ViewRect,
+    view_colormap: usize,
+    vz: f64,
+    track_indices: bool,
+    batch: &mut WallBatch,
+    tier_texs: &[Option<&WallTexture>; 3],
+    scratch: &mut WallBatchScratch,
+) {
+    let view_h = view.height as i32;
+    if batch.cmd_len != 0 {
+        let view_h_usize = view.height;
+        let needed = view_h_usize * 4;
+        if scratch.px.len() < needed {
+            scratch.px.resize(needed, 0);
+        }
+        if track_indices && scratch.idx.len() < needed {
+            scratch.idx.resize(needed, 0);
+        }
+        if scratch.mask.len() < view_h_usize {
+            scratch.mask.resize(view_h_usize, 0);
+        }
+        let fb_width = fb.width;
+        let fb_height = fb.height;
+        let half_h = (view.height as f64) * 0.5;
+        let fb_rows = fb_height.saturating_sub(view.y);
+        let max_y_write = view_h.min(fb_rows.min(i32::MAX as usize) as i32);
+        let mut min_y = view_h;
+        let mut max_y = -1i32;
+        for ci in 0..batch.cmd_len {
+            let cmd = batch.cmds[ci];
+            let x = batch.start_x + cmd.col as usize;
+            let dst_x = view.x + x;
+            if dst_x >= fb_width {
+                continue;
+            }
+            let y0 = cmd.y0.max(0);
+            let y1 = cmd.y1.min(view_h);
+            let y1_write = y1.min(max_y_write);
+            if y0 >= y1_write {
+                continue;
+            }
+            min_y = min_y.min(y0);
+            max_y = max_y.max(y1_write - 1);
+            let row = tables.row_for_colormap(view_colormap, cmd.shade);
+            let tex = tier_texs[cmd.tier as usize];
+            if track_indices {
+                let index_row = tables.index_row_for_colormap(view_colormap, cmd.shade);
+                sample_wall_cmd_into_scratch::<true>(
+                    &cmd,
+                    cmd.col as usize,
+                    tex,
+                    row,
+                    index_row,
+                    vz,
+                    half_h,
+                    y0,
+                    y1_write,
+                    scratch,
+                );
+            } else {
+                sample_wall_cmd_into_scratch::<false>(
+                    &cmd,
+                    cmd.col as usize,
+                    tex,
+                    row,
+                    &ZERO_INDEX_ROW,
+                    vz,
+                    half_h,
+                    y0,
+                    y1_write,
+                    scratch,
+                );
+            }
+        }
+        if min_y <= max_y {
+            for y in min_y..=max_y {
+                let mask = scratch.mask[y as usize];
+                if mask == 0 {
+                    continue;
+                }
+                let base = (view.y + y as usize) * fb_width + view.x + batch.start_x;
+                let off = (y as usize) * 4;
+                let mut bits = mask;
+                while bits != 0 {
+                    let slot = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let dst = base + slot;
+                    fb.pixels[dst] = scratch.px[off + slot];
+                    if track_indices {
+                        fb.palette_indices[dst] = scratch.idx[off + slot];
+                    }
+                }
+            }
+            for y in min_y..=max_y {
+                scratch.mask[y as usize] = 0;
+            }
+        }
+    }
+    batch.cmd_len = 0;
+    batch.cols = 0;
 }
 
 /// Sample one flat pixel from already-derived camera-space ray direction.
@@ -303,8 +595,8 @@ fn sample_flat_bilinear(
     let wx0 = 256 - wx;
     let wy0 = 256 - wy;
 
-    let tx0 = ((ix as u32) >> coord_shift) & mask;
-    let ty0 = ((iy as u32) >> coord_shift) & mask;
+    let tx0 = (ix as u32) & mask;
+    let ty0 = (iy as u32) & mask;
     let tx1 = (tx0 + 1) & mask;
     let ty1 = (ty0 + 1) & mask;
     let row0 = (ty0 << row_shift) as usize;
@@ -630,6 +922,42 @@ fn fixed_to_f64(v: Fixed) -> f64 {
     v.0 as f64 / 65536.0
 }
 
+#[inline]
+fn map_fixed_to_f64(raw: i32) -> f64 {
+    raw as f64 / 65536.0
+}
+
+/// Returns `true` when `(x, y)` lies on the back side of the directed segment
+/// `(x1, y1) -> (x2, y2)`, using 16.16 fixed-point map coordinates and the
+/// original axis/overflow ordering.
+#[inline]
+fn point_on_seg_side(
+    x: Fixed,
+    y: Fixed,
+    x1: Fixed,
+    y1: Fixed,
+    x2: Fixed,
+    y2: Fixed,
+) -> bool {
+    let ldx = x2.0.wrapping_sub(x1.0);
+    let ldy = y2.0.wrapping_sub(y1.0);
+    if ldx == 0 {
+        return if x.0 <= x1.0 { ldy > 0 } else { ldy < 0 };
+    }
+    if ldy == 0 {
+        return if y.0 <= y1.0 { ldx < 0 } else { ldx > 0 };
+    }
+    let dx = x.0.wrapping_sub(x1.0);
+    let dy = y.0.wrapping_sub(y1.0);
+    let sign = i32::MIN;
+    if ((ldy ^ ldx ^ dx ^ dy) & sign) != 0 {
+        return ((ldy ^ dx) & sign) != 0;
+    }
+    let left = Fixed(ldy >> 16).mul(Fixed(dx));
+    let right = Fixed(dy).mul(Fixed(ldx >> 16));
+    !(right < left)
+}
+
 /// DSDA/PrBoom scaled software fuzz cell size (`prboom2/src/r_draw.c:495`):
 /// one cell per virtual 200-row pixel, rounded and at least 1. At 320x200
 /// this is 1; at native 4:3 heights it scales the fuzz blocks proportionally.
@@ -657,6 +985,7 @@ fn fill_fuzz_cell(
     fb: &mut Framebuffer,
     tables: &ColorTables,
     view_colormap: usize,
+    track_palette_indices: bool,
     view: ViewRect,
     x0_local: i32,
     x1_local: i32,
@@ -689,14 +1018,24 @@ fn fill_fuzz_cell(
     let src_y = (abs_y0 + offset).clamp(view_y0, (view_y1 - 1).max(view_y0)) as usize;
     let bg = fb.pixels[src_y * fb.width + src_x];
     let px = tables.fuzz_shade_for_colormap(view_colormap, bg);
-    let px_idx = tables.palette_index_fast(px);
+    let px_idx = if track_palette_indices {
+        Some(tables.palette_index_fast(px))
+    } else {
+        None
+    };
 
     for y in abs_y0..abs_y1 {
         let row = y as usize * fb.width;
-        for x in abs_x0..abs_x1 {
-            let dst = row + x as usize;
-            fb.pixels[dst] = px;
-            fb.palette_indices[dst] = px_idx;
+        if let Some(idx) = px_idx {
+            for x in abs_x0..abs_x1 {
+                let dst = row + x as usize;
+                fb.pixels[dst] = px;
+                fb.palette_indices[dst] = idx;
+            }
+        } else {
+            for x in abs_x0..abs_x1 {
+                fb.pixels[row + x as usize] = px;
+            }
         }
     }
     *fuzzpos = (*fuzzpos + 1) % FUZZ_TABLE.len();
@@ -710,6 +1049,7 @@ fn fill_fuzz_run(
     fb: &mut Framebuffer,
     tables: &ColorTables,
     view_colormap: usize,
+    track_palette_indices: bool,
     view: ViewRect,
     x0_local: i32,
     x1_local: i32,
@@ -728,6 +1068,7 @@ fn fill_fuzz_run(
             fb,
             tables,
             view_colormap,
+            track_palette_indices,
             view,
             x0_local,
             x1_local,
@@ -758,6 +1099,82 @@ fn boom_blend_translucent(
         .unwrap_or(source_palette_index) as usize;
     let out_idx = tranmap[((dest_idx as usize) << 8) | src_idx] as usize;
     (tables.pal_u32[out_idx], out_idx as u8)
+}
+
+/// Exact masked-mid texel row at screen row `y` using the renderer's original
+/// f64 sampling operation order.
+#[inline(always)]
+fn masked_span_row_v(y: i32, v_anchor: f64, vz: f64, inv_focal: f64, half_h: f64) -> i32 {
+    let zc = ((y as f64) + 0.5) - half_h;
+    let world_z = vz - zc * inv_focal;
+    floor_to_i32(v_anchor - world_z)
+}
+
+/// Reference monotone lower-bound search used unchanged as the exact fallback.
+#[cold]
+fn masked_span_bound_y_binary(
+    target: i32,
+    mut lo: i32,
+    mut hi: i32,
+    v_anchor: f64,
+    vz: f64,
+    inv_focal: f64,
+    half_h: f64,
+) -> i32 {
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        let v = masked_span_row_v(mid, v_anchor, vz, inv_focal, half_h);
+        if v >= target {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo
+}
+
+/// First screen row in `y_min..y_max` whose sampled texel row is `>= target`.
+/// An O(1) inverse estimate replaces both binary searches in the common case;
+/// every candidate is validated against the original f64 sampling formula and
+/// falls back to the exact binary search if it is off by more than one row.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn masked_span_bound_y(
+    target: i32,
+    y_min: i32,
+    y_max: i32,
+    v_anchor: f64,
+    vz: f64,
+    inv_focal: f64,
+    half_h: f64,
+    base_v: f64,
+    scale_y: f64,
+) -> i32 {
+    debug_assert!(y_min < y_max);
+    let raw = ((target as f64) - base_v) * scale_y + half_h - 0.5;
+    if !(inv_focal > 0.0) || !(scale_y > 0.0) || !raw.is_finite() {
+        return masked_span_bound_y_binary(target, y_min, y_max, v_anchor, vz, inv_focal, half_h);
+    }
+    let est = ceil_to_i32(raw).clamp(y_min, y_max - 1);
+    if masked_span_row_v(est, v_anchor, vz, inv_focal, half_h) >= target {
+        if est == y_min
+            || masked_span_row_v(est - 1, v_anchor, vz, inv_focal, half_h) < target
+        {
+            return est;
+        }
+        return masked_span_bound_y_binary(target, y_min, est, v_anchor, vz, inv_focal, half_h);
+    }
+    let up = est + 1;
+    if up >= y_max {
+        return y_max;
+    }
+    if masked_span_row_v(up, v_anchor, vz, inv_focal, half_h) >= target {
+        return up;
+    }
+    if up + 1 >= y_max {
+        return y_max;
+    }
+    masked_span_bound_y_binary(target, up + 1, y_max, v_anchor, vz, inv_focal, half_h)
 }
 
 /// Slab test for a 2D segment against an axis-aligned rectangle (inclusive).
@@ -1186,6 +1603,7 @@ struct FakeSector {
     ceiling_height: f64,
     floor_pic: [u8; 8],
     ceiling_pic: [u8; 8],
+    sky_line: Option<usize>,
     light_level: i16,
     floor_xoffs: f64,
     floor_yoffs: f64,
@@ -1201,6 +1619,7 @@ struct Visplane {
     height: f64,
     pic: [u8; 8],
     is_sky: bool,
+    sky_line: Option<usize>,
     is_ceil: bool,
     light_level: i16,
     xoffs: f64,
@@ -1221,6 +1640,7 @@ struct PlaneScratch {
     dir_x: Vec<f64>,
     dir_y: Vec<f64>,
     sky_col: Vec<usize>,
+    sky_vfactor: Vec<f64>,
     head_start: Vec<i32>,
     head_end: Vec<i32>,
     next_start: Vec<i32>,
@@ -1248,29 +1668,70 @@ impl PlaneScratch {
         }
     }
 
+    /// Build per-column sky texture indices and vertical scale factors.
+    ///
+    /// `Linear` advances through sky angles at a constant `angle_per_col`
+    /// step around screen center with square texels. `Cylindrical` and
+    /// `Vanilla` use the tangent horizontal projection; `Cylindrical` also
+    /// stores a per-column cosine factor so vertical sky rows stretch toward
+    /// the screen edges, completing the cylindrical/cone look. `transfer_flip`
+    /// is `Some(flip)` for a transferred sky (271/272), using 10-bit angle
+    /// columns and XOR flip; `None` wraps directly for the default sky.
     fn prepare_sky_cols(
         &mut self,
         render_width: usize,
         half_w: f64,
         focal_x: f64,
+        angle_per_col: f64,
         angle_rad: f64,
         sky_width: usize,
+        transfer_flip: Option<bool>,
+        projection: SkyProjection,
     ) {
         self.sky_col.clear();
         self.sky_col.reserve(render_width);
+        self.sky_vfactor.clear();
+        self.sky_vfactor.reserve(render_width);
         if sky_width == 0 {
             return;
         }
+        let focal_x = focal_x.max(1e-9);
+        let cylindrical = projection == SkyProjection::Cylindrical;
         for x in 0..render_width {
-            let col_angle =
-                angle_rad - ((((x as f64) + 0.5) - half_w) / focal_x).atan();
+            let (col_angle, vfactor) = match projection {
+                SkyProjection::Linear => (
+                    angle_rad + (half_w - ((x as f64) + 0.5)) * angle_per_col,
+                    1.0,
+                ),
+                SkyProjection::Cylindrical | SkyProjection::Vanilla => {
+                    let rx = (((x as f64) + 0.5) - half_w) / focal_x;
+                    let theta = rx.atan();
+                    let vfactor = if cylindrical {
+                        1.0 / (1.0 + rx * rx).sqrt()
+                    } else {
+                        1.0
+                    };
+                    (angle_rad - theta, vfactor)
+                }
+            };
             let u = floor_to_i32((col_angle / std::f64::consts::TAU) * 1024.0);
-            let col = if sky_width.is_power_of_two() {
+            let col = if let Some(flip) = transfer_flip {
+                let mut u10 = (u as u32) & 1023;
+                if flip {
+                    u10 ^= 1023;
+                }
+                if sky_width.is_power_of_two() {
+                    (u10 as usize) & (sky_width - 1)
+                } else {
+                    (u10 as usize) % sky_width
+                }
+            } else if sky_width.is_power_of_two() {
                 ((u as u32) as usize) & (sky_width - 1)
             } else {
                 u.rem_euclid(sky_width as i32) as usize
             };
             self.sky_col.push(col);
+            self.sky_vfactor.push(vfactor);
         }
     }
 
@@ -1454,14 +1915,103 @@ impl DrawSegGrid {
     }
 }
 
+/// Small chained hash index over the current frame's visplanes. Bucket chains
+/// are appended in creation order so lookup finds the oldest equal plane,
+/// matching the original linear `0..visplane_count` scan exactly.
+struct VisplaneHash {
+    head: Vec<i32>,
+    tail: Vec<i32>,
+    next: Vec<i32>,
+}
+
+impl VisplaneHash {
+    const BUCKETS: usize = 256;
+
+    fn new() -> Self {
+        Self {
+            head: vec![-1; Self::BUCKETS],
+            tail: vec![-1; Self::BUCKETS],
+            next: Vec::new(),
+        }
+    }
+
+    fn begin_frame(&mut self) {
+        self.head.fill(-1);
+        self.tail.fill(-1);
+    }
+
+    #[inline]
+    fn bucket(
+        height: f64,
+        pic: &[u8; 8],
+        is_sky: bool,
+        sky_line: Option<usize>,
+        is_ceil: bool,
+        light_level: i16,
+        xoffs: f64,
+        yoffs: f64,
+    ) -> usize {
+        #[inline]
+        fn f64_key(v: f64) -> u64 {
+            if v == 0.0 { 0 } else { v.to_bits() }
+        }
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mix = |h: &mut u64, x: u64| {
+            *h ^= x;
+            *h = h.wrapping_mul(0x1000_0000_01b3);
+        };
+        mix(&mut h, f64_key(height));
+        let mut pic_lo = 0u64;
+        let mut pic_hi = 0u64;
+        for (i, &b) in pic.iter().enumerate() {
+            if i < 4 {
+                pic_lo |= (b as u64) << (i * 8);
+            } else {
+                pic_hi |= (b as u64) << ((i - 4) * 8);
+            }
+        }
+        mix(&mut h, pic_lo);
+        mix(&mut h, pic_hi);
+        mix(&mut h, u64::from(is_sky));
+        match sky_line {
+            Some(line) => {
+                mix(&mut h, 1);
+                mix(&mut h, line as u64);
+            }
+            None => mix(&mut h, 0),
+        }
+        mix(&mut h, u64::from(is_ceil));
+        mix(&mut h, light_level as u16 as u64);
+        mix(&mut h, f64_key(xoffs));
+        mix(&mut h, f64_key(yoffs));
+        (h as usize) & (Self::BUCKETS - 1)
+    }
+
+    fn insert(&mut self, idx: usize, bucket: usize) {
+        if self.next.len() <= idx {
+            self.next.resize(idx + 1, -1);
+        }
+        self.next[idx] = -1;
+        let idx_i = idx as i32;
+        if self.head[bucket] < 0 {
+            self.head[bucket] = idx_i;
+            self.tail[bucket] = idx_i;
+        } else {
+            let tail = self.tail[bucket];
+            self.next[tail as usize] = idx_i;
+            self.tail[bucket] = idx_i;
+        }
+    }
+}
+
 /// Persistent renderer state reused across frames (eliminates per-frame `Vec` allocations and
 /// preserves Vanilla's global `fuzzpos` across frames and passes).
 pub struct ViewportRenderer {
     visplanes: Vec<Visplane>,
+    visplane_hash: VisplaneHash,
     drawsegs: Vec<DrawSeg>,
     plane_scratch: PlaneScratch,
     drawseg_grid: DrawSegGrid,
-    masked_drawseg_grid: DrawSegGrid,
     sprite_ds_candidates: Vec<u32>,
     /// Per-frame column arenas backing `DrawSeg` ranges. Cleared (capacity
     /// retained) at the start of each viewport render.
@@ -1485,16 +2035,20 @@ pub struct ViewportRenderer {
     mapped_lines: Vec<bool>,
     /// Lazily built per-flat mip pyramids for the optional anisotropic filter.
     flat_mips: HashMap<[u8; 8], FlatMips>,
+    /// Gamma and active `PLAYPAL` index the cached flat mips were built for.
+    flat_mips_palette: Option<(usize, usize)>,
+    /// Reusable 4-column wall tile scratch for row-major framebuffer flushes.
+    wall_batch: WallBatchScratch,
 }
 
 impl ViewportRenderer {
     pub fn new() -> Self {
         Self {
             visplanes: Vec::with_capacity(64),
+            visplane_hash: VisplaneHash::new(),
             drawsegs: Vec::with_capacity(256),
             plane_scratch: PlaneScratch::default(),
             drawseg_grid: DrawSegGrid::default(),
-            masked_drawseg_grid: DrawSegGrid::default(),
             sprite_ds_candidates: Vec::new(),
             drawseg_dist: Vec::new(),
             drawseg_top_clip: Vec::new(),
@@ -1512,6 +2066,8 @@ impl ViewportRenderer {
             fuzz_colheight: 0,
             mapped_lines: Vec::new(),
             flat_mips: HashMap::new(),
+            flat_mips_palette: None,
+            wall_batch: WallBatchScratch::default(),
         }
     }
 
@@ -1563,7 +2119,7 @@ impl LineBroadphase {
         for mld in &lumps.linedefs {
             // Match Level::from_map_lumps exactly: only lines with a present
             // front side/sector can contribute sectors to the touched list.
-            let has_front = mld.sidenum[0] >= 0
+            let has_front = mld.sidenum[0] != NO_INDEX
                 && (mld.sidenum[0] as usize) < lumps.sidedefs.len();
             if !has_front {
                 line_bounds.push(None);
@@ -1576,10 +2132,10 @@ impl LineBroadphase {
                 line_bounds.push(None);
                 continue;
             };
-            let x1 = v1.x as f64;
-            let y1 = v1.y as f64;
-            let x2 = v2.x as f64;
-            let y2 = v2.y as f64;
+            let x1 = map_fixed_to_f64(v1.x);
+            let y1 = map_fixed_to_f64(v1.y);
+            let x2 = map_fixed_to_f64(v2.x);
+            let y2 = map_fixed_to_f64(v2.y);
             let (lx0, lx1) = (x1.min(x2), x1.max(x2));
             let (ly0, ly1) = (y1.min(y2), y1.max(y2));
             line_bounds.push(Some((lx0, ly0, lx1, ly1)));
@@ -1663,6 +2219,9 @@ impl LineBroadphase {
 /// Precomputed per-map render geometry (built once on map load, read-only during simulation).
 pub struct RenderMap {
     segs: Vec<RenderSeg>,
+    /// Indices into `segs` for two-sided segs whose line has Boom
+    /// `tranlump >= 0`, used by the translucent-source tracking gate.
+    translucent_segs: Vec<usize>,
     subsectors: Vec<(usize, usize)>,
     nodes: Vec<MapNode>,
     sectors: Vec<SectorVisual>,
@@ -1688,58 +2247,72 @@ type ProjectedSprite = (SpriteSrc, f64, f64, f64, f64, f64);
 /// linedef, reverting if the move exceeds 8 map units (linguortal guard).
 /// Purely local to render geometry; sim `vertex_t` data is never changed.
 fn render_only_vertices(lumps: &MapLumps) -> Vec<(f64, f64)> {
-    let mut verts: Vec<(f64, f64)> = lumps
+    let mut verts: Vec<(i32, i32)> = lumps
         .vertexes
         .iter()
-        .map(|v| (v.x as f64, v.y as f64))
+        .map(|v| (v.x, v.y))
         .collect();
     let mut hit = vec![false; verts.len()];
     for seg in &lumps.segs {
-        let Some(ld) = lumps
-            .linedefs
-            .get(seg.linedef as u16 as usize)
-        else {
+        let Some(ld) = lumps.linedefs.get(seg.linedef as usize) else {
             continue;
         };
-        let Some(lv1) = lumps.vertexes.get(ld.v1 as u16 as usize) else {
+        let Some(lv1) = lumps.vertexes.get(ld.v1 as usize) else {
             continue;
         };
-        let Some(lv2) = lumps.vertexes.get(ld.v2 as u16 as usize) else {
+        let Some(lv2) = lumps.vertexes.get(ld.v2 as usize) else {
             continue;
         };
-        let ldx = (lv2.x - lv1.x) as f64;
-        let ldy = (lv2.y - lv1.y) as f64;
-        if ldx == 0.0 || ldy == 0.0 {
+        let ldx = lv2.x.wrapping_sub(lv1.x);
+        let ldy = lv2.y.wrapping_sub(lv1.y);
+        if ldx == 0 || ldy == 0 {
             continue; // Skip orthogonal linedefs (never cause slime).
         }
-        let dx2 = ldx * ldx;
-        let dy2 = ldy * ldy;
-        let dxy = ldx * ldy;
-        let s = dx2 + dy2;
-        if s == 0.0 {
+        // Map-unit squared coefficients, matching the classic projection.
+        let dx = (ldx >> MAP_FRACBITS) as i64;
+        let dy = (ldy >> MAP_FRACBITS) as i64;
+        let dx2 = dx.wrapping_mul(dx);
+        let dy2 = dy.wrapping_mul(dy);
+        let dxy = dx.wrapping_mul(dy);
+        let s = dx2.wrapping_add(dy2);
+        if s == 0 {
             continue;
         }
         for raw_v in [seg.v1, seg.v2] {
-            let vi = raw_v as u16 as usize;
+            let vi = raw_v as usize;
             if vi >= verts.len() || hit[vi] {
                 continue;
             }
             hit[vi] = true;
-            if raw_v as u16 == ld.v1 as u16 || raw_v as u16 == ld.v2 as u16 {
+            if raw_v == ld.v1 as u32 || raw_v == ld.v2 as u32 {
                 continue;
             }
             let (x0, y0) = verts[vi];
-            let x1 = lv1.x as f64;
-            let y1 = lv1.y as f64;
-            let px = (dx2 * x0 + dy2 * x1 + dxy * (y0 - y1)) / s;
-            let py = (dy2 * y0 + dx2 * y1 + dxy * (x0 - x1)) / s;
-            if (px - x0).abs() > 8.0 || (py - y0).abs() > 8.0 {
+            let x1 = lv1.x;
+            let y1 = lv1.y;
+            let num_x = dx2
+                .wrapping_mul(x0 as i64)
+                .wrapping_add(dy2.wrapping_mul(x1 as i64))
+                .wrapping_add(dxy.wrapping_mul(y0.wrapping_sub(y1) as i64));
+            let num_y = dy2
+                .wrapping_mul(y0 as i64)
+                .wrapping_add(dx2.wrapping_mul(y1 as i64))
+                .wrapping_add(dxy.wrapping_mul(x0.wrapping_sub(x1) as i64));
+            let px = (num_x / s) as i32;
+            let py = (num_y / s) as i32;
+            let max_move = 8 * MAP_FRACUNIT as i64;
+            if (px as i64 - x0 as i64).abs() > max_move
+                || (py as i64 - y0 as i64).abs() > max_move
+            {
                 continue;
             }
             verts[vi] = (px, py);
         }
     }
     verts
+        .into_iter()
+        .map(|(x, y)| (map_fixed_to_f64(x), map_fixed_to_f64(y)))
+        .collect()
 }
 
 /// Vanilla `G_DoLoadLevel` (`doom_og/g_game.c:1500-1542`) sky selection:
@@ -1768,6 +2341,7 @@ fn sky_name_for(mode: GameMode, episode: u8, map_num: u8) -> [u8; 8] {
 impl RenderMap {
     pub fn build(
         lumps: &MapLumps,
+        level: &Level,
         stack: &WadStack,
         atlas: &mut TextureAtlas,
         mode: GameMode,
@@ -1777,44 +2351,51 @@ impl RenderMap {
         let render_verts = render_only_vertices(lumps);
         let mut segs = Vec::with_capacity(lumps.segs.len());
         for seg in &lumps.segs {
-            let vi1 = seg.v1 as u16 as usize;
-            let vi2 = seg.v2 as u16 as usize;
+            let vi1 = seg.v1 as usize;
+            let vi2 = seg.v2 as usize;
             let v1 = lumps.vertexes.get(vi1).copied();
             let v2 = lumps.vertexes.get(vi2).copied();
-            let ld = lumps.linedefs.get(seg.linedef as u16 as usize).copied();
+            let ld = lumps.linedefs.get(seg.linedef as usize).copied();
             let (Some(v1), Some(v2), Some(ld)) = (v1, v2, ld) else {
                 continue;
             };
-            let side = (seg.side as u16 as usize).min(1);
+            let side = (seg.side as usize).min(1);
             let front_side_idx = ld.sidenum[side];
-            if front_side_idx < 0 {
+            if front_side_idx == NO_INDEX {
                 continue;
             }
-            let Some(front_sd) = lumps.sidedefs.get(front_side_idx as u16 as usize) else {
+            let Some(front_sd) = lumps.sidedefs.get(front_side_idx as usize) else {
                 continue;
             };
             let back_side_idx = ld.sidenum[side ^ 1];
-            let back_sector = if back_side_idx >= 0 {
+            let back_sector = if back_side_idx != NO_INDEX {
                 lumps
                     .sidedefs
-                    .get(back_side_idx as u16 as usize)
-                    .map(|sd| sd.sector.max(0) as usize)
+                    .get(back_side_idx as usize)
+                    .map(|sd| sd.sector as usize)
             } else {
                 None
             };
 
             // Render-only pseudo vertices fix BSP split-point slime trails;
             // texture u length uses the original seg endpoints.
-            let (x1, y1) = render_verts.get(vi1).copied().unwrap_or((v1.x as f64, v1.y as f64));
-            let (x2, y2) = render_verts.get(vi2).copied().unwrap_or((v2.x as f64, v2.y as f64));
-            let seg_len = (((v2.x - v1.x) as f64).powi(2) + ((v2.y - v1.y) as f64).powi(2))
-                .sqrt();
+            let (x1, y1) = render_verts
+                .get(vi1)
+                .copied()
+                .unwrap_or((map_fixed_to_f64(v1.x), map_fixed_to_f64(v1.y)));
+            let (x2, y2) = render_verts
+                .get(vi2)
+                .copied()
+                .unwrap_or((map_fixed_to_f64(v2.x), map_fixed_to_f64(v2.y)));
+            let seg_dx = map_fixed_to_f64(v2.x) - map_fixed_to_f64(v1.x);
+            let seg_dy = map_fixed_to_f64(v2.y) - map_fixed_to_f64(v1.y);
+            let seg_len = (seg_dx * seg_dx + seg_dy * seg_dy).sqrt();
             let initial_texture_offset = front_sd.texture_offset as f64;
-            let u_start = seg.offset as f64 + initial_texture_offset;
+            let u_start = map_fixed_to_f64(seg.offset) + initial_texture_offset;
             let u_end = u_start + seg_len;
 
             segs.push(RenderSeg {
-                linedef: seg.linedef as u16 as usize,
+                linedef: seg.linedef as usize,
                 side: side as u8,
                 x1,
                 y1,
@@ -1826,7 +2407,7 @@ impl RenderMap {
                 u_end,
                 row_offset: front_sd.row_offset as f64,
                 flags: ld.flags,
-                front_sector: front_sd.sector.max(0) as usize,
+                front_sector: front_sd.sector as usize,
                 back_sector,
                 top_tex: front_sd.top_texture,
                 mid_tex: front_sd.mid_texture,
@@ -1838,7 +2419,7 @@ impl RenderMap {
         let subsectors = lumps
             .subsectors
             .iter()
-            .map(|ss| (ss.first_seg.max(0) as usize, ss.num_segs.max(0) as usize))
+            .map(|ss| (ss.first_seg as usize, ss.num_segs as usize))
             .collect();
 
         let sectors = lumps
@@ -1851,9 +2432,22 @@ impl RenderMap {
             .collect();
 
         let sky_name = sky_name_for(mode, episode, map_num);
+        let translucent_segs = segs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, seg)| {
+                (seg.back_sector.is_some()
+                    && level
+                        .lines
+                        .get(seg.linedef)
+                        .is_some_and(|line| line.tranlump >= 0))
+                .then_some(idx)
+            })
+            .collect();
 
         Self {
             segs,
+            translucent_segs,
             subsectors,
             nodes: lumps.nodes.clone(),
             sectors,
@@ -1871,11 +2465,18 @@ struct DrawSeg {
     x1: i32,
     x2: i32,
     col_start: usize,
-    is_solid: bool,
     sil_top: bool,
     sil_bottom: bool,
     tsil_height: f64,
     bsil_height: f64,
+    /// Endpoint scales evaluated at the clipped seg endpoints.
+    scale1: f64,
+    scale2: f64,
+    /// Unclipped segment endpoints for point-side classification.
+    seg_x1: Fixed,
+    seg_y1: Fixed,
+    seg_x2: Fixed,
+    seg_y2: Fixed,
     /// `Some(seg_idx)` when this two-sided seg has a masked mid-texture (`R_RenderMaskedSegRange`).
     masked_seg: Option<usize>,
     /// Start in `drawseg_masked_u` (`i32::MIN` = clipped or already drawn).
@@ -1953,7 +2554,10 @@ struct RenderCtx<'a> {
     /// Boom player-selected sector `heightsec` used by `R_FakeFlat`/sprites.
     view_heightsec: Option<usize>,
     is_boom: bool,
+    /// Maintain the parallel 3D palette-index buffer for Boom translucency.
+    track_palette_indices: bool,
     sky_vscale: f64,
+    sky_projection: SkyProjection,
     focal_x_render: f64,
     focal_y: f64,
     frustum_slope: f64,
@@ -1963,10 +2567,10 @@ struct RenderCtx<'a> {
     solid_cols: usize,
     visplanes: &'a mut Vec<Visplane>,
     visplane_count: &'a mut usize,
+    visplane_hash: &'a mut VisplaneHash,
     plane_scratch: &'a mut PlaneScratch,
     drawsegs: &'a mut Vec<DrawSeg>,
     drawseg_grid: &'a mut DrawSegGrid,
-    masked_drawseg_grid: &'a mut DrawSegGrid,
     sprite_ds_candidates: &'a mut Vec<u32>,
     drawseg_dist: &'a mut Vec<f64>,
     drawseg_top_clip: &'a mut Vec<i32>,
@@ -1982,6 +2586,7 @@ struct RenderCtx<'a> {
     fuzz_colheight: &'a mut i32,
     mapped_lines: &'a mut Vec<bool>,
     flat_mips: &'a mut HashMap<[u8; 8], FlatMips>,
+    wall_batch: &'a mut WallBatchScratch,
     aniso_flats: bool,
     stats: Option<&'a mut ViewportStats>,
 }
@@ -1996,10 +2601,14 @@ impl<'a> RenderCtx<'a> {
         }
         let idx = dst_y * self.fb.width + dst_x;
         self.fb.pixels[idx] = px;
-        self.fb.palette_indices[idx] = px_idx;
+        if self.track_palette_indices {
+            self.fb.palette_indices[idx] = px_idx;
+        }
         if self.detail_shift != 0 && dst_x + 1 < self.fb.width {
             self.fb.pixels[idx + 1] = px;
-            self.fb.palette_indices[idx + 1] = px_idx;
+            if self.track_palette_indices {
+                self.fb.palette_indices[idx + 1] = px_idx;
+            }
         }
     }
 
@@ -2035,6 +2644,7 @@ impl<'a> RenderCtx<'a> {
                 ceiling_height: 0.0,
                 floor_pic: [0; 8],
                 ceiling_pic: [0; 8],
+                sky_line: None,
                 light_level: 0,
                 floor_xoffs: 0.0,
                 floor_yoffs: 0.0,
@@ -2050,6 +2660,7 @@ impl<'a> RenderCtx<'a> {
             ceiling_height: self.frame.sector_ceiling(idx),
             floor_pic: sec.floor_pic,
             ceiling_pic: sec.ceiling_pic,
+            sky_line: None,
             light_level: sec.light_level,
             floor_xoffs: fixed_to_f64(sec.floor_xoffs),
             floor_yoffs: fixed_to_f64(sec.floor_yoffs),
@@ -2080,6 +2691,7 @@ impl<'a> RenderCtx<'a> {
             ceiling_height: self.frame.sector_ceiling(sec_idx),
             floor_pic: sec.floor_pic,
             ceiling_pic: sec.ceiling_pic,
+            sky_line: sec.sky_line,
             light_level: sec.light_level,
             floor_xoffs: self.frame.sector_floor_xoffs(sec_idx),
             floor_yoffs: self.frame.sector_floor_yoffs(sec_idx),
@@ -2191,11 +2803,11 @@ impl<'a> RenderCtx<'a> {
     /// Conservative `R_CheckBBox` (`doom_og/r_bsp.c:381-487`): returns `false` only when
     /// the child bounding box `[top, bottom, left, right]` is entirely behind the camera,
     /// outside the horizontal frustum, or occluded by `ceiling_clip >= floor_clip`.
-    fn check_bbox(&self, bbox: &[i16; 4]) -> bool {
-        let top = bbox[0] as f64;
-        let bottom = bbox[1] as f64;
-        let left = bbox[2] as f64;
-        let right = bbox[3] as f64;
+    fn check_bbox(&self, bbox: &[i32; 4]) -> bool {
+        let top = map_fixed_to_f64(bbox[0]);
+        let bottom = map_fixed_to_f64(bbox[1]);
+        let left = map_fixed_to_f64(bbox[2]);
+        let right = map_fixed_to_f64(bbox[3]);
         if self.vx >= left && self.vx <= right && self.vy >= bottom && self.vy <= top {
             return true;
         }
@@ -2318,21 +2930,26 @@ impl<'a> RenderCtx<'a> {
         }
     }
 
-    fn render_bsp_node(&mut self, node_id: u16) {
+    fn render_bsp_node(&mut self, node_id: i32) {
         if self.solid_cols >= self.render_width {
             return;
         }
         if (node_id & NF_SUBSECTOR) != 0 {
-            let ss_idx = (node_id & !NF_SUBSECTOR) as usize;
+            let ss_idx = if node_id == -1 {
+                0
+            } else {
+                (node_id & !NF_SUBSECTOR) as usize
+            };
             self.render_subsector(ss_idx);
             return;
         }
         let Some(&node) = self.rmap.nodes.get(node_id as usize) else {
             return;
         };
-        let dx = self.vx - node.x as f64;
-        let dy = self.vy - node.y as f64;
-        let cross = dx * (node.dy as f64) - dy * (node.dx as f64);
+        let dx = self.vx - map_fixed_to_f64(node.x);
+        let dy = self.vy - map_fixed_to_f64(node.y);
+        let cross =
+            dx * map_fixed_to_f64(node.dy) - dy * map_fixed_to_f64(node.dx);
         // Vanilla `R_PointOnSide`: `right < left` (`dy * node.dx < dx * node.dy`, i.e. `cross > 0`) is front (0)
         let front = if cross > 0.0 { 0 } else { 1 };
         self.render_bsp_node(node.children[front]);
@@ -2350,6 +2967,7 @@ impl<'a> RenderCtx<'a> {
         height: f64,
         pic: [u8; 8],
         is_sky: bool,
+        sky_line: Option<usize>,
         is_ceil: bool,
         light_level: i16,
         xoffs: f64,
@@ -2364,6 +2982,7 @@ impl<'a> RenderCtx<'a> {
                 height,
                 pic,
                 is_sky,
+                sky_line,
                 is_ceil,
                 light_level,
                 xoffs,
@@ -2379,6 +2998,7 @@ impl<'a> RenderCtx<'a> {
             pl.height = height;
             pl.pic = pic;
             pl.is_sky = is_sky;
+            pl.sky_line = sky_line;
             pl.is_ceil = is_ceil;
             pl.light_level = light_level;
             pl.xoffs = xoffs;
@@ -2386,10 +3006,18 @@ impl<'a> RenderCtx<'a> {
             pl.minx = minx;
             pl.maxx = maxx;
             pl.sector_idx = sector_idx;
-            pl.top.clear();
-            pl.top.resize(len, u16::MAX);
-            pl.bottom.clear();
-            pl.bottom.resize(len, 0);
+            if pl.top.len() != len {
+                pl.top.clear();
+                pl.top.resize(len, u16::MAX);
+            } else {
+                pl.top.fill(u16::MAX);
+            }
+            // `bottom[x]` is only read when `top[x] != u16::MAX`, and every
+            // write of `top` is paired with `bottom`, so old values never
+            // need clearing (only the buffer length must match the view).
+            if pl.bottom.len() != len {
+                pl.bottom.resize(len, 0);
+            }
         }
     }
 
@@ -2399,48 +3027,72 @@ impl<'a> RenderCtx<'a> {
         mut height: f64,
         pic: [u8; 8],
         is_sky: bool,
+        sky_line: Option<usize>,
         is_ceil: bool,
         mut light_level: i16,
         xoffs: f64,
         yoffs: f64,
         sector_idx: usize,
     ) -> usize {
+        let sky_line = if is_sky { sky_line } else { None };
         if is_sky {
             height = 0.0;
             light_level = 0;
         }
         let count = *self.visplane_count;
-        for i in 0..count {
-            let pl = &self.visplanes[i];
-            if pl.height == height
-                && pl.pic == pic
-                && pl.is_sky == is_sky
-                && pl.is_ceil == is_ceil
-                && pl.light_level == light_level
-                && pl.xoffs == xoffs
-                && pl.yoffs == yoffs
-            {
-                return i;
+        let bucket =
+            VisplaneHash::bucket(height, &pic, is_sky, sky_line, is_ceil, light_level, xoffs, yoffs);
+        let mut i = self.visplane_hash.head[bucket];
+        while i >= 0 {
+            let idx = i as usize;
+            if idx < count {
+                let pl = &self.visplanes[idx];
+                if pl.height == height
+                    && pl.pic == pic
+                    && pl.is_sky == is_sky
+                    && pl.sky_line == sky_line
+                    && pl.is_ceil == is_ceil
+                    && pl.light_level == light_level
+                    && pl.xoffs == xoffs
+                    && pl.yoffs == yoffs
+                {
+                    return idx;
+                }
             }
+            i = self.visplane_hash.next[idx];
         }
         let idx = count;
         let minx = self.render_width as i32;
         self.reset_visplane(
-            idx, height, pic, is_sky, is_ceil, light_level, xoffs, yoffs, sector_idx, minx,
-            -1,
+            idx, height, pic, is_sky, sky_line, is_ceil, light_level, xoffs, yoffs,
+            sector_idx, minx, -1,
         );
+        self.visplane_hash.insert(idx, bucket);
         *self.visplane_count = idx + 1;
         idx
     }
 
     /// Vanilla `R_CheckPlane` (`r_plane.c:265-324`).
     fn check_plane(&mut self, pl_idx: usize, start: i32, stop: i32) -> usize {
-        let (height, pic, is_sky, is_ceil, light_level, xoffs, yoffs, sector_idx, minx, maxx) = {
+        let (
+            height,
+            pic,
+            is_sky,
+            sky_line,
+            is_ceil,
+            light_level,
+            xoffs,
+            yoffs,
+            sector_idx,
+            minx,
+            maxx,
+        ) = {
             let pl = &self.visplanes[pl_idx];
             (
                 pl.height,
                 pl.pic,
                 pl.is_sky,
+                pl.sky_line,
                 pl.is_ceil,
                 pl.light_level,
                 pl.xoffs,
@@ -2485,9 +3137,12 @@ impl<'a> RenderCtx<'a> {
 
         let idx = *self.visplane_count;
         self.reset_visplane(
-            idx, height, pic, is_sky, is_ceil, light_level, xoffs, yoffs, sector_idx, start,
-            stop,
+            idx, height, pic, is_sky, sky_line, is_ceil, light_level, xoffs, yoffs,
+            sector_idx, start, stop,
         );
+        let bucket =
+            VisplaneHash::bucket(height, &pic, is_sky, sky_line, is_ceil, light_level, xoffs, yoffs);
+        self.visplane_hash.insert(idx, bucket);
         *self.visplane_count = idx + 1;
         idx
     }
@@ -2498,7 +3153,15 @@ impl<'a> RenderCtx<'a> {
     /// per screen row and pixels are written row-major. Formula order and
     /// pixel membership are identical to the former column-first path.
     fn draw_planes(&mut self) {
-        let sky_tex = self.atlas.get_texture(&self.rmap.sky_name);
+        if self.track_palette_indices {
+            self.draw_planes_impl::<true>();
+        } else {
+            self.draw_planes_impl::<false>();
+        }
+    }
+
+    fn draw_planes_impl<const TRACK_INDICES: bool>(&mut self) {
+        let default_sky_tex = self.atlas.get_texture(&self.rmap.sky_name);
         let plane_count = *self.visplane_count;
         let render_width = self.render_width;
         let view = self.view;
@@ -2514,6 +3177,8 @@ impl<'a> RenderCtx<'a> {
         let vx = self.vx;
         let vy = self.vy;
         let sky_vscale = self.sky_vscale;
+        let sky_projection = self.sky_projection;
+        let sky_column_step = sky_column_angle_step(sky_vscale, detail_shift);
         let angle_rad = self.angle_rad;
         let cos_a = self.cos_a;
         let sin_a = self.sin_a;
@@ -2526,6 +3191,7 @@ impl<'a> RenderCtx<'a> {
         let atlas = self.atlas;
         let rmap = self.rmap;
         let level = self.level;
+        let frame = self.frame;
         let fb_width = self.fb.width;
         let fb_height = self.fb.height;
         // Boom `do_draw_plane`: sky is always `fullcolormap` (selected
@@ -2536,7 +3202,9 @@ impl<'a> RenderCtx<'a> {
         } else {
             fixed_colormap.map(|cm| tables.row(ShadeRow::exact_row(cm)))
         };
-        let fixed_sky_index_row = if is_boom {
+        let fixed_sky_index_row = if !TRACK_INDICES {
+            None
+        } else if is_boom {
             Some(tables.index_row_for_colormap(
                 view_colormap,
                 ShadeRow::Fixed(0),
@@ -2546,10 +3214,6 @@ impl<'a> RenderCtx<'a> {
                 tables.index_row_for_colormap(0, ShadeRow::exact_row(cm))
             })
         };
-        let sky_valid = sky_tex
-            .map(|t| t.width > 0 && t.height > 0)
-            .unwrap_or(false);
-        let sky_fallback_idx: usize = if sky_tex.is_some() { 0 } else { 196 };
         let full2_cols = if detail_shift == 0 {
             0
         } else {
@@ -2559,7 +3223,6 @@ impl<'a> RenderCtx<'a> {
 
         let mut ps = std::mem::take(&mut *self.plane_scratch);
         let mut dirs_ready = false;
-        let mut sky_cols_ready = false;
 
         let mut rendered = 0u64;
         let mut sky_planes = 0u64;
@@ -2575,6 +3238,7 @@ impl<'a> RenderCtx<'a> {
                 continue;
             }
             let is_sky = visplanes[i].is_sky;
+            let sky_line = visplanes[i].sky_line;
             if is_sky {
                 sky_planes += 1;
             }
@@ -2668,23 +3332,50 @@ impl<'a> RenderCtx<'a> {
             let word_end = scan_max >> 6;
 
             if is_sky {
-                if sky_valid && !sky_cols_ready {
+                let transfer = sky_line.and_then(|line_idx| {
+                    let line = level.lines.get(line_idx)?;
+                    let side_idx = line.sidenum[0];
+                    if side_idx == NO_INDEX {
+                        return None;
+                    }
+                    let side = level.sides.get(side_idx as usize)?;
+                    let tex = atlas.get_texture_animated(&side.top_tex, level.level_time);
+                    let raw_offset = fixed_to_f64(side.texture_offset);
+                    let raw_row = fixed_to_f64(side.row_offset);
+                    let offset = frame.side_texture_offset(side_idx as usize, raw_offset);
+                    let row = frame.side_row_offset(side_idx as usize, raw_row);
+                    Some((tex, offset, row, line.special != 272))
+                });
+                let (sky_tex, sky_angle, sky_mid, transfer_flip) = match transfer {
+                    Some((tex, offset, row, flip)) => (
+                        tex,
+                        angle_rad + sky_texture_offset_rad(offset),
+                        row - 28.0,
+                        Some(flip),
+                    ),
+                    None => (default_sky_tex, angle_rad, 100.0, None),
+                };
+                let sky = sky_tex.filter(|t| t.width > 0 && t.height > 0);
+                if let Some(t) = sky {
                     ps.prepare_sky_cols(
                         render_width,
                         half_w,
                         focal_x,
-                        angle_rad,
-                        sky_tex.map(|t| t.width).unwrap_or(0),
+                        sky_column_step,
+                        sky_angle,
+                        t.width,
+                        transfer_flip,
+                        sky_projection,
                     );
-                    sky_cols_ready = true;
                 }
-                let sky = sky_tex.filter(|t| t.width > 0 && t.height > 0);
+                let sky_fallback_idx: usize = if sky_tex.is_some() { 0 } else { 196 };
                 let sky_height = sky.map(|t| t.height).unwrap_or(0);
                 let sky_columns = sky.map(|t| t.columns.as_slice()).unwrap_or(&[]);
+                let cylindrical = sky_projection == SkyProjection::Cylindrical;
                 for y in y_lo..y_hi {
                     apply_plane_row_events(&mut ps, y as usize);
-                    let inv_scale = sky_vscale;
-                    let v = floor_to_i32(100.0 + (((y as f64) + 0.5) - centery) * inv_scale);
+                    let v = sky_texture_row(y as usize, centery, sky_vscale, sky_mid);
+                    let sky_delta = (((y as f64) + 0.5) - centery) * sky_vscale;
                     let sky_y = if sky.is_some() {
                         wrap_texture_v(v, sky_height)
                     } else {
@@ -2695,6 +3386,7 @@ impl<'a> RenderCtx<'a> {
                     let row_base = if row_valid { y_dst * fb_width } else { 0 };
                     let active_bits = &ps.active_bits;
                     let sky_col = &ps.sky_col;
+                    let sky_vfactor = &ps.sky_vfactor;
                     for_each_active_run(active_bits, word_start, word_end, render_width, |xs, xe| {
                         sky_px += plane_stats_pixels(xs, xe, detail_shift, full2_cols);
                         if !row_valid {
@@ -2711,21 +3403,56 @@ impl<'a> RenderCtx<'a> {
                                 let start_native = view_x + xs;
                                 let end_native = view_x + end_clip;
                                 let dst = &mut row[start_native..end_native];
-                                let dst_idx = &mut row_idx[start_native..end_native];
-                                for (off, (dst_px, dst_pal)) in
-                                    dst.iter_mut().zip(dst_idx.iter_mut()).enumerate()
-                                {
-                                    let x = xs + off;
-                                    let src = columns[sky_col[x] * sky_height + sky_y];
-                                    let out_idx = match fixed_sky_index_row {
-                                        Some(r) => r[src as usize],
-                                        None => src,
-                                    };
-                                    *dst_px = match fixed_sky_row {
-                                        Some(r) => r[src as usize],
-                                        None => tables.pal_u32[src as usize],
-                                    };
-                                    *dst_pal = out_idx;
+                                if TRACK_INDICES {
+                                    let dst_idx = &mut row_idx[start_native..end_native];
+                                    for (off, (dst_px, dst_pal)) in
+                                        dst.iter_mut().zip(dst_idx.iter_mut()).enumerate()
+                                    {
+                                        let x = xs + off;
+                                        let sky_y = if cylindrical {
+                                            wrap_texture_v(
+                                                sky_row_at_delta(
+                                                    sky_delta,
+                                                    sky_mid,
+                                                    sky_vfactor[x],
+                                                ),
+                                                sky_height,
+                                            )
+                                        } else {
+                                            sky_y
+                                        };
+                                        let src = columns[sky_col[x] * sky_height + sky_y];
+                                        let out_idx = match fixed_sky_index_row {
+                                            Some(r) => r[src as usize],
+                                            None => src,
+                                        };
+                                        *dst_px = match fixed_sky_row {
+                                            Some(r) => r[src as usize],
+                                            None => tables.pal_u32[src as usize],
+                                        };
+                                        *dst_pal = out_idx;
+                                    }
+                                } else {
+                                    for (off, dst_px) in dst.iter_mut().enumerate() {
+                                        let x = xs + off;
+                                        let sky_y = if cylindrical {
+                                            wrap_texture_v(
+                                                sky_row_at_delta(
+                                                    sky_delta,
+                                                    sky_mid,
+                                                    sky_vfactor[x],
+                                                ),
+                                                sky_height,
+                                            )
+                                        } else {
+                                            sky_y
+                                        };
+                                        let src = columns[sky_col[x] * sky_height + sky_y];
+                                        *dst_px = match fixed_sky_row {
+                                            Some(r) => r[src as usize],
+                                            None => tables.pal_u32[src as usize],
+                                        };
+                                    }
                                 }
                             } else {
                                 for x in xs..=xe {
@@ -2733,6 +3460,18 @@ impl<'a> RenderCtx<'a> {
                                     if dst_x >= fb_width {
                                         break;
                                     }
+                                    let sky_y = if cylindrical {
+                                        wrap_texture_v(
+                                            sky_row_at_delta(
+                                                sky_delta,
+                                                sky_mid,
+                                                sky_vfactor[x],
+                                            ),
+                                            sky_height,
+                                        )
+                                    } else {
+                                        sky_y
+                                    };
                                     let src = columns[sky_col[x] * sky_height + sky_y];
                                     let out_idx = match fixed_sky_index_row {
                                         Some(r) => r[src as usize],
@@ -2743,10 +3482,14 @@ impl<'a> RenderCtx<'a> {
                                         None => tables.pal_u32[src as usize],
                                     };
                                     row[dst_x] = px;
-                                    row_idx[dst_x] = out_idx;
+                                    if TRACK_INDICES {
+                                        row_idx[dst_x] = out_idx;
+                                    }
                                     if dst_x + 1 < fb_width {
                                         row[dst_x + 1] = px;
-                                        row_idx[dst_x + 1] = out_idx;
+                                        if TRACK_INDICES {
+                                            row_idx[dst_x + 1] = out_idx;
+                                        }
                                     }
                                 }
                             }
@@ -2766,7 +3509,9 @@ impl<'a> RenderCtx<'a> {
                             let e = end_native.min(fb_width);
                             if s < e {
                                 row[s..e].fill(px);
-                                row_idx[s..e].fill(out_idx);
+                                if TRACK_INDICES {
+                                    row_idx[s..e].fill(out_idx);
+                                }
                             }
                         }
                     });
@@ -2802,7 +3547,11 @@ impl<'a> RenderCtx<'a> {
                         aniso_flats.then(|| flat_filter_for_row(dist, focal_x, dy, is_ceil, max_dir));
                     let shade = zlight.shade(dist);
                     let row_ref = tables.row_for_colormap(view_colormap, shade);
-                    let index_row = tables.index_row_for_colormap(view_colormap, shade);
+                    let index_row: &[u8; 256] = if TRACK_INDICES {
+                        tables.index_row_for_colormap(view_colormap, shade)
+                    } else {
+                        &ZERO_INDEX_ROW
+                    };
                     let y_dst = view_y + y as usize;
                     let row_valid = y_dst < fb_height;
                     let row_base = if row_valid { y_dst * fb_width } else { 0 };
@@ -2865,10 +3614,12 @@ impl<'a> RenderCtx<'a> {
                                     dst4[1] = p1;
                                     dst4[2] = p2;
                                     dst4[3] = p3;
-                                    idx4[0] = tables.palette_index_fast(p0);
-                                    idx4[1] = tables.palette_index_fast(p1);
-                                    idx4[2] = tables.palette_index_fast(p2);
-                                    idx4[3] = tables.palette_index_fast(p3);
+                                    if TRACK_INDICES {
+                                        idx4[0] = tables.palette_index_fast(p0);
+                                        idx4[1] = tables.palette_index_fast(p1);
+                                        idx4[2] = tables.palette_index_fast(p2);
+                                        idx4[3] = tables.palette_index_fast(p3);
+                                    }
                                 }
                                 let dst_tail = dst_chunks.into_remainder();
                                 let idx_tail = dst_idx_chunks.into_remainder();
@@ -2885,7 +3636,9 @@ impl<'a> RenderCtx<'a> {
                                         neg_vy, dx, dy, filter,
                                     );
                                     *dst_px = px;
-                                    *dst_idx_px = tables.palette_index_fast(px);
+                                    if TRACK_INDICES {
+                                        *dst_idx_px = tables.palette_index_fast(px);
+                                    }
                                 }
                             } else {
                                 for x in xs..=xe {
@@ -2897,12 +3650,20 @@ impl<'a> RenderCtx<'a> {
                                         tex, coord_shift, row_shift, mask, row_ref, plane_vx,
                                         plane_neg_vy, dir_x[x], dir_y[x], filter,
                                     );
-                                    let out_idx = tables.palette_index_fast(px);
+                                    let out_idx = if TRACK_INDICES {
+                                        tables.palette_index_fast(px)
+                                    } else {
+                                        0
+                                    };
                                     row[dst_x] = px;
-                                    row_idx[dst_x] = out_idx;
+                                    if TRACK_INDICES {
+                                        row_idx[dst_x] = out_idx;
+                                    }
                                     if dst_x + 1 < fb_width {
                                         row[dst_x + 1] = px;
-                                        row_idx[dst_x + 1] = out_idx;
+                                        if TRACK_INDICES {
+                                            row_idx[dst_x + 1] = out_idx;
+                                        }
                                     }
                                 }
                             }
@@ -2955,10 +3716,12 @@ impl<'a> RenderCtx<'a> {
                                     dst4[1] = p1;
                                     dst4[2] = p2;
                                     dst4[3] = p3;
-                                    idx4[0] = i0;
-                                    idx4[1] = i1;
-                                    idx4[2] = i2;
-                                    idx4[3] = i3;
+                                    if TRACK_INDICES {
+                                        idx4[0] = i0;
+                                        idx4[1] = i1;
+                                        idx4[2] = i2;
+                                        idx4[3] = i3;
+                                    }
                                 }
                                 let dst_tail = dst_chunks.into_remainder();
                                 let idx_tail = dst_idx_chunks.into_remainder();
@@ -2975,7 +3738,9 @@ impl<'a> RenderCtx<'a> {
                                         dist_run,
                                     );
                                     *dst_px = px;
-                                    *dst_idx_px = out_idx;
+                                    if TRACK_INDICES {
+                                        *dst_idx_px = out_idx;
+                                    }
                                 }
                             } else {
                                 for x in xs..=xe {
@@ -2991,10 +3756,14 @@ impl<'a> RenderCtx<'a> {
                                     let px = row_ref[color as usize];
                                     let out_idx = index_row[color as usize];
                                     row[dst_x] = px;
-                                    row_idx[dst_x] = out_idx;
+                                    if TRACK_INDICES {
+                                        row_idx[dst_x] = out_idx;
+                                    }
                                     if dst_x + 1 < fb_width {
                                         row[dst_x + 1] = px;
-                                        row_idx[dst_x + 1] = out_idx;
+                                        if TRACK_INDICES {
+                                            row_idx[dst_x + 1] = out_idx;
+                                        }
                                     }
                                 }
                             }
@@ -3008,7 +3777,9 @@ impl<'a> RenderCtx<'a> {
                                     let s = view_x + xs;
                                     let e = view_x + end_clip;
                                     row[s..e].fill(px);
-                                    row_idx[s..e].fill(out_idx);
+                                    if TRACK_INDICES {
+                                        row_idx[s..e].fill(out_idx);
+                                    }
                                 }
                             } else {
                                 let start_native = view_x + (xs << detail_shift);
@@ -3017,7 +3788,9 @@ impl<'a> RenderCtx<'a> {
                                 let e = end_native.min(fb_width);
                                 if s < e {
                                     row[s..e].fill(px);
-                                    row_idx[s..e].fill(out_idx);
+                                    if TRACK_INDICES {
+                                        row_idx[s..e].fill(out_idx);
+                                    }
                                 }
                             }
                         }
@@ -3067,6 +3840,7 @@ impl<'a> RenderCtx<'a> {
                     fake.floor_height,
                     fake.floor_pic,
                     floor_is_sky,
+                    fake.sky_line,
                     false,
                     floorlight,
                     fake.floor_xoffs,
@@ -3082,6 +3856,7 @@ impl<'a> RenderCtx<'a> {
                         fake.ceiling_height,
                         fake.ceiling_pic,
                         ceil_is_sky,
+                        fake.sky_line,
                         true,
                         ceillight,
                         fake.ceiling_xoffs,
@@ -3117,6 +3892,7 @@ impl<'a> RenderCtx<'a> {
                 front_floor_f,
                 floor_pic,
                 floor_is_sky,
+                None,
                 false,
                 light_level,
                 floor_xoffs,
@@ -3131,6 +3907,7 @@ impl<'a> RenderCtx<'a> {
                 front_ceil_f,
                 ceil_pic,
                 ceil_is_sky,
+                None,
                 true,
                 light_level,
                 ceil_xoffs,
@@ -3309,6 +4086,11 @@ impl<'a> RenderCtx<'a> {
         let top_tex = self.atlas.get_texture_animated(&top_name, lt);
         let mid_tex = self.atlas.get_texture_animated(&mid_name, lt);
         let bot_tex = self.atlas.get_texture_animated(&bot_name, lt);
+        let tier_texs = [mid_tex, top_tex, bot_tex];
+        // Direct per-column writes benchmark faster than the 4-column batch
+        // scratch path on large scenes (no scratch/mask round trip).
+        let use_wall_batch = false;
+        let mut wall_batch = WallBatch::new();
 
         let back_info = seg.back_sector.map(|bidx| {
             let b = if is_boom {
@@ -3499,7 +4281,8 @@ impl<'a> RenderCtx<'a> {
         // Vanilla `drawseg_t` silhouette setup (`r_segs.c:476-524`) with Boom's
         // closed-door/doorclosed clipping (`boom202/R_SEGS.C:573-587`).
         let ds_len = (ix2 - ix1 + 1) as usize;
-        let (is_solid, sil_top, sil_bottom, tsil_height, bsil_height) = match back_info {
+        let (is_solid, mut sil_top, mut sil_bottom, mut tsil_height, mut bsil_height) =
+            match back_info {
             None => (true, true, true, f64::NEG_INFINITY, f64::INFINITY),
             Some((back_floor, back_ceil, _, _, _, _, _, _, _, _, _, _)) => {
                 let mut sb = false;
@@ -3546,6 +4329,13 @@ impl<'a> RenderCtx<'a> {
         self.drawseg_top_clip.resize(col_start + ds_len, 0);
         self.drawseg_bot_clip
             .resize(col_start + ds_len, self.view.height as i32);
+        if back_info.is_none() {
+            // Single-sided walls clip sprites away over their full span.
+            for i in col_start..col_start + ds_len {
+                self.drawseg_top_clip[i] = self.view.height as i32;
+                self.drawseg_bot_clip[i] = 0;
+            }
+        }
         let masked_start = if has_masked {
             let start = self.drawseg_masked_u.len();
             self.drawseg_masked_u.resize(start + ds_len, i32::MIN);
@@ -3645,6 +4435,29 @@ impl<'a> RenderCtx<'a> {
             let xf = center_x;
             center_x += 1.0;
             let xu = x as usize;
+            if use_wall_batch && wall_batch.cols == 4 {
+                flush_wall_batch(
+                    &mut *self.fb,
+                    self.tables,
+                    self.view,
+                    self.view_colormap,
+                    self.vz,
+                    self.track_palette_indices,
+                    &mut wall_batch,
+                    &tier_texs,
+                    &mut *self.wall_batch,
+                );
+            }
+            let batch_slot = if use_wall_batch {
+                if wall_batch.cols == 0 {
+                    wall_batch.start_x = xu;
+                }
+                let slot = wall_batch.cols;
+                wall_batch.cols += 1;
+                slot
+            } else {
+                0
+            };
             let ds_col = (x - ix1) as usize;
             let cclip = self.ceiling_clip[xu];
             let fclip = self.floor_clip[xu];
@@ -3666,10 +4479,6 @@ impl<'a> RenderCtx<'a> {
                 self.drawseg_masked_u[masked_start + ds_col] = u;
             }
             let shade = front_light.shade(dist);
-            let tables = self.tables;
-            let shade_row = tables.row_for_colormap(self.view_colormap, shade);
-            let shade_index_row =
-                tables.index_row_for_colormap(self.view_colormap, shade);
 
             // Unified half-open vertical span for this column's pixel centers.
             let top_y = pixel_index(half_h - top_proj * inv_z);
@@ -3701,16 +4510,19 @@ impl<'a> RenderCtx<'a> {
                     let y0 = top_y.max(cclip);
                     let y1 = bot_y.min(fclip);
                     if y0 < y1 {
-                        self.draw_tex_col(
+                        self.draw_wall_tier(
+                            use_wall_batch,
+                            &mut wall_batch,
+                            batch_slot,
                             xu,
+                            0,
                             y0,
                             y1,
                             u,
                             mid_v_anchor,
                             inv_focal,
+                            shade,
                             mid_tex,
-                            shade_row,
-                            shade_index_row,
                         );
                         wall_mid_tiers += 1;
                     }
@@ -3736,16 +4548,19 @@ impl<'a> RenderCtx<'a> {
                         let u_start = top_y.max(cclip);
                         let u_end = btop_y.min(fclip);
                         if u_start < u_end {
-                            self.draw_tex_col(
+                            self.draw_wall_tier(
+                                use_wall_batch,
+                                &mut wall_batch,
+                                batch_slot,
                                 xu,
+                                1,
                                 u_start,
                                 u_end,
                                 u,
                                 top_v_anchor,
                                 inv_focal,
+                                shade,
                                 top_tex,
-                                shade_row,
-                                shade_index_row,
                             );
                             wall_top_tiers += 1;
                         }
@@ -3756,16 +4571,19 @@ impl<'a> RenderCtx<'a> {
                         let l_start = bbot_y.max(cclip);
                         let l_end = bot_y.min(fclip);
                         if l_start < l_end {
-                            self.draw_tex_col(
+                            self.draw_wall_tier(
+                                use_wall_batch,
+                                &mut wall_batch,
+                                batch_slot,
                                 xu,
+                                2,
                                 l_start,
                                 l_end,
                                 u,
                                 bot_v_anchor,
                                 inv_focal,
+                                shade,
                                 bot_tex,
-                                shade_row,
-                                shade_index_row,
                             );
                             wall_bot_tiers += 1;
                         }
@@ -3812,6 +4630,19 @@ impl<'a> RenderCtx<'a> {
                 }
             }
         }
+        if use_wall_batch {
+            flush_wall_batch(
+                &mut *self.fb,
+                self.tables,
+                self.view,
+                self.view_colormap,
+                self.vz,
+                self.track_palette_indices,
+                &mut wall_batch,
+                &tier_texs,
+                &mut *self.wall_batch,
+            );
+        }
 
         // Vanilla `R_StoreWallRange` marks `linedef->flags |= ML_MAPPED` once the
         // segment has a visible (non-occluded) screen range. Track the same fact in
@@ -3830,16 +4661,49 @@ impl<'a> RenderCtx<'a> {
             }
         }
 
+        if ds_any_closed {
+            if let Some((back_floor, back_ceil, ..)) = back_info {
+                if !sil_bottom {
+                    sil_bottom = true;
+                    bsil_height = back_floor;
+                }
+                if !sil_top {
+                    sil_top = true;
+                    tsil_height = back_ceil;
+                }
+            }
+        }
+        if has_masked {
+            if !sil_top {
+                sil_top = true;
+                tsil_height = f64::NEG_INFINITY;
+            }
+            if !sil_bottom {
+                sil_bottom = true;
+                bsil_height = f64::INFINITY;
+            }
+        }
+        let ds_scale1 = focal_x * inv_z1;
+        let ds_scale2 = focal_x * inv_z2;
+        let ds_seg_x1 = f64_to_fixed(seg.x1);
+        let ds_seg_y1 = f64_to_fixed(seg.y1);
+        let ds_seg_x2 = f64_to_fixed(seg.x2);
+        let ds_seg_y2 = f64_to_fixed(seg.y2);
         if ds_any_drawn && (is_solid || sil_top || sil_bottom || has_masked || ds_any_closed) {
             self.drawsegs.push(DrawSeg {
                 x1: ix1,
                 x2: ix2,
                 col_start,
-                is_solid,
                 sil_top,
                 sil_bottom,
                 tsil_height,
                 bsil_height,
+                scale1: ds_scale1,
+                scale2: ds_scale2,
+                seg_x1: ds_seg_x1,
+                seg_y1: ds_seg_y1,
+                seg_x2: ds_seg_x2,
+                seg_y2: ds_seg_y2,
                 masked_seg: if has_masked { Some(seg_idx) } else { None },
                 masked_start,
                 masked_v_anchor,
@@ -3852,6 +4716,51 @@ impl<'a> RenderCtx<'a> {
             if has_masked {
                 self.drawseg_masked_u.truncate(masked_start);
             }
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn draw_wall_tier(
+        &mut self,
+        use_batch: bool,
+        batch: &mut WallBatch,
+        batch_slot: u8,
+        x: usize,
+        tier: u8,
+        y0: i32,
+        y1: i32,
+        u: i32,
+        v_anchor: f64,
+        inv_focal: f64,
+        shade: ShadeRow,
+        tex: Option<&WallTexture>,
+    ) {
+        if use_batch {
+            let reported = y1.min(self.view.height as i32) - y0.max(0);
+            self.note_wall_pixels(x, reported);
+            let n = batch.cmd_len;
+            debug_assert!(n < batch.cmds.len());
+            batch.cmds[n] = WallBatchCmd {
+                col: batch_slot,
+                tier,
+                y0,
+                y1,
+                u,
+                v_anchor,
+                inv_focal,
+                shade,
+            };
+            batch.cmd_len = n + 1;
+        } else {
+            let tables = self.tables;
+            let row = tables.row_for_colormap(self.view_colormap, shade);
+            let index_row: &[u8; 256] = if self.track_palette_indices {
+                tables.index_row_for_colormap(self.view_colormap, shade)
+            } else {
+                &ZERO_INDEX_ROW
+            };
+            self.draw_tex_col(x, y0, y1, u, v_anchor, inv_focal, tex, row, index_row);
         }
     }
 
@@ -3881,6 +4790,7 @@ impl<'a> RenderCtx<'a> {
         let fb_rows = fb_height.saturating_sub(view.y);
         let y1_write = y1.min(fb_rows.min(i32::MAX as usize) as i32);
         let can_write = dst_x < fb_width && y0 < y1_write;
+        let track_indices = self.track_palette_indices;
         if can_write {
             let first_idx = (view.y + y0 as usize) * fb_width + dst_x;
             let stride = fb_width;
@@ -3962,11 +4872,13 @@ impl<'a> RenderCtx<'a> {
                                 *ptr.add(stride * 2) = p2;
                                 *ptr.add(stride * 3) = p3;
                                 ptr = ptr.add(stride4);
-                                *idx_ptr = i0;
-                                *idx_ptr.add(stride) = i1;
-                                *idx_ptr.add(stride * 2) = i2;
-                                *idx_ptr.add(stride * 3) = i3;
-                                idx_ptr = idx_ptr.add(stride4);
+                                if track_indices {
+                                    *idx_ptr = i0;
+                                    *idx_ptr.add(stride) = i1;
+                                    *idx_ptr.add(stride * 2) = i2;
+                                    *idx_ptr.add(stride * 3) = i3;
+                                    idx_ptr = idx_ptr.add(stride4);
+                                }
                             }
                             z = z3 + 1.0;
                             chunks -= 1;
@@ -3984,9 +4896,11 @@ impl<'a> RenderCtx<'a> {
                             // SAFETY: can_write plus y1_write <= fb_rows proves ptr in bounds.
                             unsafe {
                                 *ptr = px;
-                                *idx_ptr = out_idx;
+                                if track_indices {
+                                    *idx_ptr = out_idx;
+                                    idx_ptr = idx_ptr.add(stride);
+                                }
                                 ptr = ptr.add(stride);
-                                idx_ptr = idx_ptr.add(stride);
                             }
                             z += 1.0;
                         }
@@ -4037,11 +4951,13 @@ impl<'a> RenderCtx<'a> {
                                 *ptr.add(stride * 2) = p2;
                                 *ptr.add(stride * 3) = p3;
                                 ptr = ptr.add(stride4);
-                                *idx_ptr = i0;
-                                *idx_ptr.add(stride) = i1;
-                                *idx_ptr.add(stride * 2) = i2;
-                                *idx_ptr.add(stride * 3) = i3;
-                                idx_ptr = idx_ptr.add(stride4);
+                                if track_indices {
+                                    *idx_ptr = i0;
+                                    *idx_ptr.add(stride) = i1;
+                                    *idx_ptr.add(stride * 2) = i2;
+                                    *idx_ptr.add(stride * 3) = i3;
+                                    idx_ptr = idx_ptr.add(stride4);
+                                }
                             }
                             z = z3 + 1.0;
                             chunks -= 1;
@@ -4059,9 +4975,11 @@ impl<'a> RenderCtx<'a> {
                             // SAFETY: can_write plus y1_write <= fb_rows proves ptr in bounds.
                             unsafe {
                                 *ptr = px;
-                                *idx_ptr = out_idx;
+                                if track_indices {
+                                    *idx_ptr = out_idx;
+                                    idx_ptr = idx_ptr.add(stride);
+                                }
                                 ptr = ptr.add(stride);
-                                idx_ptr = idx_ptr.add(stride);
                             }
                             z += 1.0;
                         }
@@ -4083,13 +5001,17 @@ impl<'a> RenderCtx<'a> {
                             // SAFETY: can_write proves ptr in bounds; write_second guards ptr + 1.
                             unsafe {
                                 *ptr = px;
-                                *idx_ptr = out_idx;
+                                if track_indices {
+                                    *idx_ptr = out_idx;
+                                    if write_second {
+                                        *idx_ptr.add(1) = out_idx;
+                                    }
+                                    idx_ptr = idx_ptr.add(stride);
+                                }
                                 if write_second {
                                     *ptr.add(1) = px;
-                                    *idx_ptr.add(1) = out_idx;
                                 }
                                 ptr = ptr.add(stride);
-                                idx_ptr = idx_ptr.add(stride);
                             }
                             z += 1.0;
                         }
@@ -4104,13 +5026,17 @@ impl<'a> RenderCtx<'a> {
                             // SAFETY: can_write proves ptr in bounds; write_second guards ptr + 1.
                             unsafe {
                                 *ptr = px;
-                                *idx_ptr = out_idx;
+                                if track_indices {
+                                    *idx_ptr = out_idx;
+                                    if write_second {
+                                        *idx_ptr.add(1) = out_idx;
+                                    }
+                                    idx_ptr = idx_ptr.add(stride);
+                                }
                                 if write_second {
                                     *ptr.add(1) = px;
-                                    *idx_ptr.add(1) = out_idx;
                                 }
                                 ptr = ptr.add(stride);
-                                idx_ptr = idx_ptr.add(stride);
                             }
                             z += 1.0;
                         }
@@ -4128,7 +5054,9 @@ impl<'a> RenderCtx<'a> {
                         // SAFETY: can_write plus y1_write <= fb_rows proves idx in bounds.
                         unsafe {
                             *pixels.add(idx) = constant;
-                            *indices_ptr.add(idx) = constant_idx;
+                            if track_indices {
+                                *indices_ptr.add(idx) = constant_idx;
+                            }
                         }
                         idx += stride;
                     }
@@ -4139,10 +5067,14 @@ impl<'a> RenderCtx<'a> {
                         // SAFETY: can_write proves idx in bounds; write_second guards idx + 1.
                         unsafe {
                             *pixels.add(idx) = constant;
-                            *indices_ptr.add(idx) = constant_idx;
+                            if track_indices {
+                                *indices_ptr.add(idx) = constant_idx;
+                            }
                             if write_second {
                                 *pixels.add(idx + 1) = constant;
-                                *indices_ptr.add(idx + 1) = constant_idx;
+                                if track_indices {
+                                    *indices_ptr.add(idx + 1) = constant_idx;
+                                }
                             }
                         }
                         idx += stride;
@@ -4155,7 +5087,7 @@ impl<'a> RenderCtx<'a> {
 
     /// Exact port of Vanilla `R_RenderMaskedSegRange` (`r_segs.c:103-190`):
     /// draws transparent two-sided mid-textures (fences, bars, grates) in `x1..=x2`.
-    fn render_masked_seg_range(&mut self, ds_idx: usize, x1: i32, x2: i32, min_dist: f64) {
+    fn render_masked_seg_range(&mut self, ds_idx: usize, x1: i32, x2: i32) {
         let Some((
             seg_idx,
             ds_x1,
@@ -4205,9 +5137,13 @@ impl<'a> RenderCtx<'a> {
         let fb_width = self.fb.width;
         let fb_height = self.fb.height;
         let detail_shift = self.detail_shift;
+        let rx1 = x1.max(ds_x1);
+        let rx2 = x2.min(ds_x2);
+        let track_indices = self.track_palette_indices;
         // Boom `R_RenderMaskedSegRange`: translucent 2s mid-textures when
         // `line.tranlump >= 0 && general_translucency`.
-        let tranmap = if self.is_boom
+        let tranmap = if track_indices
+            && self.is_boom
             && self.level.boom.general_translucency
             && self.level.lines[seg.linedef].tranlump >= 0
         {
@@ -4215,55 +5151,31 @@ impl<'a> RenderCtx<'a> {
         } else {
             None
         };
-        let rx1 = x1.max(ds_x1);
-        let rx2 = x2.min(ds_x2);
         let mut masked_writes = 0u64;
 
         let tex_valid = tex.width > 0 && tex.height > 0;
         let height = tex.height;
         let height_i32 = height as i32;
 
-        // Fast row-major tiled path for the common high-detail translucent
-        // masked mid (Boom's translucent 2s boxes). Processing a 16-column
-        // tile per screen row keeps both framebuffer and palette-index cache
-        // lines hot instead of walking full-height columns one at a time.
-        let fast_tiled = tranmap.is_some()
-            && detail_shift == 0
+        // Exact opaque-span clipped mask path for high-detail masked mids.
+        // Each opaque texel run maps monotonically to one screen-row interval.
+        let bounds_ok = detail_shift == 0
             && tex_valid
+            && tex.column_span_offsets.len() == tex.width + 1
             && view.y + view.height <= fb_height
             && view.x + self.render_width <= fb_width;
-        if fast_tiled {
-            struct FastMaskedCol<'t> {
-                col: &'t [u8],
-                opaque: &'t [bool],
-                row: &'t [u32; 256],
-                index_row: Option<&'t [u8; 256]>,
-                raw_row: Option<&'t [u8]>,
-                ct: i32,
-                cb: i32,
-                dst_x: usize,
-                inv_focal: f64,
-            }
-            const TILE_WIDTH: i32 = 16;
-            let tm = tranmap.expect("fast_tiled requires a tranmap");
-            let mut tile_cols: Vec<FastMaskedCol<'_>> = Vec::with_capacity(TILE_WIDTH as usize);
-            let mut x = rx1;
-            while x <= rx2 {
-                let tile_end = (x + TILE_WIDTH - 1).min(rx2);
-                tile_cols.clear();
-                let mut min_ct = view.height as i32;
-                let mut max_cb = 0i32;
-                for cx in x..=tile_end {
-                    let ds_col = (cx - ds_x1) as usize;
+        if bounds_ok {
+            let base_v = v_anchor - vz;
+            if tranmap.is_none() && !track_indices {
+                // Plain opaque masked mids: no palette-index tracking and no
+                // Boom translucency, so only the shaded pixel row is needed.
+                for x in rx1..=rx2 {
+                    let ds_col = (x - ds_x1) as usize;
                     let u = self.drawseg_masked_u[masked_start + ds_col];
                     if u == i32::MIN {
                         continue;
                     }
                     let dist = self.drawseg_dist[col_start + ds_col];
-                    if dist <= min_dist {
-                        continue;
-                    }
-                    // Mark column as drawn for this pass.
                     self.drawseg_masked_u[masked_start + ds_col] = i32::MIN;
                     let ct = self.drawseg_top_clip[col_start + ds_col].max(0);
                     let cb = self
@@ -4272,91 +5184,318 @@ impl<'a> RenderCtx<'a> {
                     if ct >= cb {
                         continue;
                     }
+                    let inv_focal = dist / focal_y;
+                    let scale_y = focal_y / dist;
+                    let v_top = masked_span_row_v(ct, v_anchor, vz, inv_focal, half_h);
+                    let v_bot = masked_span_row_v(cb - 1, v_anchor, vz, inv_focal, half_h);
+                    if v_bot < 0 || v_top >= height_i32 {
+                        continue;
+                    }
                     let shade = front_light.shade(dist);
-                    let raw_row = tables.raw_colormap_row(view_colormap, shade);
                     let row = tables.row_for_colormap(view_colormap, shade);
-                    let index_row = if raw_row.is_none() {
-                        Some(tables.index_row_for_colormap(view_colormap, shade))
-                    } else {
-                        None
-                    };
                     let x_tex = tex.wrap_u(u);
                     let col_base = x_tex * height;
                     let col = &tex.columns[col_base..col_base + height];
-                    let opaque = &tex.opaque[col_base..col_base + height];
-                    let dst_x = view.x + cx as usize;
-                    tile_cols.push(FastMaskedCol {
-                        col,
-                        opaque,
-                        row,
-                        index_row,
-                        raw_row,
-                        ct,
-                        cb,
-                        dst_x,
-                        inv_focal: dist / focal_y,
-                    });
-                    min_ct = min_ct.min(ct);
-                    max_cb = max_cb.max(cb);
+                    let dst_x = view.x + x as usize;
+                    let off0 = tex.column_span_offsets[x_tex] as usize;
+                    let off1 = tex.column_span_offsets[x_tex + 1] as usize;
+                    let spans = &tex.opaque_spans[off0..off1];
+                    let pixels = &mut self.fb.pixels;
+                    let fb_len = pixels.len();
+                    let mut y_search = ct;
+                    for span in spans {
+                        if y_search >= cb {
+                            break;
+                        }
+                        let v0 = span.start as i32;
+                        let v1 = span.end as i32;
+                        if v1 <= v_top {
+                            continue;
+                        }
+                        if v0 > v_bot {
+                            break;
+                        }
+                        let y_lo = masked_span_bound_y(
+                            v0, y_search, cb, v_anchor, vz, inv_focal, half_h, base_v,
+                            scale_y,
+                        );
+                        if y_lo >= cb {
+                            break;
+                        }
+                        let y_hi = masked_span_bound_y(
+                            v1, y_lo, cb, v_anchor, vz, inv_focal, half_h, base_v, scale_y,
+                        );
+                        y_search = y_hi;
+                        if y_lo >= y_hi {
+                            continue;
+                        }
+                        let rows = (y_hi - y_lo) as usize;
+                        let mut dst = (view.y + y_lo as usize) * fb_width + dst_x;
+                        let mut zc = ((y_lo as f64) + 0.5) - half_h;
+                        for _ in 0..rows {
+                            let world_z = vz - zc * inv_focal;
+                            let v = floor_to_i32(v_anchor - world_z);
+                            debug_assert!(v >= v0 && v < v1);
+                            // SAFETY: `v` is within the opaque span.
+                            let src = unsafe { *col.get_unchecked(v as usize) } as usize;
+                            // SAFETY: `bounds_ok` verified the view fits the fb.
+                            unsafe {
+                                debug_assert!(dst < fb_len);
+                                *pixels.get_unchecked_mut(dst) = *row.get_unchecked(src);
+                            }
+                            dst += fb_width;
+                            zc += 1.0;
+                        }
+                        masked_writes += rows as u64;
+                    }
                 }
-                if !tile_cols.is_empty() {
+            } else if let Some(tm) = tranmap {
+                // Boom translucent masked mids; `tranmap` is only chosen when
+                // palette-index tracking is active.
+                for x in rx1..=rx2 {
+                    let ds_col = (x - ds_x1) as usize;
+                    let u = self.drawseg_masked_u[masked_start + ds_col];
+                    if u == i32::MIN {
+                        continue;
+                    }
+                    let dist = self.drawseg_dist[col_start + ds_col];
+                    self.drawseg_masked_u[masked_start + ds_col] = i32::MIN;
+                    let ct = self.drawseg_top_clip[col_start + ds_col].max(0);
+                    let cb = self
+                        .drawseg_bot_clip[col_start + ds_col]
+                        .min(view.height as i32);
+                    if ct >= cb {
+                        continue;
+                    }
+                    let inv_focal = dist / focal_y;
+                    let scale_y = focal_y / dist;
+                    let v_top = masked_span_row_v(ct, v_anchor, vz, inv_focal, half_h);
+                    let v_bot = masked_span_row_v(cb - 1, v_anchor, vz, inv_focal, half_h);
+                    if v_bot < 0 || v_top >= height_i32 {
+                        continue;
+                    }
+                    let shade = front_light.shade(dist);
+                    let raw_row = tables.raw_colormap_row(view_colormap, shade);
+                    let x_tex = tex.wrap_u(u);
+                    let col_base = x_tex * height;
+                    let col = &tex.columns[col_base..col_base + height];
+                    let dst_x = view.x + x as usize;
+                    let off0 = tex.column_span_offsets[x_tex] as usize;
+                    let off1 = tex.column_span_offsets[x_tex + 1] as usize;
+                    let spans = &tex.opaque_spans[off0..off1];
                     let pixels = &mut self.fb.pixels;
                     let pixel_indices = &mut self.fb.palette_indices;
-                    let row_base = view.y * fb_width;
-                    for y in min_ct..max_cb {
-                        let zc = ((y as f64) + 0.5) - half_h;
-                        let y_base = row_base + y as usize * fb_width;
-                        for c in tile_cols.iter() {
-                            if y < c.ct || y >= c.cb {
+                    let fb_len = pixels.len();
+                    let idx_len = pixel_indices.len();
+                    if let Some(rr) = raw_row {
+                        let mut y_search = ct;
+                        for span in spans {
+                            if y_search >= cb {
+                                break;
+                            }
+                            let v0 = span.start as i32;
+                            let v1 = span.end as i32;
+                            if v1 <= v_top {
                                 continue;
                             }
-                            let world_z = vz - zc * c.inv_focal;
-                            let v = floor_to_i32(v_anchor - world_z);
-                            if v < 0 || v >= height_i32 {
+                            if v0 > v_bot {
+                                break;
+                            }
+                            let y_lo = masked_span_bound_y(
+                                v0, y_search, cb, v_anchor, vz, inv_focal, half_h, base_v,
+                                scale_y,
+                            );
+                            if y_lo >= cb {
+                                break;
+                            }
+                            let y_hi = masked_span_bound_y(
+                                v1, y_lo, cb, v_anchor, vz, inv_focal, half_h, base_v,
+                                scale_y,
+                            );
+                            y_search = y_hi;
+                            if y_lo >= y_hi {
                                 continue;
                             }
-                            let vi = v as usize;
-                            if !c.opaque[vi] {
-                                continue;
-                            }
-                            let dst = y_base + c.dst_x;
-                            let src_idx = c.col[vi];
-                            let (px, out_idx) = match (c.raw_row, c.index_row) {
-                                (Some(rr), _) => boom_blend_translucent(
-                                    tables,
-                                    tm,
-                                    rr,
-                                    pixel_indices[dst],
-                                    src_idx,
-                                ),
-                                (None, Some(ir)) => {
-                                    let src = src_idx as usize;
-                                    (c.row[src], ir[src])
+                            let rows = (y_hi - y_lo) as usize;
+                            let mut dst = (view.y + y_lo as usize) * fb_width + dst_x;
+                            let mut zc = ((y_lo as f64) + 0.5) - half_h;
+                            for _ in 0..rows {
+                                let world_z = vz - zc * inv_focal;
+                                let v = floor_to_i32(v_anchor - world_z);
+                                debug_assert!(v >= v0 && v < v1);
+                                let src_idx = col[v as usize];
+                                // SAFETY: span bounds came from the exact bound
+                                // search and `bounds_ok` verified the view fits.
+                                let (px, out_idx) = unsafe {
+                                    boom_blend_translucent(
+                                        tables,
+                                        tm,
+                                        rr,
+                                        *pixel_indices.get_unchecked(dst),
+                                        src_idx,
+                                    )
+                                };
+                                unsafe {
+                                    debug_assert!(dst < fb_len && dst < idx_len);
+                                    *pixels.get_unchecked_mut(dst) = px;
+                                    *pixel_indices.get_unchecked_mut(dst) = out_idx;
                                 }
-                                (None, None) => {
-                                    let src = src_idx as usize;
-                                    (c.row[src], src as u8)
+                                dst += fb_width;
+                                zc += 1.0;
+                            }
+                            masked_writes += rows as u64;
+                        }
+                    } else {
+                        // Missing/short custom translucent lump falls back to
+                        // opaque output with exact palette-index tracking.
+                        let row = tables.row_for_colormap(view_colormap, shade);
+                        let index_row = tables.index_row_for_colormap(view_colormap, shade);
+                        let mut y_search = ct;
+                        for span in spans {
+                            if y_search >= cb {
+                                break;
+                            }
+                            let v0 = span.start as i32;
+                            let v1 = span.end as i32;
+                            if v1 <= v_top {
+                                continue;
+                            }
+                            if v0 > v_bot {
+                                break;
+                            }
+                            let y_lo = masked_span_bound_y(
+                                v0, y_search, cb, v_anchor, vz, inv_focal, half_h, base_v,
+                                scale_y,
+                            );
+                            if y_lo >= cb {
+                                break;
+                            }
+                            let y_hi = masked_span_bound_y(
+                                v1, y_lo, cb, v_anchor, vz, inv_focal, half_h, base_v,
+                                scale_y,
+                            );
+                            y_search = y_hi;
+                            if y_lo >= y_hi {
+                                continue;
+                            }
+                            let rows = (y_hi - y_lo) as usize;
+                            let mut dst = (view.y + y_lo as usize) * fb_width + dst_x;
+                            let mut zc = ((y_lo as f64) + 0.5) - half_h;
+                            for _ in 0..rows {
+                                let world_z = vz - zc * inv_focal;
+                                let v = floor_to_i32(v_anchor - world_z);
+                                debug_assert!(v >= v0 && v < v1);
+                                // SAFETY: `v` is within the opaque span.
+                                let src = unsafe { *col.get_unchecked(v as usize) } as usize;
+                                let out_idx = index_row[src];
+                                unsafe {
+                                    debug_assert!(dst < fb_len && dst < idx_len);
+                                    *pixels.get_unchecked_mut(dst) = *row.get_unchecked(src);
+                                    *pixel_indices.get_unchecked_mut(dst) = out_idx;
                                 }
-                            };
-                            pixels[dst] = px;
-                            pixel_indices[dst] = out_idx;
-                            masked_writes += 1;
+                                dst += fb_width;
+                                zc += 1.0;
+                            }
+                            masked_writes += rows as u64;
                         }
                     }
                 }
-                x = tile_end + 1;
+            } else {
+                // Palette-index tracking without a translucent map: write both
+                // the shaded pixel and the exact source palette index.
+                for x in rx1..=rx2 {
+                    let ds_col = (x - ds_x1) as usize;
+                    let u = self.drawseg_masked_u[masked_start + ds_col];
+                    if u == i32::MIN {
+                        continue;
+                    }
+                    let dist = self.drawseg_dist[col_start + ds_col];
+                    self.drawseg_masked_u[masked_start + ds_col] = i32::MIN;
+                    let ct = self.drawseg_top_clip[col_start + ds_col].max(0);
+                    let cb = self
+                        .drawseg_bot_clip[col_start + ds_col]
+                        .min(view.height as i32);
+                    if ct >= cb {
+                        continue;
+                    }
+                    let inv_focal = dist / focal_y;
+                    let scale_y = focal_y / dist;
+                    let v_top = masked_span_row_v(ct, v_anchor, vz, inv_focal, half_h);
+                    let v_bot = masked_span_row_v(cb - 1, v_anchor, vz, inv_focal, half_h);
+                    if v_bot < 0 || v_top >= height_i32 {
+                        continue;
+                    }
+                    let shade = front_light.shade(dist);
+                    let row = tables.row_for_colormap(view_colormap, shade);
+                    let index_row = tables.index_row_for_colormap(view_colormap, shade);
+                    let x_tex = tex.wrap_u(u);
+                    let col_base = x_tex * height;
+                    let col = &tex.columns[col_base..col_base + height];
+                    let dst_x = view.x + x as usize;
+                    let off0 = tex.column_span_offsets[x_tex] as usize;
+                    let off1 = tex.column_span_offsets[x_tex + 1] as usize;
+                    let spans = &tex.opaque_spans[off0..off1];
+                    let pixels = &mut self.fb.pixels;
+                    let pixel_indices = &mut self.fb.palette_indices;
+                    let fb_len = pixels.len();
+                    let idx_len = pixel_indices.len();
+                    let mut y_search = ct;
+                    for span in spans {
+                        if y_search >= cb {
+                            break;
+                        }
+                        let v0 = span.start as i32;
+                        let v1 = span.end as i32;
+                        if v1 <= v_top {
+                            continue;
+                        }
+                        if v0 > v_bot {
+                            break;
+                        }
+                        let y_lo = masked_span_bound_y(
+                            v0, y_search, cb, v_anchor, vz, inv_focal, half_h, base_v,
+                            scale_y,
+                        );
+                        if y_lo >= cb {
+                            break;
+                        }
+                        let y_hi = masked_span_bound_y(
+                            v1, y_lo, cb, v_anchor, vz, inv_focal, half_h, base_v, scale_y,
+                        );
+                        y_search = y_hi;
+                        if y_lo >= y_hi {
+                            continue;
+                        }
+                        let rows = (y_hi - y_lo) as usize;
+                        let mut dst = (view.y + y_lo as usize) * fb_width + dst_x;
+                        let mut zc = ((y_lo as f64) + 0.5) - half_h;
+                        for _ in 0..rows {
+                            let world_z = vz - zc * inv_focal;
+                            let v = floor_to_i32(v_anchor - world_z);
+                            debug_assert!(v >= v0 && v < v1);
+                            // SAFETY: `v` is within the opaque span.
+                            let src = unsafe { *col.get_unchecked(v as usize) } as usize;
+                            let out_idx = index_row[src];
+                            unsafe {
+                                debug_assert!(dst < fb_len && dst < idx_len);
+                                *pixels.get_unchecked_mut(dst) = *row.get_unchecked(src);
+                                *pixel_indices.get_unchecked_mut(dst) = out_idx;
+                            }
+                            dst += fb_width;
+                            zc += 1.0;
+                        }
+                        masked_writes += rows as u64;
+                    }
+                }
             }
         } else {
             for x in rx1..=rx2 {
                 let ds_col = (x - ds_x1) as usize;
-                let u = self.drawseg_masked_u[masked_start + ds_col];
+                    let u = self.drawseg_masked_u[masked_start + ds_col];
                 if u == i32::MIN {
                     continue;
                 }
                 let dist = self.drawseg_dist[col_start + ds_col];
-                if dist <= min_dist {
-                    continue;
-                }
                 let ct = self.drawseg_top_clip[col_start + ds_col].max(0);
                 let cb = self.drawseg_bot_clip[col_start + ds_col].min(view.height as i32);
                 if ct < cb && tex_valid {
@@ -4364,7 +5503,11 @@ impl<'a> RenderCtx<'a> {
                     let inv_focal = dist / focal_y;
                     let xu = x as usize;
                     let row = tables.row_for_colormap(view_colormap, shade);
-                    let index_row = tables.index_row_for_colormap(view_colormap, shade);
+                    let index_row: &[u8; 256] = if track_indices {
+                        tables.index_row_for_colormap(view_colormap, shade)
+                    } else {
+                        &ZERO_INDEX_ROW
+                    };
                     let raw_row = if tranmap.is_some() {
                         tables.raw_colormap_row(view_colormap, shade)
                     } else {
@@ -4407,7 +5550,9 @@ impl<'a> RenderCtx<'a> {
                                             }
                                         };
                                         pixels[idx] = px;
-                                        pixel_indices[idx] = out_idx;
+                                        if track_indices {
+                                            pixel_indices[idx] = out_idx;
+                                        }
                                         masked_writes += 1;
                                     }
                                 }
@@ -4441,10 +5586,14 @@ impl<'a> RenderCtx<'a> {
                                                 }
                                             };
                                         pixels[idx] = px;
-                                        pixel_indices[idx] = out_idx;
+                                        if track_indices {
+                                            pixel_indices[idx] = out_idx;
+                                        }
                                         if write_second {
                                             pixels[idx + 1] = px;
-                                            pixel_indices[idx + 1] = out_idx;
+                                            if track_indices {
+                                                pixel_indices[idx + 1] = out_idx;
+                                            }
                                         }
                                         masked_writes += 1;
                                     }
@@ -4453,7 +5602,11 @@ impl<'a> RenderCtx<'a> {
                             }
                         }
                     } else {
-                        let fallback_dest_idx = tables.palette_index_fast(0);
+                        let fallback_dest_idx = if tranmap.is_some() {
+                            tables.palette_index_fast(0)
+                        } else {
+                            0
+                        };
                         for y in ct..cb {
                             let world_z = vz - (((y as f64) + 0.5) - half_h) * inv_focal;
                             let v = floor_to_i32(v_anchor - world_z);
@@ -4498,7 +5651,7 @@ impl<'a> RenderCtx<'a> {
                     }
                 }
                 // Mark column as drawn (Vanilla `maskedtexturecol[dc_x] = MAXSHORT`)
-                self.drawseg_masked_u[masked_start + ds_col] = i32::MIN;
+                    self.drawseg_masked_u[masked_start + ds_col] = i32::MIN;
             }
         }
         if let Some(s) = self.stats.as_deref_mut() {
@@ -4512,13 +5665,14 @@ impl<'a> RenderCtx<'a> {
             if self.drawsegs[ds_idx].masked_seg.is_some() {
                 let x1 = self.drawsegs[ds_idx].x1;
                 let x2 = self.drawsegs[ds_idx].x2;
-                self.render_masked_seg_range(ds_idx, x1, x2, 0.0);
+                self.render_masked_seg_range(ds_idx, x1, x2);
             }
         }
     }
 
     /// Back-to-front sprite pass (`R_ProjectSprite` / `R_DrawMasked`) for map things, missiles, and puffs.
     fn draw_things(&mut self) {
+        const CLIP_UNSET: i32 = -2;
         let half_w = (self.render_width as f64) * 0.5;
         let half_h = (self.view.height as f64) * 0.5;
         let focal_x = self.focal_x_render;
@@ -4526,6 +5680,7 @@ impl<'a> RenderCtx<'a> {
         let view_colormap = self.view_colormap;
         let is_boom = self.is_boom;
         let general_translucency = self.level.boom.general_translucency;
+        let track_indices = self.track_palette_indices;
         let mut active_things = 0u64;
 
         // Reusable per-frame scratch lists/columns (capacity retained across frames).
@@ -4536,7 +5691,6 @@ impl<'a> RenderCtx<'a> {
         let mut cliptop = std::mem::take(&mut *self.sprite_cliptop);
         let mut clipbot = std::mem::take(&mut *self.sprite_clipbot);
         let mut clip_grid = std::mem::take(&mut *self.drawseg_grid);
-        let mut masked_grid = std::mem::take(&mut *self.masked_drawseg_grid);
         let mut ds_candidates = std::mem::take(&mut *self.sprite_ds_candidates);
         for (ti, th) in self.level.things.iter().enumerate() {
             let frame_thing = self.frame.thing(ti);
@@ -4644,7 +5798,6 @@ impl<'a> RenderCtx<'a> {
         let mut sprite_writes_total = 0u64;
         if !vis.is_empty() {
             clip_grid.build(self.render_width, self.drawsegs, false);
-            masked_grid.build(self.render_width, self.drawsegs, true);
         }
 
         for &(src, tz, tx, wx, wy, wz) in vis.iter() {
@@ -4860,8 +6013,12 @@ impl<'a> RenderCtx<'a> {
             };
             let tables = self.tables;
             let shade_row = tables.row_for_colormap(view_colormap, shade);
-            let shade_index_row = tables.index_row_for_colormap(view_colormap, shade);
-            let use_translucent = translucent && trans_id == 0;
+            let shade_index_row: &[u8; 256] = if track_indices {
+                tables.index_row_for_colormap(view_colormap, shade)
+            } else {
+                &ZERO_INDEX_ROW
+            };
+            let use_translucent = translucent && trans_id == 0 && track_indices;
             let sprite_tranmap = if use_translucent {
                 self.atlas.boom_tranmap(0)
             } else {
@@ -4882,41 +6039,76 @@ impl<'a> RenderCtx<'a> {
             let inv_scale_x = 1.0 / scale_x;
             let inv_scale_y = 1.0 / scale_y;
 
-            // Vanilla `R_DrawSprite` (`r_things.c`): clip sprite columns against closer drawsegs
+            let view_h = self.view.height as i32;
+            // Clip the sprite against closer drawsegs far-to-near, keeping the
+            // first silhouette clip per column and rendering behind-sprite
+            // masked mid-textures before the sprite.
             let span_len = (ix2 - ix1 + 1) as usize;
             cliptop.clear();
-            cliptop.resize(span_len, 0);
+            cliptop.resize(span_len, CLIP_UNSET);
             clipbot.clear();
-            clipbot.resize(span_len, self.view.height as i32);
+            clipbot.resize(span_len, CLIP_UNSET);
             clip_grid.query(ix1, ix2, self.render_width, &mut ds_candidates);
             drawseg_tests += ds_candidates.len() as u64;
-            for &ds_idx_u in ds_candidates.iter() {
+            let spr_scale = scale_x;
+            for &ds_idx_u in ds_candidates.iter().rev() {
                 let ds_idx = ds_idx_u as usize;
                 let ds = self.drawsegs[ds_idx];
                 if ds.x2 < ix1 || ds.x1 > ix2 {
                     continue;
                 }
+                if !ds.sil_top && !ds.sil_bottom && ds.masked_seg.is_none() {
+                    continue;
+                }
+                let ds_scale_hi = ds.scale1.max(ds.scale2);
+                let ds_scale_lo = ds.scale1.min(ds.scale2);
+                if ds_scale_hi < spr_scale
+                    || (ds_scale_lo < spr_scale
+                        && !point_on_seg_side(
+                            wx_fx,
+                            wy_fy,
+                            ds.seg_x1,
+                            ds.seg_y1,
+                            ds.seg_x2,
+                            ds.seg_y2,
+                        ))
+                {
+                    if ds.masked_seg.is_some() {
+                        self.render_masked_seg_range(ds_idx, ix1, ix2);
+                    }
+                    continue;
+                }
                 let ox1 = ix1.max(ds.x1);
                 let ox2 = ix2.min(ds.x2);
+                if ox1 > ox2 {
+                    continue;
+                }
+                let clip_top = ds.sil_top && top_world_z > ds.tsil_height;
+                let clip_bot = ds.sil_bottom && th_z < ds.bsil_height;
+                if !clip_top && !clip_bot {
+                    continue;
+                }
                 for sx in ox1..=ox2 {
                     let ds_col = (sx - ds.x1) as usize;
                     let arena_col = ds.col_start + ds_col;
-                    if self.drawseg_dist[arena_col] >= tz {
+                    // Drawseg spans are not horizontally clipped in this
+                    // renderer, so ignore columns this seg did not actually draw.
+                    if !self.drawseg_dist[arena_col].is_finite() {
                         continue;
                     }
-                    let sp_col = (sx - ix1) as usize;
                     let ds_top = self.drawseg_top_clip[arena_col];
                     let ds_bot = self.drawseg_bot_clip[arena_col];
-                    if ds.is_solid || ds_top >= ds_bot {
-                        cliptop[sp_col] = self.view.height as i32;
+                    let sp_col = (sx - ix1) as usize;
+                    if ds_top >= ds_bot {
+                        cliptop[sp_col] = view_h;
                         clipbot[sp_col] = 0;
-                    } else {
-                        if ds.sil_top && top_world_z > ds.tsil_height {
-                            cliptop[sp_col] = cliptop[sp_col].max(ds_top);
-                        }
-                        if ds.sil_bottom && th_z < ds.bsil_height {
-                            clipbot[sp_col] = clipbot[sp_col].min(ds_bot);
-                        }
+                        continue;
+                    }
+                    if clip_top && cliptop[sp_col] == CLIP_UNSET {
+                        cliptop[sp_col] = ds_top;
+                    }
+                    if clip_bot && clipbot[sp_col] == CLIP_UNSET {
+                        clipbot[sp_col] = ds_bot;
                     }
                 }
             }
@@ -4925,7 +6117,6 @@ impl<'a> RenderCtx<'a> {
             if is_boom {
                 if let Some(hs) = self.level.sectors[center_sec].heightsec {
                     if let Some(hs_sec) = self.level.sectors.get(hs) {
-                        let view_h = self.view.height as i32;
                         let phs = self.view_heightsec;
                         let hs_floor = fixed_to_f64(hs_sec.floor_height);
                         if hs_floor > wz {
@@ -4942,14 +6133,14 @@ impl<'a> RenderCtx<'a> {
                                         });
                                     if bottom_clip {
                                         for slot in clipbot.iter_mut().take(span_len) {
-                                            if h < *slot {
+                                            if *slot == CLIP_UNSET || h < *slot {
                                                 *slot = h;
                                             }
                                         }
                                     } else {
                                         let ct = h + 1;
                                         for slot in cliptop.iter_mut().take(span_len) {
-                                            if ct > *slot {
+                                            if *slot == CLIP_UNSET || ct > *slot {
                                                 *slot = ct;
                                             }
                                         }
@@ -4971,14 +6162,14 @@ impl<'a> RenderCtx<'a> {
                                     });
                                     if bottom_clip {
                                         for slot in clipbot.iter_mut().take(span_len) {
-                                            if h < *slot {
+                                            if *slot == CLIP_UNSET || h < *slot {
                                                 *slot = h;
                                             }
                                         }
                                     } else {
                                         let ct = h + 1;
                                         for slot in cliptop.iter_mut().take(span_len) {
-                                            if ct > *slot {
+                                            if *slot == CLIP_UNSET || ct > *slot {
                                                 *slot = ct;
                                             }
                                         }
@@ -4990,13 +6181,14 @@ impl<'a> RenderCtx<'a> {
                 }
             }
 
-            // Draw any masked mid-textures behind this sprite (`dist > tz`) before drawing the sprite
-            masked_grid.query(ix1, ix2, self.render_width, &mut ds_candidates);
-            for &ds_idx_u in ds_candidates.iter().rev() {
-                let ds_idx = ds_idx_u as usize;
-                let ds = self.drawsegs[ds_idx];
-                if ds.masked_seg.is_some() && ds.x2 >= ix1 && ds.x1 <= ix2 {
-                    self.render_masked_seg_range(ds_idx, ix1, ix2, tz);
+            for slot in cliptop.iter_mut() {
+                if *slot == CLIP_UNSET {
+                    *slot = 0;
+                }
+            }
+            for slot in clipbot.iter_mut() {
+                if *slot == CLIP_UNSET {
+                    *slot = view_h;
                 }
             }
 
@@ -5067,6 +6259,7 @@ impl<'a> RenderCtx<'a> {
                                                         self.fb,
                                                         tables,
                                                         view_colormap,
+                                                        self.track_palette_indices,
                                                         self.view,
                                                         cell_x_start,
                                                         cell_x_end,
@@ -5130,6 +6323,11 @@ impl<'a> RenderCtx<'a> {
                 let write_second = detail_shift != 0 && dst_x + 1 < fb_width;
                 let fast_write =
                     ct >= 0 && dst_x < fb_width && view.y + cb as usize <= fb_height;
+                let fast_opaque = fast_write
+                    && !write_second
+                    && !track_indices
+                    && trans_id == 0
+                    && sprite_tranmap.is_none();
                 let vz = self.vz;
                 for post in posts {
                     let post_top_z = top_world_z - (post.top as f64);
@@ -5140,6 +6338,30 @@ impl<'a> RenderCtx<'a> {
                     let cy1 = sy1.min(cb);
                     if cy0 < cy1 {
                         col_height += cy1 - cy0;
+                    }
+                    if fast_opaque {
+                        if cy0 < cy1 {
+                            let mut dst = (view.y + cy0 as usize) * fb_width + dst_x;
+                            let pixels = self.fb.pixels.as_mut_ptr();
+                            for sy in cy0..cy1 {
+                                let wz =
+                                    vz - (((sy as f64) + 0.5) - half_h) * inv_scale_y;
+                                let row = floor_to_i32(post_top_z - wz);
+                                if row >= 0 && (row as usize) < post.len {
+                                    let raw_px = patch[post.data_start + (row as usize)];
+                                    // SAFETY: fast_opaque requires fast_write, which
+                                    // verified ct >= 0, dst_x < fb_width, and
+                                    // view.y + cb <= fb_height; cy1 <= cb, so every
+                                    // strided store stays inside fb.pixels.
+                                    unsafe {
+                                        *pixels.add(dst) = shade_row[raw_px as usize];
+                                    }
+                                    sprite_writes += 1;
+                                }
+                                dst += fb_width;
+                            }
+                        }
+                        continue;
                     }
                     for sy in cy0..cy1 {
                         let wz = vz - (((sy as f64) + 0.5) - half_h) * inv_scale_y;
@@ -5172,13 +6394,21 @@ impl<'a> RenderCtx<'a> {
                                     _ => (shaded, shaded_idx),
                                 };
                                 self.fb.pixels[dst_idx] = px;
-                                self.fb.palette_indices[dst_idx] = out_idx;
+                                if track_indices {
+                                    self.fb.palette_indices[dst_idx] = out_idx;
+                                }
                                 if write_second {
                                     self.fb.pixels[dst_idx + 1] = px;
-                                    self.fb.palette_indices[dst_idx + 1] = out_idx;
+                                    if track_indices {
+                                        self.fb.palette_indices[dst_idx + 1] = out_idx;
+                                    }
                                 }
                             } else {
-                                let fallback_dest_idx = tables.palette_index_fast(0);
+                                let fallback_dest_idx = if sprite_tranmap.is_some() {
+                                    tables.palette_index_fast(0)
+                                } else {
+                                    0
+                                };
                                 let (px, out_idx) = match (sprite_tranmap, sprite_raw_row) {
                                     (Some(tm), Some(rr)) => {
                                         let dst_y = view.y + sy as usize;
@@ -5218,7 +6448,6 @@ impl<'a> RenderCtx<'a> {
         *self.sprite_cliptop = cliptop;
         *self.sprite_clipbot = clipbot;
         *self.drawseg_grid = clip_grid;
-        *self.masked_drawseg_grid = masked_grid;
         *self.sprite_ds_candidates = ds_candidates;
         if let Some(s) = self.stats.as_deref_mut() {
             s.things_active += active_things;
@@ -5358,6 +6587,7 @@ fn draw_psprite(
                                         fb,
                                         tables,
                                         view_colormap,
+                                        false,
                                         view,
                                         cell_x_start,
                                         cell_x_end,
@@ -5503,6 +6733,109 @@ fn draw_player_sprites(
     }
 }
 
+/// Conservative check for any Boom translucent source that can reach the
+/// viewport this frame. The sprite tests mirror `draw_things`' exact active /
+/// NOSECTOR / frustum pre-cull so a source that passes there always enables
+/// palette-index tracking. The masked-line test mirrors `render_seg`'s
+/// frustum rejection and requires a two-sided seg, since single-sided lines
+/// never produce masked mids.
+fn frame_has_visible_translucent_source(
+    level: &Level,
+    frame: &RenderFrameState,
+    rmap: &RenderMap,
+    vx: f64,
+    vy: f64,
+    cos_a: f64,
+    sin_a: f64,
+    frustum_slope: f64,
+) -> bool {
+    let in_view = |wx: f64, wy: f64| {
+        let dx = wx - vx;
+        let dy = wy - vy;
+        let tz = dx * cos_a + dy * sin_a;
+        if tz < 4.0 {
+            return false;
+        }
+        let tx = dx * sin_a - dy * cos_a;
+        tx.abs() <= tz * 4.0
+    };
+
+    for (ti, th) in level.things.iter().enumerate() {
+        if (th.flags & doom_sim::info::MF_TRANSLUCENT) == 0
+            || (th.flags & doom_sim::things::MF_NOSECTOR) != 0
+        {
+            continue;
+        }
+        let frame_thing = frame.thing(ti);
+        let active = frame_thing.map(|t| t.active).unwrap_or(th.active);
+        if !active {
+            continue;
+        }
+        let (wx, wy) = frame_thing
+            .map(|t| (t.x, t.y))
+            .unwrap_or((fixed_to_f64(th.x), fixed_to_f64(th.y)));
+        if in_view(wx, wy) {
+            return true;
+        }
+    }
+    for m in level.missiles.iter() {
+        if m.active
+            && matches!(
+                m.kind,
+                doom_sim::weapons::MissileKind::Plasma | doom_sim::weapons::MissileKind::Bfg
+            )
+            && in_view(fixed_to_f64(m.x), fixed_to_f64(m.y))
+        {
+            return true;
+        }
+    }
+    for p in level.puffs.iter() {
+        if p.active && in_view(fixed_to_f64(p.x), fixed_to_f64(p.y)) {
+            return true;
+        }
+    }
+    for f in level.teleport_fogs.iter() {
+        let ff = frame.fog(f.origin_id);
+        let active = ff.map(|x| x.active).unwrap_or(f.active);
+        if !active {
+            continue;
+        }
+        let (wx, wy) = ff
+            .map(|x| (x.x, x.y))
+            .unwrap_or((fixed_to_f64(f.x), fixed_to_f64(f.y)));
+        if in_view(wx, wy) {
+            return true;
+        }
+    }
+    const NEAR: f64 = 0.05;
+    for &seg_idx in rmap.translucent_segs.iter() {
+        let seg = &rmap.segs[seg_idx];
+        let dx1 = seg.x1 - vx;
+        let dy1 = seg.y1 - vy;
+        let dx2 = seg.x2 - vx;
+        let dy2 = seg.y2 - vy;
+        let tz1 = dx1 * cos_a + dy1 * sin_a;
+        let tx1 = dx1 * sin_a - dy1 * cos_a;
+        let tz2 = dx2 * cos_a + dy2 * sin_a;
+        let tx2 = dx2 * sin_a - dy2 * cos_a;
+        if tz1 < NEAR && tz2 < NEAR {
+            continue;
+        }
+        let dl1 = tx1 + frustum_slope * tz1;
+        let dl2 = tx2 + frustum_slope * tz2;
+        if dl1 < 0.0 && dl2 < 0.0 {
+            continue;
+        }
+        let dr1 = frustum_slope * tz1 - tx1;
+        let dr2 = frustum_slope * tz2 - tx2;
+        if dr1 < 0.0 && dr2 < 0.0 {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
 /// Render the 3D BSP viewport for `screenblocks` (`3..=11`) and `detail_level` (`0` = High, `1` = Low).
 #[allow(clippy::too_many_arguments)]
 pub fn render_viewport(
@@ -5517,6 +6850,7 @@ pub fn render_viewport(
     screenblocks: u8,
     detail_level: u8,
     aniso_flats: bool,
+    sky_projection: SkyProjection,
     mut stats: Option<&mut ViewportStats>,
 ) {
     let layout = fb.layout();
@@ -5530,34 +6864,65 @@ pub fn render_viewport(
         return;
     }
     let profiling = stats.is_some();
+    // Flat mip texels are quantized against the active gamma-baked palette,
+    // so drop cached pyramids whenever gamma or the `PLAYPAL` entry changes.
+    let flat_mips_palette = (tables.gamma, tables.active_palette_index());
+    if renderer.flat_mips_palette != Some(flat_mips_palette) {
+        renderer.flat_mips.clear();
+        renderer.flat_mips_palette = Some(flat_mips_palette);
+    }
     let projection = view_projection(&layout, view, detail_shift);
     // Vanilla `skyiscale = (200 << FRACBITS) / SCREENHEIGHT`:
     // one virtual sky texel per virtual y row, referenced to the 4:3
     // content height (not target H on tall/letterboxed targets).
     let sky_vscale = VIRTUAL_HEIGHT as f64 / layout.content.height.max(1) as f64;
     let fb_width = fb.width;
+    let angle_rad = frame.body_angle_rad;
+    let vx = frame.view_x;
+    let vy = frame.view_y;
+    let vz = frame.view_z;
+    let cos_a = angle_rad.cos();
+    let sin_a = angle_rad.sin();
+    let is_boom = level.compat.contains(CompatFlags::BOOM_BASE);
+    // Palette indices are only consumed by Boom translucency, which preserves
+    // original palette indices across duplicate PLAYPAL RGB colors. Skip the
+    // parallel index buffer for cl2-4 and for Boom frames with no translucent
+    // source that can reach the viewport.
+    let track_palette_indices = is_boom
+        && level.boom.general_translucency
+        && frame_has_visible_translucent_source(
+            level,
+            frame,
+            rmap,
+            vx,
+            vy,
+            cos_a,
+            sin_a,
+            projection.frustum_slope,
+        );
     let clear_color = tables.pal_u32[0];
-    let clear_idx = tables.palette_index_fast(clear_color);
+    let clear_idx = track_palette_indices.then(|| tables.palette_index_fast(clear_color));
     let clear_start = profiling.then(Instant::now);
     if view.x == 0 && view.width == fb_width {
         let start = view.y * fb_width;
         let end = start + view.width * view.height;
         fb.pixels[start..end].fill(clear_color);
-        fb.palette_indices[start..end].fill(clear_idx);
+        if let Some(clear_idx) = clear_idx {
+            fb.palette_indices[start..end].fill(clear_idx);
+        }
     } else {
         for vy in 0..view.height {
             let row_start = (view.y + vy) * fb_width + view.x;
             fb.pixels[row_start..row_start + view.width].fill(clear_color);
-            fb.palette_indices[row_start..row_start + view.width].fill(clear_idx);
+            if let Some(clear_idx) = clear_idx {
+                fb.palette_indices[row_start..row_start + view.width].fill(clear_idx);
+            }
         }
     }
     let clear_ns = elapsed_ns(clear_start);
     if let Some(s) = stats.as_deref_mut() {
         s.clear_ns = clear_ns;
     }
-    let angle_rad = frame.body_angle_rad;
-    let vz = frame.view_z;
-
     let fixed_colormap = if body.invulnerability_tics > 4 * 32
         || (body.invulnerability_tics & 8) != 0
     {
@@ -5569,7 +6934,6 @@ pub fn render_viewport(
     } else {
         None
     };
-    let is_boom = level.compat.contains(CompatFlags::BOOM_BASE);
     let player_sec_idx = level
         .subsectors
         .get(level.point_in_subsector(body.x, body.y))
@@ -5618,6 +6982,12 @@ pub fn render_viewport(
     renderer.floor_clip.resize(render_width, view.height as i32);
     renderer.visited_sectors.clear();
     renderer.visited_sectors.resize(level.sectors.len(), false);
+    renderer.visplane_hash.begin_frame();
+    let wall_scratch_need = view.height * 4;
+    renderer.wall_batch.px.resize(wall_scratch_need, 0);
+    renderer.wall_batch.idx.resize(wall_scratch_need, 0);
+    renderer.wall_batch.mask.resize(view.height, 0);
+    renderer.wall_batch.mask.fill(0);
 
     let mut ctx = RenderCtx {
         fb,
@@ -5629,18 +6999,20 @@ pub fn render_viewport(
         view,
         detail_shift,
         render_width,
-        vx: frame.view_x,
-        vy: frame.view_y,
+        vx,
+        vy,
         vz,
         angle_rad,
-        cos_a: angle_rad.cos(),
-        sin_a: angle_rad.sin(),
+        cos_a,
+        sin_a,
         extralight: body.extralight,
         fixed_colormap,
         view_colormap,
         view_heightsec,
         is_boom,
+        track_palette_indices,
         sky_vscale,
+        sky_projection,
         focal_x_render: projection.focal_x_render,
         focal_y: projection.focal_y,
         frustum_slope: projection.frustum_slope,
@@ -5650,10 +7022,10 @@ pub fn render_viewport(
         solid_cols: 0,
         visplanes: &mut renderer.visplanes,
         visplane_count: &mut active_visplanes,
+        visplane_hash: &mut renderer.visplane_hash,
         plane_scratch: &mut renderer.plane_scratch,
         drawsegs: &mut renderer.drawsegs,
         drawseg_grid: &mut renderer.drawseg_grid,
-        masked_drawseg_grid: &mut renderer.masked_drawseg_grid,
         sprite_ds_candidates: &mut renderer.sprite_ds_candidates,
         drawseg_dist: &mut renderer.drawseg_dist,
         drawseg_top_clip: &mut renderer.drawseg_top_clip,
@@ -5669,13 +7041,14 @@ pub fn render_viewport(
         fuzz_colheight: &mut renderer.fuzz_colheight,
         mapped_lines: &mut renderer.mapped_lines,
         flat_mips: &mut renderer.flat_mips,
+        wall_batch: &mut renderer.wall_batch,
         aniso_flats,
         stats,
     };
 
     let bsp_start = profiling.then(Instant::now);
     if let Some(root) = rmap.nodes.len().checked_sub(1) {
-        ctx.render_bsp_node(root as u16);
+        ctx.render_bsp_node(root as i32);
     } else if !rmap.subsectors.is_empty() {
         ctx.render_subsector(0);
     }
@@ -5747,6 +7120,141 @@ mod tests {
         }
         let pal = Palette::from_playpal(&playpal);
         ColorTables::build(&pal, colormap, 0)
+    }
+
+    #[test]
+    fn masked_span_bound_estimates_match_exact_binary_search() {
+        let check = |target: i32,
+                     y_min: i32,
+                     y_max: i32,
+                     v_anchor: f64,
+                     vz: f64,
+                     inv_focal: f64,
+                     half_h: f64,
+                     scale_y: f64| {
+            if y_min >= y_max {
+                return;
+            }
+            let base_v = v_anchor - vz;
+            let est = masked_span_bound_y(
+                target, y_min, y_max, v_anchor, vz, inv_focal, half_h, base_v, scale_y,
+            );
+            let exact =
+                masked_span_bound_y_binary(target, y_min, y_max, v_anchor, vz, inv_focal, half_h);
+            assert_eq!(
+                est, exact,
+                "target={target} y={y_min}..{y_max} v_anchor={v_anchor} vz={vz} \
+                 inv_focal={inv_focal} half_h={half_h} scale_y={scale_y}"
+            );
+        };
+
+        // Boundary-heavy grid: targets straddle sampled texel rows.
+        for &half_h in &[84.0_f64, 453.5, 540.0] {
+            let y_max = (half_h * 2.0) as i32;
+            for &inv_focal in &[
+                -0.1_f64, 0.0, 1.0e-6, 1.0e-3, 0.01, 0.1, 0.5, 1.0, 3.7, 50.0,
+            ] {
+                // Mirror the per-column `scale_y = focal_y / dist` relation.
+                let scale_y = if inv_focal == 0.0 {
+                    f64::INFINITY
+                } else {
+                    1.0 / inv_focal
+                };
+                for &v_anchor in &[-1000.0_f64, -0.5, 0.0, 0.5, 123.25, 10000.0] {
+                    for &vz in &[-500.0_f64, 0.0, 137.5, 3000.0] {
+                        for &y_probe in &[0, 1, y_max / 4, y_max / 2, y_max - 2, y_max - 1] {
+                            if y_probe >= y_max {
+                                continue;
+                            }
+                            let v =
+                                masked_span_row_v(y_probe, v_anchor, vz, inv_focal, half_h);
+                            for target in [v - 2, v - 1, v, v + 1, v + 2] {
+                                let y_min = (y_probe / 2).min(y_max - 1);
+                                check(
+                                    target, y_min, y_max, v_anchor, vz, inv_focal, half_h,
+                                    scale_y,
+                                );
+                                check(
+                                    target, 0, y_max, v_anchor, vz, inv_focal, half_h, scale_y,
+                                );
+                                if y_probe > 0 {
+                                    check(
+                                        target,
+                                        y_probe - 1,
+                                        y_max,
+                                        v_anchor,
+                                        vz,
+                                        inv_focal,
+                                        half_h,
+                                        scale_y,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Deterministic randomized coverage over typical renderer scales.
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        let targets = [
+            0, 1, 2, 7, 31, 63, 64, 127, 128, 255, 256, 511, 1023, 4095, 65535,
+        ];
+        for case in 0..20_000usize {
+            let half_h = [84.0, 453.5, 540.0, 540.5][case & 3];
+            let y_max = (half_h * 2.0) as i32;
+            let y_min = ((next() * y_max as f64) as i32).min(y_max - 1);
+            let target = targets[(next() * targets.len() as f64) as usize % targets.len()];
+            let inv_focal = match case % 6 {
+                0 => 0.0,
+                1 => -0.25,
+                2 => 1.0e-5 + next() * 1.0e-4,
+                3 => 0.001 + next() * 0.05,
+                4 => 0.05 + next() * 1.0,
+                _ => 1.0 + next() * 40.0,
+            };
+            let v_anchor = (next() * 2.0 - 1.0) * 10_000.0;
+            let vz = (next() * 2.0 - 1.0) * 5_000.0;
+            let scale_y = if inv_focal == 0.0 {
+                f64::INFINITY
+            } else {
+                1.0 / inv_focal
+            };
+            check(
+                target, y_min, y_max, v_anchor, vz, inv_focal, half_h, scale_y,
+            );
+            if case % 16 == 0 {
+                // Deliberately inaccurate estimates must still validate or
+                // fall back to the exact binary search.
+                check(
+                    target,
+                    y_min,
+                    y_max,
+                    v_anchor,
+                    vz,
+                    inv_focal,
+                    half_h,
+                    scale_y * 1.01 + 1.0e-7,
+                );
+                check(
+                    target,
+                    y_min,
+                    y_max,
+                    v_anchor,
+                    vz,
+                    inv_focal,
+                    half_h,
+                    scale_y * 0.99 - 1.0e-7,
+                );
+            }
+        }
     }
 
     #[test]
@@ -5986,7 +7494,7 @@ mod tests {
         }
         // Out-of-view coordinates must be clipped, never leak into the border.
         let mut fuzzpos = 0usize;
-        fill_fuzz_run(&mut fb, &tables, 0, view, -4, 40, -2, 30, 4, &mut fuzzpos);
+        fill_fuzz_run(&mut fb, &tables, 0, false, view, -4, 40, -2, 30, 4, &mut fuzzpos);
         for y in 0..fb.height {
             for x in 0..fb.width {
                 let inside = x >= 64 && x < 96 && y >= 48 && y < 68;
@@ -6022,7 +7530,7 @@ mod tests {
         let original_row4_x10 = fb2.pixels[4 * 40 + 10];
         let expected1 = tables.fuzz_shade(original_row4_x10);
         let expected2 = tables.fuzz_shade(expected1);
-        fill_fuzz_run(&mut fb2, &tables, 0, view2, 10, 12, 3, 5, 2, &mut pos);
+        fill_fuzz_run(&mut fb2, &tables, 0, false, view2, 10, 12, 3, 5, 2, &mut pos);
         assert_eq!(pos, 2);
         assert_eq!(fb2.pixels[3 * 40 + 10], expected1);
         assert_eq!(fb2.pixels[3 * 40 + 11], expected1);
@@ -6030,6 +7538,199 @@ mod tests {
         assert_eq!(fb2.pixels[4 * 40 + 11], expected2);
         assert_eq!(fb2.pixels[3 * 40 + 9], pal_u32[12]);
         assert_eq!(fb2.pixels[3 * 40 + 12], pal_u32[15]);
+    }
+
+    #[test]
+    fn sky_transfer_offsets_flip_and_vertical_anchor_match_math() {
+        let tau = std::f64::consts::TAU;
+        assert!(sky_texture_offset_rad(0.0).abs() < 1e-12);
+        assert!((sky_texture_offset_rad(16384.0) - tau / 4.0).abs() < 1e-12);
+        assert!((sky_texture_offset_rad(-65536.0) + tau).abs() < 1e-12);
+
+        let centery = 50.0;
+        let vscale = 2.0;
+        assert_eq!(sky_texture_row(49, centery, vscale, 100.0), 99);
+        assert_eq!(sky_texture_row(50, centery, vscale, 100.0), 101);
+        assert_eq!(sky_texture_row(50, centery, vscale, -28.0), -27);
+
+        let mut ps = PlaneScratch::default();
+        ps.prepare_sky_cols(
+            1,
+            0.5,
+            1.0,
+            tau / 1024.0,
+            tau * 0.25,
+            1024,
+            Some(false),
+            SkyProjection::Linear,
+        );
+        assert_eq!(ps.sky_col, vec![256]);
+        ps.prepare_sky_cols(
+            1,
+            0.5,
+            1.0,
+            tau / 1024.0,
+            tau * 0.25,
+            1024,
+            Some(true),
+            SkyProjection::Linear,
+        );
+        assert_eq!(ps.sky_col, vec![767]);
+        ps.prepare_sky_cols(
+            1,
+            0.5,
+            1.0,
+            tau / 1024.0,
+            tau * 0.25,
+            256,
+            Some(true),
+            SkyProjection::Linear,
+        );
+        assert_eq!(ps.sky_col, vec![255]);
+        ps.prepare_sky_cols(
+            1,
+            0.5,
+            1.0,
+            tau / 1024.0,
+            tau * 0.25,
+            300,
+            Some(true),
+            SkyProjection::Linear,
+        );
+        assert_eq!(ps.sky_col, vec![167]);
+        ps.prepare_sky_cols(
+            1,
+            0.5,
+            1.0,
+            tau / 1024.0,
+            sky_texture_offset_rad(16384.0),
+            1024,
+            Some(false),
+            SkyProjection::Linear,
+        );
+        assert_eq!(ps.sky_col, vec![256]);
+        ps.prepare_sky_cols(
+            1,
+            0.5,
+            1.0,
+            tau / 1024.0,
+            -tau / 1024.0,
+            300,
+            None,
+            SkyProjection::Linear,
+        );
+        assert_eq!(ps.sky_col, vec![299]);
+        ps.prepare_sky_cols(
+            1,
+            0.5,
+            1.0,
+            tau / 1024.0,
+            -tau / 1024.0,
+            300,
+            Some(false),
+            SkyProjection::Linear,
+        );
+        assert_eq!(ps.sky_col, vec![123]);
+    }
+
+    #[test]
+    fn sky_cylindrical_projection_matches_tangent_and_edge_stretch() {
+        let tau = std::f64::consts::TAU;
+        let mut ps = PlaneScratch::default();
+        ps.prepare_sky_cols(
+            4,
+            2.0,
+            2.0,
+            tau / 16.0,
+            0.0,
+            1024,
+            Some(false),
+            SkyProjection::Cylindrical,
+        );
+        assert_eq!(ps.sky_col, vec![104, 39, 984, 919]);
+        assert!((ps.sky_vfactor[0] - 0.8).abs() < 1e-12);
+        assert!((ps.sky_vfactor[1] - 1.0 / 1.0625f64.sqrt()).abs() < 1e-12);
+        assert!((ps.sky_vfactor[2] - ps.sky_vfactor[1]).abs() < 1e-12);
+        assert!((ps.sky_vfactor[3] - 0.8).abs() < 1e-12);
+
+        // Vanilla keeps the same tangent columns but no vertical edge factor.
+        ps.prepare_sky_cols(
+            4,
+            2.0,
+            2.0,
+            tau / 16.0,
+            0.0,
+            1024,
+            Some(false),
+            SkyProjection::Vanilla,
+        );
+        assert_eq!(ps.sky_col, vec![104, 39, 984, 919]);
+        assert_eq!(ps.sky_vfactor, vec![1.0; 4]);
+
+        // Vertical rows stretch toward the edges: at the same screen row the
+        // edge column maps to a smaller vertical texel delta than the center.
+        let delta = (((100usize as f64) + 0.5) - 50.0) * 0.2;
+        assert_eq!(sky_row_at_delta(delta, 100.0, 1.0), 110);
+        assert_eq!(sky_row_at_delta(delta, 100.0, 0.8), 108);
+    }
+
+    #[test]
+    fn sky_columns_use_linear_projection_without_edge_stretch() {
+        let tau = std::f64::consts::TAU;
+        let mut ps = PlaneScratch::default();
+        // 4:3 view: 4 columns across a 90-degree span, so each column steps
+        // by the same 64/1024 of a turn at angle zero.
+        ps.prepare_sky_cols(
+            4,
+            2.0,
+            1.0,
+            tau / 16.0,
+            0.0,
+            1024,
+            Some(false),
+            SkyProjection::Linear,
+        );
+        assert_eq!(ps.sky_col, vec![96, 32, 992, 928]);
+        ps.prepare_sky_cols(
+            4,
+            2.0,
+            1.0,
+            tau / 16.0,
+            0.0,
+            1024,
+            None,
+            SkyProjection::Linear,
+        );
+        assert_eq!(ps.sky_col, vec![96, 32, 992, 928]);
+        assert_eq!(ps.sky_vfactor, vec![1.0; 4]);
+
+        // 16:9 (Hor+) widens the column count at the same focal length; the
+        // per-column angular step must stay constant rather than compressing
+        // texture detail toward the screen edges.
+        ps.prepare_sky_cols(
+            6,
+            3.0,
+            1.0,
+            tau / 16.0,
+            0.0,
+            1024,
+            Some(false),
+            SkyProjection::Linear,
+        );
+        assert_eq!(ps.sky_col, vec![160, 96, 32, 992, 928, 864]);
+    }
+
+    #[test]
+    fn sky_column_step_matches_vertical_texel_pitch() {
+        let tau = std::f64::consts::TAU;
+        // 1080-row 4:3 stage: one vertical sky row spans 1080 / 200 = 5.4 px,
+        // so one 1024-column sky step must also span 5.4 native pixels.
+        let vscale = 200.0 / 1080.0;
+        let step = sky_column_angle_step(vscale, 0);
+        let px_per_texel = (tau / 1024.0) / step;
+        assert!((px_per_texel - 5.4).abs() < 1e-12);
+        let low_detail_step = sky_column_angle_step(vscale, 1);
+        assert!((low_detail_step - step * 2.0).abs() < 1e-12);
     }
 
     #[test]
@@ -6403,18 +8104,18 @@ mod tests {
 
     #[test]
     fn line_broadphase_candidates_match_full_scan_exactly() {
-        use doom_wad::map::{MapLinedef, MapSidedef, MapVertex};
+        use doom_wad::map::{MapLinedef, MapSidedef, MapVertex, NO_INDEX};
         let verts = vec![
-            MapVertex { x: -300, y: -200 },
-            MapVertex { x: 700, y: -200 },
-            MapVertex { x: -300, y: 100 },
-            MapVertex { x: 700, y: 100 },
-            MapVertex { x: 50, y: 50 },
-            MapVertex { x: 60, y: 50 },
-            MapVertex { x: 300, y: -200 },
-            MapVertex { x: 300, y: 300 },
-            MapVertex { x: 200, y: 200 },
-            MapVertex { x: 250, y: 250 },
+            MapVertex::from_map_units(-300, -200),
+            MapVertex::from_map_units(700, -200),
+            MapVertex::from_map_units(-300, 100),
+            MapVertex::from_map_units(700, 100),
+            MapVertex::from_map_units(50, 50),
+            MapVertex::from_map_units(60, 50),
+            MapVertex::from_map_units(300, -200),
+            MapVertex::from_map_units(300, 300),
+            MapVertex::from_map_units(200, 200),
+            MapVertex::from_map_units(250, 250),
         ];
         let side = MapSidedef {
             texture_offset: 0,
@@ -6424,7 +8125,7 @@ mod tests {
             mid_texture: [0; 8],
             sector: 0,
         };
-        let line = |v1: i16, v2: i16, sidenum: [i16; 2]| MapLinedef {
+        let line = |v1: u16, v2: u16, sidenum: [u16; 2]| MapLinedef {
             v1,
             v2,
             flags: 0,
@@ -6435,15 +8136,16 @@ mod tests {
         let lumps = MapLumps {
             things: Vec::new(),
             linedefs: vec![
-                line(0, 1, [0, -1]),
-                line(2, 3, [0, -1]),
-                line(4, 5, [0, -1]),
+                line(0, 1, [0, NO_INDEX]),
+                line(2, 3, [0, NO_INDEX]),
+                line(4, 5, [0, NO_INDEX]),
                 line(3, 0, [0, 0]),
                 line(6, 7, [0, 0]),
-                line(8, 9, [0, -1]),
-                line(4, 5, [-1, -1]),
+                line(8, 9, [0, NO_INDEX]),
+                line(4, 5, [NO_INDEX, NO_INDEX]),
             ],
             sidedefs: vec![side],
+            blockmap_vertexes: verts.clone(),
             vertexes: verts,
             segs: Vec::new(),
             subsectors: Vec::new(),
@@ -6478,7 +8180,7 @@ mod tests {
             );
             let mut expected = Vec::new();
             for (idx, ld) in lumps.linedefs.iter().enumerate() {
-                if ld.sidenum[0] < 0
+                if ld.sidenum[0] == NO_INDEX
                     || (ld.sidenum[0] as usize) >= lumps.sidedefs.len()
                 {
                     continue;
@@ -6490,10 +8192,10 @@ mod tests {
                     continue;
                 };
                 if segment_intersects_aabb(
-                    v1.x as f64,
-                    v1.y as f64,
-                    v2.x as f64,
-                    v2.y as f64,
+                    map_fixed_to_f64(v1.x),
+                    map_fixed_to_f64(v1.y),
+                    map_fixed_to_f64(v2.x),
+                    map_fixed_to_f64(v2.y),
                     minx,
                     miny,
                     maxx,
@@ -6505,7 +8207,7 @@ mod tests {
             let mut filtered = Vec::new();
             for &idx in &candidates {
                 let ld = &lumps.linedefs[idx];
-                if ld.sidenum[0] < 0
+                if ld.sidenum[0] == NO_INDEX
                     || (ld.sidenum[0] as usize) >= lumps.sidedefs.len()
                 {
                     continue;
@@ -6513,10 +8215,10 @@ mod tests {
                 let v1 = &lumps.vertexes[ld.v1 as usize];
                 let v2 = &lumps.vertexes[ld.v2 as usize];
                 if segment_intersects_aabb(
-                    v1.x as f64,
-                    v1.y as f64,
-                    v2.x as f64,
-                    v2.y as f64,
+                    map_fixed_to_f64(v1.x),
+                    map_fixed_to_f64(v1.y),
+                    map_fixed_to_f64(v2.x),
+                    map_fixed_to_f64(v2.y),
                     minx,
                     miny,
                     maxx,
@@ -6704,6 +8406,21 @@ mod tests {
     }
 
     #[test]
+    fn bilinear_flat_samples_mip_texel_coordinates_directly() {
+        let mut tex = [0u8; 4096];
+        // Level 1 is a 32x32 plane; texels (1,1), (2,1), (1,2), (2,2).
+        tex[33] = 1;
+        tex[34] = 2;
+        tex[65] = 3;
+        tex[66] = 4;
+        let mut row = [0u32; 256];
+        for (i, entry) in row.iter_mut().enumerate() {
+            *entry = i as u32;
+        }
+        assert_eq!(sample_flat_bilinear(&tex, 1, 5, 31, &row, 4.0, 4.0), 2);
+    }
+
+    #[test]
     fn drawseg_grid_candidates_filter_to_exact_original_order() {
         let drawsegs: Vec<DrawSeg> = [
             (0, 10, None),
@@ -6719,11 +8436,16 @@ mod tests {
             x1,
             x2,
             col_start: idx * 16,
-            is_solid: (idx & 1) == 0,
             sil_top: true,
             sil_bottom: true,
             tsil_height: 0.0,
             bsil_height: 0.0,
+            scale1: 0.0,
+            scale2: 0.0,
+            seg_x1: Fixed::ZERO,
+            seg_y1: Fixed::ZERO,
+            seg_x2: Fixed::ONE,
+            seg_y2: Fixed::ZERO,
             masked_seg: masked,
             masked_start: idx * 16,
             masked_v_anchor: 0.0,
@@ -6776,5 +8498,58 @@ mod tests {
                 .collect();
             assert_eq!(filtered, expected, "masked query {q1}..={q2}");
         }
+    }
+
+    #[test]
+    fn render_only_vertices_projects_split_vertices_with_linguortal_guard() {
+        use doom_wad::map::{MapLinedef, MapLumps, MapSeg, MapVertex, NO_INDEX};
+        let line = MapLinedef {
+            v1: 0,
+            v2: 1,
+            flags: 0,
+            special: 0,
+            tag: 0,
+            sidenum: [0, NO_INDEX],
+        };
+        let lumps = MapLumps {
+            things: Vec::new(),
+            linedefs: vec![line, line],
+            sidedefs: Vec::new(),
+            blockmap_vertexes: Vec::new(),
+            vertexes: vec![
+                MapVertex::from_map_units(0, 0),
+                MapVertex::from_map_units(64, 64),
+                MapVertex::from_map_units(16, 32),
+                MapVertex::from_map_units(100, 0),
+            ],
+            segs: vec![
+                MapSeg {
+                    v1: 2,
+                    v2: 1,
+                    angle: 0,
+                    linedef: 0,
+                    side: 0,
+                    offset: 0,
+                },
+                MapSeg {
+                    v1: 3,
+                    v2: 1,
+                    angle: 0,
+                    linedef: 1,
+                    side: 0,
+                    offset: 0,
+                },
+            ],
+            subsectors: Vec::new(),
+            nodes: Vec::new(),
+            sectors: Vec::new(),
+            reject: Vec::new(),
+            blockmap: Vec::new(),
+        };
+        let before = lumps.vertexes[2];
+        let verts = render_only_vertices(&lumps);
+        assert_eq!(verts[2], (24.0, 24.0));
+        assert_eq!(verts[3], (100.0, 0.0));
+        assert_eq!(lumps.vertexes[2], before);
     }
 }

@@ -492,6 +492,19 @@ impl RenderInterp {
             for i in 0..curr.sectors.len() {
                 let c = curr.sectors[i];
                 let p = prev.sectors.get(i).copied().unwrap_or(c);
+                // Steady-state sectors copy directly; `lerp(p, c, frac)`
+                // reduces to `p` when both snapshots agree.
+                if p == c {
+                    frame.sectors[i] = SectorFrame {
+                        floor: c.floor,
+                        ceiling: c.ceiling,
+                        floor_xoffs: c.floor_xoffs,
+                        floor_yoffs: c.floor_yoffs,
+                        ceiling_xoffs: c.ceiling_xoffs,
+                        ceiling_yoffs: c.ceiling_yoffs,
+                    };
+                    continue;
+                }
                 let floor = if (c.floor - p.floor).abs() > SECTOR_HEIGHT_SNAP {
                     c.floor
                 } else {
@@ -516,9 +529,16 @@ impl RenderInterp {
             for i in 0..curr.sides.len() {
                 let c = curr.sides[i];
                 let p = prev.sides.get(i).copied().unwrap_or(c);
-                frame.sides[i] = SideFrame {
-                    texture_offset: lerp(p.texture_offset, c.texture_offset, frac),
-                    row_offset: lerp(p.row_offset, c.row_offset, frac),
+                frame.sides[i] = if p == c {
+                    SideFrame {
+                        texture_offset: c.texture_offset,
+                        row_offset: c.row_offset,
+                    }
+                } else {
+                    SideFrame {
+                        texture_offset: lerp(p.texture_offset, c.texture_offset, frac),
+                        row_offset: lerp(p.row_offset, c.row_offset, frac),
+                    }
                 };
             }
 
@@ -544,6 +564,17 @@ impl RenderInterp {
                     };
                     continue;
                 };
+                if p == c {
+                    *out = ThingFrame {
+                        active: true,
+                        x: c.x,
+                        y: c.y,
+                        z: c.z,
+                        angle: c.angle,
+                        angle_rad: bam_to_rad(c.angle),
+                    };
+                    continue;
+                }
                 let dx = c.x - p.x;
                 let dy = c.y - p.y;
                 let dz = c.z - p.z;
@@ -588,6 +619,16 @@ impl RenderInterp {
                     };
                     continue;
                 };
+                if p == c {
+                    *out = FogFrame {
+                        origin_id: c.origin_id,
+                        active: true,
+                        x: c.x,
+                        y: c.y,
+                        z: c.z,
+                    };
+                    continue;
+                }
                 let dx = c.x - p.x;
                 let dy = c.y - p.y;
                 let dz = c.z - p.z;
@@ -694,7 +735,7 @@ mod tests {
     use doom_sim::fixed::FRACUNIT;
 
     fn level_with_sector() -> Level {
-        use doom_wad::map::{MapLinedef, MapLumps, MapSector, MapSidedef, MapVertex};
+        use doom_wad::map::{MapLinedef, MapLumps, MapSector, MapSidedef, MapVertex, NO_INDEX};
         let side = MapSidedef {
             texture_offset: 0,
             row_offset: 0,
@@ -709,21 +750,23 @@ mod tests {
             flags: 0,
             special: 0,
             tag: 0,
-            sidenum: [0, -1],
+            sidenum: [0, NO_INDEX],
         };
         let mut blockmap = vec![0u8; 8];
         blockmap[4..6].copy_from_slice(&1i16.to_le_bytes());
         blockmap[6..8].copy_from_slice(&1i16.to_le_bytes());
+        let vertexes = vec![
+            MapVertex::from_map_units(-128, -128),
+            MapVertex::from_map_units(128, -128),
+            MapVertex::from_map_units(128, 128),
+            MapVertex::from_map_units(-128, 128),
+        ];
         let lumps = MapLumps {
             things: vec![],
             linedefs: vec![line(0, 1), line(1, 2), line(2, 3), line(3, 0)],
             sidedefs: vec![side],
-            vertexes: vec![
-                MapVertex { x: -128, y: -128 },
-                MapVertex { x: 128, y: -128 },
-                MapVertex { x: 128, y: 128 },
-                MapVertex { x: -128, y: 128 },
-            ],
+            blockmap_vertexes: vertexes.clone(),
+            vertexes,
             segs: vec![],
             subsectors: vec![],
             nodes: vec![],

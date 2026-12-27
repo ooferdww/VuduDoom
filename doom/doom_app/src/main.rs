@@ -16,7 +16,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use doom_sim::boom::{
     shuffled_rngseed, BoomDemo, BoomDemoHeader, BoomDemoRecorder, BoomOptions, BoomState,
@@ -30,7 +30,8 @@ use doom_sim::demo::{
 use doom_sim::fixed::Fixed;
 use doom_sim::game_tables::GameTables;
 use doom_sim::intermission::{
-    needs_commercial_finale, ExitKind, Finale, GameAction, GameMode, GameState, Intermission,
+    prepare_finale, ExitKind, Finale, FinaleDecision, FinaleText, GameAction, GameMode,
+    GameState, Intermission,
 };
 use doom_sim::level::Level;
 use doom_sim::player::{NetGameConfig, PlayerBody, BT_ATTACK, BT_CHANGE, BT_USE};
@@ -265,6 +266,7 @@ fn boom_state_new_game(
     fastparm: bool,
     nomonsters: bool,
     cfg: &config::DoomConfig,
+    compat: CompatFlags,
     demo_insurance: bool,
     previous: Option<&BoomState>,
 ) -> BoomState {
@@ -272,18 +274,23 @@ fn boom_state_new_game(
     let mut options = BoomOptions::default();
     // `G_ReloadDefaults` (`G_GAME.C:1570-1618`): config-backed options reset
     // on every local new game, while variable friction/pushers are forced on.
-    options.monsters_remember = cfg.monsters_remember;
+    // DSDA-Doom's cl9 path (`dsda/options.c:42` + `g_game.c:2790`) forces its
+    // Boom option defaults instead of reading config: weapon_recoil=0,
+    // monsters_remember=1, player_bobbing=1, variable_friction/allow_pushers=1,
+    // demo_insurance=0, and runtime compatibility=0 (cl9 is boom_202).
+    let dsda = compat.contains(CompatFlags::DSDA);
+    options.monsters_remember = if dsda { true } else { cfg.monsters_remember };
     options.variable_friction = true;
-    options.weapon_recoil = cfg.weapon_recoil;
+    options.weapon_recoil = if dsda { false } else { cfg.weapon_recoil };
     options.allow_pushers = true;
-    options.player_bobbing = cfg.player_bobbing;
+    options.player_bobbing = if dsda { true } else { cfg.player_bobbing };
     options.respawnparm = respawnparm;
     options.fastparm = fastparm;
     options.nomonsters = nomonsters;
-    options.demo_insurance = demo_insurance;
+    options.demo_insurance = if dsda { false } else { demo_insurance };
     options.rngseed = *rngseed_global;
     let mut state = BoomState::new(options);
-    state.compatibility = cfg.orig_doom_compatibility;
+    state.compatibility = if dsda { false } else { cfg.orig_doom_compatibility };
     // Boom `G_ReloadDefaults` resets gameplay options/compatibility/RNG but
     // leaves these runtime globals untouched across a local new game. On the
     // very first startup they come from the config defaults (`D_MAIN.C:1533`).
@@ -321,20 +328,24 @@ fn host_millis_now() -> u64 {
         .unwrap_or(0)
 }
 
-fn find_player_start(lumps: &MapLumps, thing_type: i16) -> (Fixed, Fixed, u32) {
+/// Vanilla `P_SpawnPlayer` angle conversion (`p_mobj.c:671`):
+/// `ANG45 * (mthing->angle/45)`. `mthing->angle` is a signed short and C
+/// division truncates toward zero, so off-grid and negative map angles collapse
+/// to their 45-degree bucket instead of being interpolated.
+fn mapthing_angle_to_bam(angle: i16) -> u32 {
     const ANG45: u32 = 0x2000_0000;
-    const TWO_POW_32: f64 = 4_294_967_296.0;
+    ANG45.wrapping_mul((angle / 45) as u32)
+}
 
+fn find_player_start(lumps: &MapLumps, thing_type: i16) -> (Fixed, Fixed, u32) {
     // Vanilla `P_SpawnPlayer`: when multiple Player 1 starts exist, the last one is the
     // active player and earlier ones remain as voodoo dolls.
     if let Some(mt) = lumps.things.iter().rfind(|t| t.thing_type == thing_type) {
-        let deg = mt.angle.rem_euclid(360) as u32;
-        let bam = if deg % 45 == 0 {
-            ANG45.wrapping_mul(deg / 45)
-        } else {
-            ((deg as f64) * (TWO_POW_32 / 360.0)).round() as u32
-        };
-        return (Fixed::from_int(mt.x as i32), Fixed::from_int(mt.y as i32), bam);
+        return (
+            Fixed::from_int(mt.x as i32),
+            Fixed::from_int(mt.y as i32),
+            mapthing_angle_to_bam(mt.angle),
+        );
     }
     (Fixed::ZERO, Fixed::ZERO, 0)
 }
@@ -343,6 +354,24 @@ fn format_map_name(mode: GameMode, episode: u8, map: u8) -> String {
     match mode {
         GameMode::Commercial => format!("MAP{:02}", map),
         GameMode::Doom1 => format!("E{}M{}", episode, map),
+    }
+}
+
+fn mission_from_iwad(mode: GameMode, iwad_path: &str) -> render::hud::Mission {
+    if mode == GameMode::Commercial {
+        let iwad_name = std::path::Path::new(iwad_path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        if iwad_name.eq_ignore_ascii_case("plutonia.wad") {
+            render::hud::Mission::Plutonia
+        } else if iwad_name.eq_ignore_ascii_case("tnt.wad") {
+            render::hud::Mission::Tnt
+        } else {
+            render::hud::Mission::Doom2
+        }
+    } else {
+        render::hud::Mission::Doom
     }
 }
 
@@ -380,13 +409,14 @@ fn load_level_and_player(
     prev_attackdown: bool,
     compat: CompatFlags,
     overrun: DemoOverrunConfig,
+    force_blockmap_rebuild: bool,
     game_tables: &GameTables,
     rng: &mut DoomRng,
     boom: BoomState,
 ) -> (MapLumps, Level, PlayerBody) {
     load_level_and_player_net(
         stack, mode, episode, map, map_name, skill, nomonsters, fast, respawn,
-        prev_usedown, prev_attackdown, compat, overrun, game_tables, rng,
+        prev_usedown, prev_attackdown, compat, overrun, force_blockmap_rebuild, game_tables, rng,
         NetGameConfig::default(),
         boom,
     )
@@ -407,19 +437,29 @@ fn load_level_and_player_net(
     prev_attackdown: bool,
     compat: CompatFlags,
     overrun: DemoOverrunConfig,
+    force_blockmap_rebuild: bool,
     game_tables: &GameTables,
     rng: &mut DoomRng,
     net: NetGameConfig,
     boom: BoomState,
 ) -> (MapLumps, Level, PlayerBody) {
-    // REJECT overrun emulation is gated on DSDA `demo_compatibility` (false in
-    // cl9); Boom still zero-pads short REJECT lumps like `RejectOverrun`.
-    let reject_emulate = overrun.reject_emulate && !compat.contains(CompatFlags::BOOM_LOADING);
-    let lumps = MapLumps::load_with_options(stack, map_name, reject_emulate)
-        .unwrap_or_else(|| {
-            eprintln!("Failed to load map lumps for {}", map_name);
-            process::exit(1);
-        });
+    // Vanilla overrun emulation is gated on `demo_compatibility` (false in
+    // cl9; true for cl2-cl4). Boom still zero-pads short REJECT lumps.
+    let demo_compatibility = !compat.contains(CompatFlags::BOOM_BASE);
+    let reject_emulate = overrun.reject_emulate && demo_compatibility;
+    let preserve_missed_backside =
+        overrun.missedbackside_emulate && demo_compatibility;
+    let lumps = MapLumps::load_with_options_full(
+        stack,
+        map_name,
+        reject_emulate,
+        preserve_missed_backside,
+        force_blockmap_rebuild,
+    )
+    .unwrap_or_else(|| {
+        eprintln!("Failed to load map lumps for {}", map_name);
+        process::exit(1);
+    });
     let mut level = Level::from_map_lumps_with_netgame_tables_boom(
         &lumps,
         skill,
@@ -438,6 +478,18 @@ fn load_level_and_player_net(
     level.episode = episode;
     level.map = map;
     level.is_commercial = mode == GameMode::Commercial;
+    if compat.contains(CompatFlags::BOOM_BASE) {
+        let mut umap_info = doom_sim::umapinfo::MapInfo::default();
+        for (lump_idx, _) in stack.lumps_named("UMAPINFO") {
+            if let Some(data) = stack.lump_data(lump_idx) {
+                let parsed = doom_sim::umapinfo::parse_map_info(data, map_name);
+                if parsed.present {
+                    umap_info = parsed;
+                }
+            }
+        }
+        level.umap_info = umap_info;
+    }
     if compat.contains(CompatFlags::BOOM_BASE) {
         level.boom.is_shareware =
             cheats::BoomGameMode::detect(stack, mode).is_shareware();
@@ -536,15 +588,17 @@ fn assign_player_start_health(level: &mut Level, body: &PlayerBody) {
 
 fn usage() -> ! {
     eprintln!("Usage:");
-    eprintln!("  doom_app <wad_path> -cl <complevel> [-deh <path>]... [-nodeh] [-nocheats] [-warp <map> | -ep <ep> | -episode <ep> -warp <map> | -warp <ep> <map>] [-skill <1-5>] [-nomonsters] [-fast] [-respawn] [-loadgame <0-5>] [-record <name> [-maxdemo <KB>]] [-file <pwad...>] [-config <path>]");
+    eprintln!("  doom_app <wad_path> -cl <complevel> [-dsda] [-blockmap] [-deh <path>]... [-nodeh] [-nocheats] [-warp <map> | -ep <ep> | -episode <ep> -warp <map> | -warp <ep> <map>] [-skill <1-5>] [-nomonsters] [-fast] [-respawn] [-loadgame <0-5>] [-record <name> [-maxdemo <KB>]] [-file <pwad...>] [-config <path>]");
     eprintln!("    -record is single-player only; supported demo recording/playback complevels are -cl 2, 3, 4, and 9 (DSDA -complevel N; -cl 9 uses Boom v2.02 demos).");
+    eprintln!("    -dsda forces DSDA-Doom cl9 new-game defaults (weapon_recoil=0, player_bobbing=1, monsters_remember=1, demo_insurance=0, compatibility=0).");
+    eprintln!("    -blockmap ignores the WAD BLOCKMAP lump and rebuilds it from linedefs.");
     eprintln!("    -record writes <name>.lmp in the current directory; .lmp files store no compat/DeH metadata, so playback requires the same -cl and DeH stack/order.");
     eprintln!("    -deh <path> loads a .deh/.bex file (repeatable); load order: IWAD DEHACKED lumps, PWAD DEHACKED lumps, -deh files.");
     eprintln!("    -nodeh skips WAD DEHACKED lumps (explicit -deh files still load); -nocheats ignores DeH Cheat 0 blocks.");
     eprintln!("    .deh/.bex paths are rejected under -file; pass them with -deh instead.");
     eprintln!("    Native v2 saves validate the DeH stack identity; load with the same -deh/WAD DeHACKED order, or a DeH mismatch is refused visibly.");
-    eprintln!("  doom_app <wad_path> -cl <complevel> -playdemo <demo_lmp_or_lump> [-skiptic <tic>] [-deh <path>]... [-nodeh] [-nocheats] [-file <pwad...>] [-config <path>]");
-    eprintln!("  doom_app <wad_path> -cl <complevel> -tel_check -tel_demo <dir_or_lmp> [-tel_csv <dir_or_csv>] [-deh <path>]... [-nodeh] [-nocheats] [-file <pwad...>] [-trace-rng <tic|s:e>] [-trace-sim <tic|s:e>]");
+    eprintln!("  doom_app <wad_path> -cl <complevel> [-dsda] [-blockmap] -playdemo <demo_lmp_or_lump> [-skiptic <tic>] [-deh <path>]... [-nodeh] [-nocheats] [-file <pwad...>] [-config <path>]");
+    eprintln!("  doom_app <wad_path> -cl <complevel> [-dsda] [-blockmap] -tel_check -tel_demo <dir_or_lmp> [-tel_csv <dir_or_csv>] [-deh <path>]... [-nodeh] [-nocheats] [-file <pwad...>] [-trace-rng <tic|s:e>] [-trace-sim <tic|s:e>]");
     process::exit(2);
 }
 
@@ -908,10 +962,10 @@ impl ScreenClass {
 }
 
 /// Cache key for a fully composed repeated frame (paused menu or static-capable
-/// non-gameplay screen). Every input that can change framebuffer pixels or the
-/// flash/present source is part of the key; any mismatch forces a full redraw.
-/// Presentation still runs every pacer frame through the normal present/FPS
-/// path.
+/// non-gameplay screen). Every input that can change framebuffer pixels
+/// (including gamma and active `PLAYPAL` entry) is part of the key; any
+/// mismatch forces a full redraw. Presentation still runs every pacer frame
+/// through the normal present/FPS path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RepeatedFrameKey {
     width: usize,
@@ -935,14 +989,12 @@ struct RepeatedFrameKey {
 
 struct RepeatedFrameCache {
     key: RepeatedFrameKey,
-    /// `true` when the cached composed frame was flash-tinted into `rgb`.
-    present_rgb: bool,
 }
 
 impl RepeatedFrameCache {
-    /// Return the cached present source flag on an exact key match.
-    fn lookup(&self, key: &RepeatedFrameKey) -> Option<bool> {
-        (self.key == *key).then_some(self.present_rgb)
+    /// Return whether the cached composed framebuffer matches `key`.
+    fn lookup(&self, key: &RepeatedFrameKey) -> bool {
+        self.key == *key
     }
 }
 
@@ -958,15 +1010,14 @@ fn choose_display_area(
 }
 
 /// Apply a new presentation target (live client/monitor size) to the renderer
-/// allocations. Full-target framebuffer, flash scratch, and wipe state are
-/// rebuilt together; `FrameLayout` derives the centered 4:3 content/layout from
-/// the new framebuffer dimensions on every draw. Returns `true` when an
-/// allocation changed.
+/// allocations. Full-target framebuffer and wipe state are rebuilt together;
+/// `FrameLayout` derives the centered 4:3 content/layout from the new
+/// framebuffer dimensions on every draw. Returns `true` when an allocation
+/// changed.
 fn apply_presentation_target(
     client: (usize, usize),
     present_target: &mut (usize, usize),
     fb: &mut render::Framebuffer,
-    rgb: &mut Vec<u32>,
     wipe: &mut render::wipe::ScreenWipe,
 ) -> bool {
     if client.0 == 0 || client.1 == 0 || client == *present_target {
@@ -978,7 +1029,6 @@ fn apply_presentation_target(
         return false;
     }
     *fb = render::Framebuffer::new(fb_w, fb_h);
-    *rgb = vec![0u32; fb_w * fb_h];
     *wipe = render::wipe::ScreenWipe::new();
     true
 }
@@ -990,14 +1040,12 @@ fn sync_presentation_target(
     window: &DisplayWindow,
     present_target: &mut (usize, usize),
     fb: &mut render::Framebuffer,
-    rgb: &mut Vec<u32>,
     wipe: &mut render::wipe::ScreenWipe,
 ) -> bool {
     apply_presentation_target(
         window.client_size(),
         present_target,
         fb,
-        rgb,
         wipe,
     )
 }
@@ -1030,7 +1078,6 @@ fn run_screen_wipe(
     pal_u32: &[u32; 256],
     present_target: &mut (usize, usize),
     fb: &mut render::Framebuffer,
-    rgb: &mut Vec<u32>,
     wipe: &mut render::wipe::ScreenWipe,
     start_pixels: &[u32],
     end_pixels: &[u32],
@@ -1084,10 +1131,10 @@ fn run_screen_wipe(
             return false;
         }
         // A live resize/mode change invalidates both full-target snapshots. Sync
-        // the new target (reallocating fb/rgb/wipe) and abort this melt cleanly;
+        // the new target (reallocating fb/wipe) and abort this melt cleanly;
         // the outer loop immediately redraws the transitioned frame at the new
         // dimensions without replaying the wipe.
-        if !forced_target && sync_presentation_target(window, present_target, fb, rgb, wipe) {
+        if !forced_target && sync_presentation_target(window, present_target, fb, wipe) {
             if let Some(p) = profile.as_deref_mut() {
                 p.abort_frame();
             }
@@ -1208,6 +1255,7 @@ fn run_interactive_map(
     cfg: &mut config::DoomConfig,
     config_path: &std::path::Path,
     compat: CompatFlags,
+    force_blockmap_rebuild: bool,
     profile_config: profile::ProfileConfig,
 ) {
     let mut profile = if profile_config.enabled {
@@ -1234,22 +1282,7 @@ fn run_interactive_map(
     } else {
         GameMode::Doom1
     };
-    let map_mission = if mode == GameMode::Commercial {
-        // Chocolate `D_FindIWAD` identifies commercial mission packs by IWAD name.
-        let iwad_name = std::path::Path::new(iwad_path)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("");
-        if iwad_name.eq_ignore_ascii_case("plutonia.wad") {
-            render::hud::Mission::Plutonia
-        } else if iwad_name.eq_ignore_ascii_case("tnt.wad") {
-            render::hud::Mission::Tnt
-        } else {
-            render::hud::Mission::Doom2
-        }
-    } else {
-        render::hud::Mission::Doom
-    };
+    let map_mission = mission_from_iwad(mode, iwad_path);
     let mut demo_playback = playdemo.is_some();
     let mut singledemo = playdemo.is_some();
     let mut demo_tic_idx: usize = 0;
@@ -1319,6 +1352,7 @@ fn run_interactive_map(
                 cli_fast,
                 cli_nomonsters,
                 cfg,
+                compat,
                 initial_insurance,
                 None,
             )
@@ -1340,6 +1374,7 @@ fn run_interactive_map(
         demo_playback,
         compat,
         demo_overrun,
+        force_blockmap_rebuild,
         &deh.tables,
         &mut rng,
         initial_boom,
@@ -1432,6 +1467,7 @@ fn run_interactive_map(
     );
     let mut rmap = render::viewport::RenderMap::build(
         &lumps,
+        &level,
         stack,
         &mut atlas,
         mode,
@@ -1448,7 +1484,6 @@ fn run_interactive_map(
     let mut vp_renderer = render::viewport::ViewportRenderer::new();
     vp_renderer.reset_mapped(&mut level);
     let mut automap = render::am_map::Automap::load_with_deh(stack, &deh.state);
-    let mut rgb = vec![0u32; fb_width * fb_height];
     if let Some(p) = profile.as_mut() {
         let client = window.client_size();
         p.set_session_info(format!(
@@ -1568,6 +1603,7 @@ fn run_interactive_map(
                     fast,
                     nomonsters,
                     cfg,
+                    compat,
                     cfg.demo_insurance == 1,
                     prev_boom.as_ref(),
                 )
@@ -1588,12 +1624,14 @@ fn run_interactive_map(
                 false,
                 compat,
                 demo_overrun,
+                force_blockmap_rebuild,
                 &deh.tables,
                 &mut rng,
                 boom_state,
             );
             rmap = render::viewport::RenderMap::build(
                 &new_lumps,
+                &new_level,
                 stack,
                 &mut atlas,
                 mode,
@@ -1643,6 +1681,7 @@ fn run_interactive_map(
             let new_map_name = format_map_name(mode, new_episode, new_map);
             let new_rmap = render::viewport::RenderMap::build(
                 &loaded.lumps,
+                &loaded.level,
                 stack,
                 &mut atlas,
                 mode,
@@ -1724,6 +1763,7 @@ fn run_interactive_map(
             fast,
             respawn,
             fast_parms.fast,
+            force_blockmap_rebuild,
         ) {
             Ok(loaded) => {
                 commit_loaded_game!(loaded);
@@ -1868,7 +1908,7 @@ fn run_interactive_map(
         // Follow platform-driven target changes (async X11 fullscreen resize or
         // WM/monitor changes) and sync mode changes back to config/menu.
         if forced_target.is_none() {
-            sync_presentation_target(&window, &mut present_target, &mut fb, &mut rgb, &mut wipe);
+            sync_presentation_target(&window, &mut present_target, &mut fb, &mut wipe);
         }
         if profile.is_some() {
             fb.set_2d_profiling(true);
@@ -2176,6 +2216,7 @@ fn run_interactive_map(
                                 fast,
                                 nomonsters,
                                 cfg,
+                                compat,
                                 cfg.demo_insurance == 1,
                                 prev_boom.as_ref(),
                             )
@@ -2196,12 +2237,14 @@ fn run_interactive_map(
                             false,
                             compat,
                             demo_overrun,
+                            force_blockmap_rebuild,
                             &deh.tables,
                             &mut rng,
                             boom_state,
                         );
                         rmap = render::viewport::RenderMap::build(
                             &new_lumps,
+                            &new_level,
                             stack,
                             &mut atlas,
                             mode,
@@ -2290,6 +2333,7 @@ fn run_interactive_map(
                                 fast,
                                 respawn,
                                 fast_parms.fast,
+                                force_blockmap_rebuild,
                             ) {
                                 Ok(loaded) => {
                                     commit_loaded_game!(loaded);
@@ -2388,7 +2432,6 @@ fn run_interactive_map(
                                 &window,
                                 &mut present_target,
                                 &mut fb,
-                                &mut rgb,
                                 &mut wipe,
                             );
                         }
@@ -2647,12 +2690,14 @@ fn run_interactive_map(
                 true,
                 compat,
                 demo_overrun,
+                force_blockmap_rebuild,
                 &deh.tables,
                 &mut rng,
                 boom_state,
             );
             rmap = render::viewport::RenderMap::build(
                 &new_lumps,
+                &new_level,
                 stack,
                 &mut atlas,
                 mode,
@@ -2731,6 +2776,7 @@ fn run_interactive_map(
                                 level.totalsecret.max(1) as i32,
                                 level.compat,
                                 &mut dofrags_accum,
+                                Some(&level.umap_info),
                             ));
                         } else {
                             intermission = Some(Intermission::start(
@@ -2748,6 +2794,7 @@ fn run_interactive_map(
                                 body.secret_count as i32,
                                 level.totalsecret.max(1) as i32,
                                 level.compat,
+                                Some(&level.umap_info),
                             ));
                         }
                         if exit == ExitKind::Secret {
@@ -2767,6 +2814,7 @@ fn run_interactive_map(
                     gameaction = GameAction::Nothing;
                     if let Some(wi) = intermission.take() {
                         current_map = wi.next_map;
+                        episode = wi.next_episode.max(1);
                     } else if let Some(fin) = finale.take() {
                         current_map = fin.next_map;
                     }
@@ -2812,6 +2860,7 @@ fn run_interactive_map(
                         prev_attackdown,
                         compat,
                         demo_overrun,
+                        force_blockmap_rebuild,
                         &deh.tables,
                         &mut rng,
                         net,
@@ -2819,6 +2868,7 @@ fn run_interactive_map(
                     );
                     rmap = render::viewport::RenderMap::build(
                         &new_lumps,
+                        &new_level,
                         stack,
                         &mut atlas,
                         mode,
@@ -3137,8 +3187,9 @@ fn run_interactive_map(
                 None => true,
             };
             if !recorded {
-                // Buffer full: `write_tic` already appended the end marker and
-                // left this tic's command unquantized; finalize the file now.
+                // Vanilla buffer full: `write_tic` already appended the end
+                // marker and left this tic's command unquantized; finalize the
+                // file now. Boom grows its buffer and does not stop here.
                 finalize_recording!();
             }
         }
@@ -3188,6 +3239,7 @@ fn run_interactive_map(
                                 true,
                                 compat,
                                 demo_overrun,
+                                force_blockmap_rebuild,
                                 &deh.tables,
                                 &mut rng,
                                 net,
@@ -3210,6 +3262,7 @@ fn run_interactive_map(
                             sound.start_level_with_idmus(stack, mode, episode, current_map, level.boom.idmusnum);
                             rmap = render::viewport::RenderMap::build(
                                 &new_lumps,
+                                &level,
                                 stack,
                                 &mut atlas,
                                 mode,
@@ -3252,16 +3305,32 @@ fn run_interactive_map(
                             let _ = wi.take_sound();
                         }
                         if done {
-                            if needs_commercial_finale(mode, current_map, last_exit) {
-                                let next_map = wi.next_map;
-                                intermission = None;
-                                finale = Some(Finale::start(current_map, next_map));
-                                if !skipping {
-                                    sound.change_music(stack, sound::MusicId::ReadM, true);
+                            match prepare_finale(
+                                mode,
+                                current_map,
+                                last_exit,
+                                Some(&level.umap_info),
+                            ) {
+                                FinaleDecision::StartFinale(text) => {
+                                    let next_map = wi.next_map;
+                                    intermission = None;
+                                    let fin = Finale::start(current_map, next_map).with_text_len(
+                                        finale_text_len_for(
+                                            text,
+                                            map_mission,
+                                            current_map,
+                                            &deh.state,
+                                        ),
+                                    );
+                                    finale = Some(fin);
+                                    if !skipping {
+                                        sound.change_music(stack, sound::MusicId::ReadM, true);
+                                    }
+                                    gamestate = GameState::Finale;
                                 }
-                                gamestate = GameState::Finale;
-                            } else {
-                                gameaction = GameAction::WorldDone;
+                                FinaleDecision::NextMap => {
+                                    gameaction = GameAction::WorldDone;
+                                }
                             }
                         }
                     }
@@ -3269,7 +3338,19 @@ fn run_interactive_map(
                 GameState::Finale => {
                     if let Some(fin) = finale.as_mut() {
                         let prev_stage = fin.stage;
-                        if fin.tick(&cmd, &level.tables) {
+                        let done = if compat.contains(CompatFlags::BOOM_BASE)
+                            && mode == GameMode::Commercial
+                        {
+                            fin.tick_boom_commercial(
+                                &cmd,
+                                &mut body.attackdown,
+                                &mut body.usedown,
+                                &level.tables,
+                            )
+                        } else {
+                            fin.tick(&cmd, &level.tables)
+                        };
+                        if done {
                             gameaction = GameAction::WorldDone;
                         } else {
                             if !skipping && prev_stage != fin.stage {
@@ -3490,11 +3571,11 @@ fn run_interactive_map(
                 p.add_tag(profile::TAG_MENU);
             }
         }
-        // Compute the palette/flash choice and repeated-frame cache key before
+        // Compute the active palette choice and repeated-frame cache key before
         // drawing so an unchanged frame can skip both scene and overlay redraw
         // while still presenting at the normal cadence.
         let mut repeat_key = None;
-        let mut reused_frame: Option<bool> = None;
+        let mut reused_frame = false;
         let pal_idx = if start_pixels.is_none() {
             let pal_idx = profile
                 .as_ref()
@@ -3544,7 +3625,12 @@ fn run_interactive_map(
             repeated_frame_cache = None;
             0
         };
-        if reused_frame.is_none() {
+        let flash_start = profile.as_ref().map(|p| p.phase_start());
+        tables.select_palette(&pal, pal_idx);
+        if let Some(p) = profile.as_mut() {
+            p.record_phase(profile::Phase::Flash, flash_start);
+        }
+        if !reused_frame {
             match screen {
                 ScreenClass::Automap => {
                     // Vanilla `D_Display`: automap replaces the 3D viewport with a
@@ -3645,6 +3731,7 @@ fn run_interactive_map(
                         screenblocks,
                         0, // Graphic Detail Low/High removed: always high detail.
                         cfg.aniso_flats,
+                        cfg.sky_projection,
                         vp_stats.as_mut(),
                     );
                     if let (Some(p), Some(s)) = (profile.as_mut(), vp_stats.as_ref()) {
@@ -3744,7 +3831,6 @@ fn run_interactive_map(
                 &tables.pal_u32,
                 &mut present_target,
                 &mut fb,
-                &mut rgb,
                 &mut wipe,
                 &start,
                 &end,
@@ -3773,32 +3859,20 @@ fn run_interactive_map(
             ui_clock.clear();
             turn_carry.clear();
             snap_requested = true;
-        } else if let Some(cached_present_rgb) = reused_frame {
-            // Repeated frame with identical cache key: `fb`/`rgb` already hold
-            // the complete composed frame (scene, overlay, FPS overlay,
-            // optional flash). Present it again through the normal path so
-            // pacer timing and FPS counting stay unchanged.
-            if cached_present_rgb {
-                present_and_record(
-                    &mut window,
-                    &rgb,
-                    fb.width,
-                    fb.height,
-                    time_origin,
-                    &mut fps_window,
-                    profile.as_mut(),
-                );
-            } else {
-                present_and_record(
-                    &mut window,
-                    &fb.pixels,
-                    fb.width,
-                    fb.height,
-                    time_origin,
-                    &mut fps_window,
-                    profile.as_mut(),
-                );
-            }
+        } else if reused_frame {
+            // Repeated frame with identical cache key: `fb` already holds the
+            // complete composed frame (scene, overlay, FPS overlay, palette).
+            // Present it again through the normal path so pacer timing and FPS
+            // counting stay unchanged.
+            present_and_record(
+                &mut window,
+                &fb.pixels,
+                fb.width,
+                fb.height,
+                time_origin,
+                &mut fps_window,
+                profile.as_mut(),
+            );
             if let Some(p) = profile.as_mut() {
                 let fb2d = fb.take_2d_profile();
                 p.record_fb2d(fb2d);
@@ -3822,47 +3896,48 @@ fn run_interactive_map(
                     p.record_phase(profile::Phase::FpsOverlay, fps_start);
                 }
             }
-            // Gameplay flashes the whole frame (3D view, STBAR, statusbar
-            // wings). The full-width automap flashes its full map/statusbar
-            // band; on taller-than-4:3 targets the letterbox bars stay black.
-            let flash_start = profile.as_ref().map(|p| p.phase_start());
-            let flashed = if screen == ScreenClass::Automap {
-                tables.apply_flash_automap(pal_idx, &fb.pixels, &mut rgb, fb.layout())
-            } else {
-                tables.apply_flash(pal_idx, &fb.pixels, &mut rgb)
-            };
-            if let Some(p) = profile.as_mut() {
-                p.record_phase(profile::Phase::Flash, flash_start);
+            // Automap flashes its full map/statusbar band while tall-target
+            // letterbox rows outside the centered 4:3 content stay at the
+            // base palette, matching the pre-flash letterbox fill.
+            if screen == ScreenClass::Automap && tables.active_palette_index() != 0 {
+                let layout = fb.layout();
+                let top = layout.content.y.min(fb.height);
+                let bottom = layout.content.bottom().min(fb.height);
+                let bar = tables.base_pal_color(0);
+                if top > 0 {
+                    fb.fill_rect_u32(
+                        render::ContentRect {
+                            x: 0,
+                            y: 0,
+                            width: fb.width,
+                            height: top,
+                        },
+                        bar,
+                    );
+                }
+                if bottom < fb.height {
+                    fb.fill_rect_u32(
+                        render::ContentRect {
+                            x: 0,
+                            y: bottom,
+                            width: fb.width,
+                            height: fb.height - bottom,
+                        },
+                        bar,
+                    );
+                }
             }
-            if flashed {
-                // Base-palette render plus gamma-aware SWAR flash tint.
-                present_and_record(
-                    &mut window,
-                    &rgb,
-                    fb.width,
-                    fb.height,
-                    time_origin,
-                    &mut fps_window,
-                    profile.as_mut(),
-                );
-            } else {
-                // Palette 0 or an identity/missing flash palette: present
-                // directly without a per-frame copy.
-                present_and_record(
-                    &mut window,
-                    &fb.pixels,
-                    fb.width,
-                    fb.height,
-                    time_origin,
-                    &mut fps_window,
-                    profile.as_mut(),
-                );
-            }
+            present_and_record(
+                &mut window,
+                &fb.pixels,
+                fb.width,
+                fb.height,
+                time_origin,
+                &mut fps_window,
+                profile.as_mut(),
+            );
             if let Some(key) = repeat_key {
-                repeated_frame_cache = Some(RepeatedFrameCache {
-                    key,
-                    present_rgb: flashed,
-                });
+                repeated_frame_cache = Some(RepeatedFrameCache { key });
             }
             if let Some(p) = profile.as_mut() {
                 let fb2d = fb.take_2d_profile();
@@ -3909,6 +3984,8 @@ fn main() {
     let mut record_arg: Option<String> = None;
     let mut maxdemo_bytes: Option<usize> = None;
     let mut compat_level: Option<CompatLevel> = None;
+    let mut dsda = false;
+    let mut force_blockmap_rebuild = false;
     let mut config_path = config::DoomConfig::default_path();
     let mut pwad_files: Vec<String> = Vec::new();
     let mut deh_files: Vec<String> = Vec::new();
@@ -3940,6 +4017,8 @@ fn main() {
                     usage();
                 }
             }
+            "-dsda" => dsda = true,
+            "-blockmap" => force_blockmap_rebuild = true,
             "-deh" => {
                 if i + 1 < raw_args.len()
                     && !raw_args[i + 1].is_empty()
@@ -4180,7 +4259,7 @@ fn main() {
         eprintln!("-cl <complevel> is required (e.g. -cl 3)");
         usage();
     };
-    let compat_flags = compat_level.flags();
+    let compat_flags = compat_level.flags_with_dsda(dsda);
 
     if record_arg.is_some() {
         if playdemo_arg.is_some() {
@@ -4238,6 +4317,7 @@ fn main() {
             &mut cfg,
             &config_path,
             compat_flags,
+            force_blockmap_rebuild,
             profile_config,
         );
         return;
@@ -4328,6 +4408,7 @@ fn main() {
             &mut cfg,
             &config_path,
             compat_flags,
+            force_blockmap_rebuild,
             profile_config,
         );
         return;
@@ -4352,6 +4433,7 @@ fn main() {
         eprintln!("Neither MAP01 nor E1M1 found in WAD");
         process::exit(1);
     };
+    let map_mission = mission_from_iwad(mode, &args[0]);
 
     let demo_arg = Path::new(&demo_target);
     if demo_arg.is_dir() {
@@ -4359,9 +4441,11 @@ fn main() {
         run_batch_csv_check(
             &stack,
             mode,
+            map_mission,
             demo_arg,
             csv_dir,
             compat_flags,
+            force_blockmap_rebuild,
             &deh.tables,
             &deh.state,
         );
@@ -4407,13 +4491,16 @@ fn main() {
     let res = run_demo_check(
         &stack,
         mode,
+        map_mission,
         &demo,
         ref_rows.as_deref(),
         trace_rng,
         trace_sim,
         compat_flags,
+        force_blockmap_rebuild,
         &deh.tables,
         &deh.state,
+        None,
     );
 
     println!(
@@ -4459,6 +4546,21 @@ fn main() {
     }
 }
 
+fn finale_text_len_for(
+    source: FinaleText,
+    mission: render::hud::Mission,
+    current_map: u8,
+    deh: &doom_sim::deh::DehState,
+) -> usize {
+    match source {
+        FinaleText::Custom(len) => len,
+        FinaleText::LegacyCommercial => {
+            render::finale::commercial_finale_text_len(mission, current_map, deh)
+        }
+        FinaleText::TheEnd => 7,
+    }
+}
+
 struct DemoCheckResult {
     last_map: String,
     demo_tics: usize,
@@ -4471,18 +4573,38 @@ struct DemoCheckResult {
     intermission_active: bool,
 }
 
+const BATCH_PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy)]
+struct DemoProgress<'a> {
+    index: usize,
+    total: usize,
+    name: &'a str,
+}
+
+fn print_demo_progress(progress: DemoProgress<'_>, tic: usize, total_tics: usize) {
+    println!(
+        "[progress] {}/{} tic={}/{} demo={}",
+        progress.index, progress.total, tic, total_tics, progress.name
+    );
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+}
+
 fn run_demo_check(
     stack: &WadStack,
     mode: GameMode,
+    map_mission: render::hud::Mission,
     demo: &PlaybackDemo,
     ref_rows: Option<&[RefRow]>,
     trace_rng: Option<(usize, usize)>,
     trace_sim: Option<(usize, usize)>,
     compat: CompatFlags,
+    force_blockmap_rebuild: bool,
     game_tables: &GameTables,
     deh: &doom_sim::deh::DehState,
+    progress: Option<DemoProgress<'_>>,
 ) -> DemoCheckResult {
-    let episode = demo.episode().max(1);
+    let mut episode = demo.episode().max(1);
     let mut current_map = demo.map().max(1);
     let mut map_name = format_map_name(mode, episode, current_map);
     let mut rng = DoomRng::new();
@@ -4509,6 +4631,7 @@ fn run_demo_check(
         true,
         compat,
         demo.overrun(),
+        force_blockmap_rebuild,
         &demo_tables,
         &mut rng,
         demo.net_config(),
@@ -4532,7 +4655,14 @@ fn run_demo_check(
 
     let console_p = (demo.console_player() as usize).min(doom_sim::player::MAXPLAYERS - 1);
     let num_tics = demo.num_game_tics();
+    let mut last_progress = Instant::now();
     for tic_idx in 0..num_tics {
+        if let Some(progress) = progress {
+            if last_progress.elapsed() >= BATCH_PROGRESS_INTERVAL {
+                print_demo_progress(progress, tic_idx, num_tics);
+                last_progress = Instant::now();
+            }
+        }
         let Some(mut cmds) = demo.cmds_for_tic(tic_idx) else {
             break;
         };
@@ -4556,6 +4686,7 @@ fn run_demo_check(
                         true,
                         compat,
                         demo.overrun(),
+                        force_blockmap_rebuild,
                         &demo_tables,
                         &mut rng,
                         demo.net_config(),
@@ -4637,6 +4768,7 @@ fn run_demo_check(
                                 level.totalsecret.max(1) as i32,
                                 level.compat,
                                 &mut dofrags_accum,
+                                Some(&level.umap_info),
                             ));
                         } else {
                             intermission = Some(Intermission::start(
@@ -4654,6 +4786,7 @@ fn run_demo_check(
                                 body.secret_count as i32,
                                 level.totalsecret.max(1) as i32,
                                 level.compat,
+                                Some(&level.umap_info),
                             ));
                         }
                         if exit == ExitKind::Secret {
@@ -4666,6 +4799,7 @@ fn run_demo_check(
                     gameaction = GameAction::Nothing;
                     if let Some(wi) = intermission.take() {
                         current_map = wi.next_map;
+                        episode = wi.next_episode.max(1);
                     } else if let Some(fin) = finale.take() {
                         current_map = fin.next_map;
                     }
@@ -4702,6 +4836,7 @@ fn run_demo_check(
                         prev_attackdown,
                         compat,
                         demo.overrun(),
+                        force_blockmap_rebuild,
                         &demo_tables,
                         &mut rng,
                         demo.net_config(),
@@ -4862,21 +4997,61 @@ fn run_demo_check(
                         wi.tick(cmd, &mut body.attackdown, &mut body.usedown)
                     };
                     if done {
-                        if needs_commercial_finale(mode, current_map, last_exit) {
-                            let next_map = wi.next_map;
-                            intermission = None;
-                            finale = Some(Finale::start(current_map, next_map));
-                            gamestate = GameState::Finale;
-                        } else {
-                            gameaction = GameAction::WorldDone;
+                        match prepare_finale(mode, current_map, last_exit, Some(&level.umap_info))
+                        {
+                            FinaleDecision::StartFinale(text) => {
+                                let next_map = wi.next_map;
+                                intermission = None;
+                                let fin = Finale::start(current_map, next_map).with_text_len(
+                                    finale_text_len_for(text, map_mission, current_map, deh),
+                                );
+                                finale = Some(fin);
+                                gamestate = GameState::Finale;
+                            }
+                            FinaleDecision::NextMap => {
+                                gameaction = GameAction::WorldDone;
+                            }
                         }
                     }
                 }
             }
             GameState::Finale => {
                 if let Some(fin) = finale.as_mut() {
+                    let boom_commercial =
+                        compat.contains(CompatFlags::BOOM_BASE) && mode == GameMode::Commercial;
                     let done = if level.netgame {
-                        fin.tick_mp(&cmds, &level.tables)
+                        let mut players_arr = [body; doom_sim::player::MAXPLAYERS];
+                        for i in 0..doom_sim::player::MAXPLAYERS {
+                            players_arr[i] = *doom_sim::player::pbody(&level, &body, i);
+                        }
+                        let d = if boom_commercial {
+                            fin.tick_mp_boom(
+                                &cmds,
+                                &mut players_arr,
+                                level.playeringame,
+                                &level.tables,
+                            )
+                        } else {
+                            fin.tick_mp(&cmds, &level.tables)
+                        };
+                        body.attackdown = players_arr[console_p].attackdown;
+                        body.usedown = players_arr[console_p].usedown;
+                        for i in 0..doom_sim::player::MAXPLAYERS {
+                            if i != console_p {
+                                if let Some(pb) = level.pbodies[i].as_mut() {
+                                    pb.attackdown = players_arr[i].attackdown;
+                                    pb.usedown = players_arr[i].usedown;
+                                }
+                            }
+                        }
+                        d
+                    } else if boom_commercial {
+                        fin.tick_boom_commercial(
+                            cmd,
+                            &mut body.attackdown,
+                            &mut body.usedown,
+                            &level.tables,
+                        )
                     } else {
                         fin.tick(cmd, &level.tables)
                     };
@@ -4905,9 +5080,11 @@ fn run_demo_check(
 fn run_batch_csv_check(
     stack: &WadStack,
     mode: GameMode,
+    map_mission: render::hud::Mission,
     demos_dir: &Path,
     csvs_dir: &Path,
     compat: CompatFlags,
+    force_blockmap_rebuild: bool,
     game_tables: &GameTables,
     deh: &doom_sim::deh::DehState,
 ) {
@@ -4937,7 +5114,7 @@ fn run_batch_csv_check(
     let mut skipped: Vec<(String, String)> = Vec::new();
     let mut errors: Vec<(String, String)> = Vec::new();
 
-    for demo_path in &demo_paths {
+    for (demo_idx, demo_path) in demo_paths.iter().enumerate() {
         let file_name = demo_path
             .file_name()
             .and_then(|n| n.to_str())
@@ -4972,7 +5149,8 @@ fn run_batch_csv_check(
             }
         };
         let init_map = format_map_name(mode, demo.episode().max(1), demo.map().max(1));
-        if MapLumps::load(stack, &init_map).is_none() {
+        if MapLumps::load_with_options_ex(stack, &init_map, true, force_blockmap_rebuild).is_none()
+        {
             errors.push((file_name, format!("missing map {}", init_map)));
             continue;
         }
@@ -4984,18 +5162,34 @@ fn run_batch_csv_check(
             }
         };
         let ref_rows = parse_ref_csv(&csv_text);
+        let total_tics = demo.num_game_tics();
+        let progress = DemoProgress {
+            index: demo_idx + 1,
+            total: demo_paths.len(),
+            name: &file_name,
+        };
+        print_demo_progress(progress, 0, total_tics);
 
         let res = run_demo_check(
             stack,
             mode,
+            map_mission,
             &demo,
             Some(&ref_rows),
             None,
             None,
             compat,
+            force_blockmap_rebuild,
             game_tables,
             deh,
+            Some(progress),
         );
+        let final_tics = res
+            .first_mismatch
+            .as_ref()
+            .map(|(tic, _, _, _, _)| *tic)
+            .unwrap_or(total_tics);
+        print_demo_progress(progress, final_tics, total_tics);
 
         match res.first_mismatch {
             None => passed += 1,
@@ -5055,6 +5249,15 @@ fn run_batch_csv_check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn player_start_angle_matches_vanilla_45_degree_quantization() {
+        assert_eq!(mapthing_angle_to_bam(0), 0);
+        assert_eq!(mapthing_angle_to_bam(45), 0x2000_0000);
+        assert_eq!(mapthing_angle_to_bam(200), 0x8000_0000);
+        assert_eq!(mapthing_angle_to_bam(-14), 0);
+        assert_eq!(mapthing_angle_to_bam(-90), 0xC000_0000);
+    }
 
     #[test]
     fn maxdemo_parses_positive_kb_and_multiplies_by_1024() {
@@ -5204,49 +5407,42 @@ mod tests {
     }
 
     #[test]
-    fn apply_presentation_target_rebuilds_full_target_scratch_and_wipe() {
+    fn apply_presentation_target_rebuilds_full_target_and_wipe() {
         let mut present_target = (640usize, 480usize);
         let mut fb = render::Framebuffer::new(640, 480);
         fb.clear_u32(7);
-        let mut rgb = vec![9u32; 640 * 480];
         let mut wipe = render::wipe::ScreenWipe::new();
         let old = vec![1u32; 640 * 480];
         wipe.init_melt(640, 480, &old, &old);
 
         // Zero dimensions are ignored; re-applying the current target is a
-        // no-op and preserves existing pixels/scratch/wipe state.
+        // no-op and preserves existing pixels/wipe state.
         assert!(!apply_presentation_target(
             (0, 0),
             &mut present_target,
             &mut fb,
-            &mut rgb,
             &mut wipe
         ));
         assert!(!apply_presentation_target(
             (640, 480),
             &mut present_target,
             &mut fb,
-            &mut rgb,
             &mut wipe
         ));
         assert_eq!(present_target, (640, 480));
         assert!(fb.pixels.iter().all(|&p| p == 7));
-        assert!(rgb.iter().all(|&p| p == 9));
 
-        // Live resize/mode change reallocates full-target fb + scratch 1:1 and
-        // resets in-progress wipe state; FrameLayout derives new centered content.
+        // Live resize/mode change reallocates full-target fb 1:1 and resets
+        // in-progress wipe state; FrameLayout derives new centered content.
         assert!(apply_presentation_target(
             (1920, 1080),
             &mut present_target,
             &mut fb,
-            &mut rgb,
             &mut wipe
         ));
         assert_eq!(present_target, (1920, 1080));
         assert_eq!((fb.width, fb.height), (1920, 1080));
         assert_eq!(fb.pixels.len(), 1920 * 1080);
-        assert_eq!(rgb.len(), 1920 * 1080);
-        assert!(rgb.iter().all(|&p| p == 0));
         let wide_layout = fb.layout();
         assert_eq!(
             (
@@ -5263,11 +5459,9 @@ mod tests {
             (1280, 1024),
             &mut present_target,
             &mut fb,
-            &mut rgb,
             &mut wipe
         ));
         assert_eq!((fb.width, fb.height), (1280, 1024));
-        assert_eq!(rgb.len(), 1280 * 1024);
         let tall_layout = fb.layout();
         assert_eq!(
             (
@@ -5494,11 +5688,8 @@ mod tests {
             recording: false,
             had_key_event: false,
         };
-        let cache = RepeatedFrameCache {
-            key: base,
-            present_rgb: true,
-        };
-        assert_eq!(cache.lookup(&base), Some(true));
+        let cache = RepeatedFrameCache { key: base };
+        assert!(cache.lookup(&base));
 
         let variants = [
             RepeatedFrameKey { width: 1280, ..base },
@@ -5519,7 +5710,67 @@ mod tests {
         ];
         for key in variants {
             assert_ne!(key, base);
-            assert_eq!(cache.lookup(&key), None);
+            assert!(!cache.lookup(&key));
         }
+    }
+
+    #[test]
+    fn dsda_flag_only_changes_boom_flags_and_cl9_defaults() {
+        let boom = CompatLevel::Boom.flags();
+        assert!(!boom.contains(CompatFlags::DSDA));
+        assert_eq!(CompatLevel::Boom.flags_with_dsda(false), boom);
+        let boom_dsda = CompatLevel::Boom.flags_with_dsda(true);
+        assert!(boom_dsda.contains(CompatFlags::DSDA));
+        assert_eq!(boom_dsda, boom.union(CompatFlags::DSDA));
+
+        for level in [
+            CompatLevel::Doom2,
+            CompatLevel::UltimateDoom,
+            CompatLevel::FinalDoom,
+            CompatLevel::Mbf,
+            CompatLevel::Mbf21,
+            CompatLevel::Vudu,
+        ] {
+            assert_eq!(level.flags_with_dsda(false), level.flags(), "{level:?}");
+            assert_eq!(level.flags_with_dsda(true), level.flags(), "{level:?}");
+        }
+
+        let mut cfg = config::DoomConfig::default();
+        cfg.monsters_remember = false;
+        cfg.weapon_recoil = true;
+        cfg.player_bobbing = false;
+        cfg.orig_doom_compatibility = true;
+
+        let mut seed = BOOM_DEFAULT_RNGSEED;
+        let normal = boom_state_new_game(
+            &mut seed, 0, 0, true, true, true, &cfg, boom, true, None,
+        );
+        assert!(!normal.options.monsters_remember);
+        assert!(normal.options.variable_friction);
+        assert!(normal.options.weapon_recoil);
+        assert!(normal.options.allow_pushers);
+        assert!(!normal.options.player_bobbing);
+        assert!(normal.options.respawnparm);
+        assert!(normal.options.fastparm);
+        assert!(normal.options.nomonsters);
+        assert!(normal.options.demo_insurance);
+        assert!(normal.compatibility);
+        assert_eq!(normal.options.rngseed, BOOM_DEFAULT_RNGSEED);
+
+        let mut seed = BOOM_DEFAULT_RNGSEED;
+        let dsda = boom_state_new_game(
+            &mut seed, 0, 0, true, true, true, &cfg, boom_dsda, true, None,
+        );
+        assert!(dsda.options.monsters_remember);
+        assert!(dsda.options.variable_friction);
+        assert!(!dsda.options.weapon_recoil);
+        assert!(dsda.options.allow_pushers);
+        assert!(dsda.options.player_bobbing);
+        assert!(dsda.options.respawnparm);
+        assert!(dsda.options.fastparm);
+        assert!(dsda.options.nomonsters);
+        assert!(!dsda.options.demo_insurance);
+        assert!(!dsda.compatibility);
+        assert_eq!(dsda.options.rngseed, BOOM_DEFAULT_RNGSEED);
     }
 }

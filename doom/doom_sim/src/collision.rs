@@ -96,7 +96,7 @@ fn check_position_inner_raw(
     // `PIT_CheckThing` branch a non-solid mover (sliding corpse) passes solid
     // things and does not block the console body. Vanilla ignores mover flags.
     let player_mover_solid =
-        force_mover_solid || body.as_deref().map_or(true, |b| b.mobj_health > 0);
+        force_mover_solid || body.as_deref().map_or(true, |b| b.mobj_shootable);
 
     // Vanilla `P_CheckPosition` (`doom_og/p_map.c:412-413`): a no-clip player
     // returns the containing subsector's floor/ceiling without touching things or lines.
@@ -2431,7 +2431,7 @@ fn pit_change_sector_actor(
                             level.things[mi].radius = Fixed::ZERO;
                         }
                     }
-                } else if body.mobj_health > 0 {
+                } else if body.mobj_shootable {
                     nofit = true;
                     if crunch && (leveltime & 3) == 0 {
                         crate::inter::damage_mobj(
@@ -2648,6 +2648,25 @@ pub fn change_sector(
     nofit
 }
 
+fn sync_boom_stomp_clobber(
+    level: &Level,
+    boom_move: bool,
+    gt_tmthing: &mut TargetRef,
+    gt_tmx: &mut Fixed,
+    gt_tmy: &mut Fixed,
+) {
+    if !boom_move {
+        return;
+    }
+    if let Some(idx) = level.tmthing {
+        if *gt_tmthing != TargetRef::Mobj(idx) && idx < level.things.len() {
+            *gt_tmthing = TargetRef::Mobj(idx);
+            *gt_tmx = level.things[idx].x;
+            *gt_tmy = level.things[idx].y;
+        }
+    }
+}
+
 /// Vanilla `P_TeleportMove` + `PIT_StompThing` (`doom_og/p_map.c:81-177`).
 ///
 /// Teleports `mover` (player or mobj) to `(x, y)`, telefragging any shootable
@@ -2677,6 +2696,25 @@ pub fn teleport_move(
     // player-owned `MT_PLAYER` mobj, so it takes the player path too.
     let is_player = matches!(mover, TargetRef::Player(_))
         || matches!(mover, TargetRef::Mobj(idx) if level.things[idx].is_voodoo_doll);
+    let telefrag = is_player || level.map == 30;
+
+    // Boom `P_TeleportMove` keeps the mover and destination in the globals
+    // `tmthing`/`tmx`/`tmy`. A dropped item spawned by `P_DamageMobj` ->
+    // `P_KillMobj` -> `P_SpawnMobj` -> `P_SetThingPosition` runs
+    // `P_CreateSecNodeList`, which overwrites those globals and leaves them
+    // pointing at the dropped item; Boom/cl9 does not restore them, so the
+    // remaining stomp checks in the same loop use the item's coordinates and
+    // radius. `boom_touch_set_mobj` mirrors the `tmthing` write.
+    let boom_move = level.compat.contains(CompatFlags::BOOM_MOVE);
+    let mut gt_tmthing = mover;
+    let mut gt_tmx = x;
+    let mut gt_tmy = y;
+    if boom_move {
+        level.tmthing = match mover {
+            TargetRef::Mobj(idx) => Some(idx),
+            TargetRef::Player(_) => None,
+        };
+    }
 
     let left = x - radius;
     let right = x + radius;
@@ -2704,18 +2742,19 @@ pub fn teleport_move(
     if !is_player && body.mobj_alive() {
         let blockdist = body.radius + radius;
         if Fixed((body.x.0 - x.0).abs()) < blockdist && Fixed((body.y.0 - y.0).abs()) < blockdist {
-            if level.map != 30 {
+            if !telefrag {
                 return false;
             }
             crate::inter::damage_mobj(
                 level,
                 body,
                 TargetRef::Player(body.player_index),
-                Some(mover),
-                Some(mover),
+                Some(gt_tmthing),
+                Some(gt_tmthing),
                 10000,
                 rng,
             );
+            sync_boom_stomp_clobber(level, boom_move, &mut gt_tmthing, &mut gt_tmx, &mut gt_tmy);
         }
     }
 
@@ -2725,26 +2764,37 @@ pub fn teleport_move(
             let mut cur = level.blocklinks[block_idx];
             while let Some(other_idx) = cur {
                 let next = level.block_next(other_idx);
+                let gt_radius = match gt_tmthing {
+                    TargetRef::Player(pi) => crate::player::pbody(level, body, pi).radius,
+                    TargetRef::Mobj(idx) => level.things[idx].radius,
+                };
                 if other_idx == crate::level::PLAYER_BLOCK_ID {
                     let ci = level.consoleplayer;
-                    if mover != TargetRef::Player(ci) {
+                    if gt_tmthing != TargetRef::Player(ci) {
                         let cb = *crate::player::pbody(level, body, ci);
                         if cb.mobj_alive() {
-                            let blockdist = cb.radius + radius;
-                            if Fixed((cb.x.0 - x.0).abs()) < blockdist
-                                && Fixed((cb.y.0 - y.0).abs()) < blockdist
+                            let blockdist = cb.radius + gt_radius;
+                            if Fixed((cb.x.0 - gt_tmx.0).abs()) < blockdist
+                                && Fixed((cb.y.0 - gt_tmy.0).abs()) < blockdist
                             {
-                                if !is_player && level.map != 30 {
+                                if !telefrag {
                                     return false;
                                 }
                                 crate::inter::damage_mobj(
                                     level,
                                     body,
                                     TargetRef::Player(ci),
-                                    Some(mover),
-                                    Some(mover),
+                                    Some(gt_tmthing),
+                                    Some(gt_tmthing),
                                     10000,
                                     rng,
+                                );
+                                sync_boom_stomp_clobber(
+                                    level,
+                                    boom_move,
+                                    &mut gt_tmthing,
+                                    &mut gt_tmx,
+                                    &mut gt_tmy,
                                 );
                             }
                         }
@@ -2752,9 +2802,13 @@ pub fn teleport_move(
                     cur = next;
                     continue;
                 }
-                if mover == TargetRef::Mobj(other_idx)
-                    || matches!(mover, TargetRef::Player(pi) if level.player_mobj.get(pi).copied().flatten() == Some(other_idx))
-                {
+                let self_thing = match gt_tmthing {
+                    TargetRef::Mobj(mi) => mi == other_idx,
+                    TargetRef::Player(pi) => {
+                        level.player_mobj.get(pi).copied().flatten() == Some(other_idx)
+                    }
+                };
+                if self_thing {
                     cur = next;
                     continue;
                 }
@@ -2763,21 +2817,28 @@ pub fn teleport_move(
                     (mo.flags, mo.radius, mo.x, mo.y)
                 };
                 if (other_flags & MF_SHOOTABLE) != 0 {
-                    let blockdist = other_radius + radius;
-                    if Fixed((other_x.0 - x.0).abs()) < blockdist
-                        && Fixed((other_y.0 - y.0).abs()) < blockdist
+                    let blockdist = other_radius + gt_radius;
+                    if Fixed((other_x.0 - gt_tmx.0).abs()) < blockdist
+                        && Fixed((other_y.0 - gt_tmy.0).abs()) < blockdist
                     {
-                        if !is_player && level.map != 30 {
+                        if !telefrag {
                             return false;
                         }
                         crate::inter::damage_mobj(
                             level,
                             body,
                             TargetRef::Mobj(other_idx),
-                            Some(mover),
-                            Some(mover),
+                            Some(gt_tmthing),
+                            Some(gt_tmthing),
                             10000,
                             rng,
+                        );
+                        sync_boom_stomp_clobber(
+                            level,
+                            boom_move,
+                            &mut gt_tmthing,
+                            &mut gt_tmx,
+                            &mut gt_tmy,
                         );
                     }
                 }

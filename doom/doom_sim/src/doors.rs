@@ -805,7 +805,11 @@ pub fn spawn_door_close_in_30(level: &mut Level, sec_idx: usize) {
         top_height: Fixed::ZERO,
         speed: VDOORSPEED,
         direction: 0,
-        top_wait: VDOORWAIT,
+        // `P_SpawnDoorCloseIn30` (`doom_og/p_doors.c:505-522`,
+        // `boom202/P_DOORS.C:610-628`) does not assign `topwait`, leaving it
+        // zero-initialized; after a blocked close it waits forever rather than
+        // re-closing after the normal door wait.
+        top_wait: 0,
         top_countdown: 30 * 35,
         active: true,
         line: None,
@@ -1632,5 +1636,63 @@ pub fn use_lines(body: &mut PlayerBody, level: &mut Level, rng: &mut crate::rng:
             rng,
         );
         return;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::boom::{BoomOptions, BoomState};
+    use crate::compat::BOOM_LEVEL_BASE;
+    use crate::game_tables::GameTables;
+    use crate::player::NetGameConfig;
+    use crate::rng::DoomRng;
+    use doom_wad::map::{MapLumps, MapSector, MapSubsector};
+
+    #[test]
+    fn door_close_in_30_keeps_zero_top_wait() {
+        let mut raw = Vec::new();
+        for value in [2i16, -3, 2, 1, 6, -1, 0, 5, -1] {
+            raw.extend_from_slice(&value.to_le_bytes());
+        }
+        let lumps = MapLumps {
+            things: vec![],
+            linedefs: vec![],
+            sidedefs: vec![],
+            vertexes: vec![],
+            blockmap_vertexes: vec![],
+            segs: vec![],
+            subsectors: vec![MapSubsector { num_segs: 0, first_seg: 0 }],
+            nodes: vec![],
+            sectors: vec![MapSector {
+                floor_height: 0,
+                ceiling_height: 128,
+                floor_pic: [0; 8],
+                ceiling_pic: [0; 8],
+                light_level: 160,
+                special: 0,
+                tag: 0,
+            }],
+            reject: vec![],
+            blockmap: raw,
+        };
+        let mut rng = DoomRng::new();
+        let mut level = Level::from_map_lumps_with_netgame_tables_boom(
+            &lumps,
+            1,
+            false,
+            NetGameConfig::default(),
+            BOOM_LEVEL_BASE,
+            GameTables::vanilla(),
+            BoomState::new(BoomOptions::default()),
+            &mut rng,
+        )
+        .expect("minimal boom level");
+        spawn_door_close_in_30(&mut level, 0);
+        assert_eq!(level.doors.len(), 1);
+        let door = level.doors[0];
+        assert_eq!(door.direction, 0);
+        assert_eq!(door.top_wait, 0);
+        assert_eq!(door.top_countdown, 30 * 35);
     }
 }

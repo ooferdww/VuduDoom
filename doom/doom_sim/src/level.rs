@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
-use doom_wad::map::{normalize_name8, MapLumps, ML_TWOSIDED, NF_SUBSECTOR};
+use doom_wad::map::{
+    normalize_name8, MapLinedef, MapLumps, ML_TWOSIDED, NF_SUBSECTOR, NO_INDEX,
+};
 use doom_wad::stack::WadStack;
 
 use crate::boom::{BoomState, BoomTouching, FrictionThinker, PrClass};
@@ -66,6 +68,9 @@ pub struct Sector {
     /// Actual ceiling flat name (Vanilla `sector_t.ceilingpic` identity).
     pub ceiling_pic: [u8; 8],
     pub ceiling_is_sky: bool,
+    /// Sky-transfer line index assigned by specials 271/272; its front
+    /// sidedef supplies the sky texture and offsets.
+    pub sky_line: Option<usize>,
     /// Boom `heightsec` (`P_SPEC.C` line special 242): fake floor/ceiling sector.
     pub heightsec: Option<usize>,
     /// Boom smooth-scrolling flat offsets (`R_DEFS.H:119-120`).
@@ -148,8 +153,8 @@ pub struct LineDef {
     pub back_top_tex: [u8; 8],
     pub back_mid_tex: [u8; 8],
     pub back_bot_tex: [u8; 8],
-    /// Vanilla `linedef_t.sidenum[2]` (`-1` = absent side).
-    pub sidenum: [i16; 2],
+    /// Unsigned 16-bit side indices (`NO_INDEX` = absent side).
+    pub sidenum: [u16; 2],
     /// Boom translucent 2s normal filter (`P_LoadLineDefs2` special 260):
     /// -1 = opaque, 0 = main TRANMAP, >0 = custom translucency lump + 1.
     pub tranlump: i32,
@@ -177,7 +182,8 @@ pub struct Node {
     pub dx: Fixed,
     pub dy: Fixed,
     pub bbox: [[Fixed; 4]; 2],
-    pub children: [u16; 2],
+    /// 32-bit BSP child indices (`NF_SUBSECTOR` marks a subsector leaf).
+    pub children: [i32; 2],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,30 +208,369 @@ pub struct Blockmap {
     pub orgy: Fixed,
     pub width: i32,
     pub height: i32,
-    lump: Vec<i16>,
+    /// Expanded 32-bit blockmap entries. Offsets are absolute indices into
+    /// this table (including the 4-entry header), matching the Vanilla
+    /// in-memory representation after widening.
+    lump: Vec<i32>,
 }
 
 impl Blockmap {
+    /// Expand a 16-bit-on-disk BLOCKMAP into the 32-bit internal table.
+    /// Returns `None` when the raw lump is absent/too short or reaches the
+    /// classic 16-bit entry limit and must be rebuilt from linedefs.
     pub fn parse(raw: &[u8]) -> Option<Self> {
-        if raw.len() < 8 {
+        if raw.len() < 8 || raw.len() / 2 >= 0x10000 {
             return None;
         }
-        let lump: Vec<i16> = raw
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        let orgx = Fixed::from_int(lump[0] as i32);
-        let orgy = Fixed::from_int(lump[1] as i32);
-        let width = lump[2] as i32;
-        let height = lump[3] as i32;
-        if width < 0 || height < 0 {
+        let count = raw.len() / 2;
+        let read = |i: usize| -> i16 {
+            let o = i * 2;
+            i16::from_le_bytes([raw[o], raw[o + 1]])
+        };
+        let org_x = read(0) as i32;
+        let org_y = read(1) as i32;
+        let width = (read(2) as u16) as i32;
+        let height = (read(3) as u16) as i32;
+        // Reject malformed headers before `blocklinks` allocates `width *
+        // height`: the offset grid has to fit inside the lump.
+        if width == 0 || height == 0 {
             return None;
         }
-        Some(Self { orgx, orgy, width, height, lump })
+        let grid = (width as usize).checked_mul(height as usize)?;
+        if 4usize.checked_add(grid)? > count {
+            return None;
+        }
+        let mut lump = Vec::with_capacity(count);
+        lump.push(org_x);
+        lump.push(org_y);
+        lump.push(width);
+        lump.push(height);
+        for i in 4..count {
+            let t = read(i);
+            lump.push(if t == -1 { -1 } else { (t as u16) as i32 });
+        }
+        Some(Self {
+            orgx: Fixed::from_int(org_x),
+            orgy: Fixed::from_int(org_y),
+            width,
+            height,
+            lump,
+        })
+    }
+
+    /// Build the dynamic 32-bit blockmap from runtime linedefs
+    /// (`P_CreateBlockMap`). Uses the supplied vertexes for both the bounds
+    /// scan and linedef endpoints, with 128-unit cells and exact corner/cell
+    /// inclusion and list ordering.
+    pub fn build(vertexes: &[Vertex], lines: &[LineDef]) -> Self {
+        Self::build_from_endpoints(vertexes, lines.iter().map(|ld| (ld.v1, ld.v2)))
+    }
+
+    /// Build the dynamic 32-bit blockmap from the original (pre-node-format)
+    /// vertexes and map linedefs. Extended nodes may replace/append vertexes
+    /// after blockmap construction, so endpoint lookups must use the original
+    /// vertex array and linedef vertex indices.
+    pub fn build_from_linedefs(vertexes: &[Vertex], linedefs: &[MapLinedef]) -> Self {
+        Self::build_from_endpoints(
+            vertexes,
+            linedefs.iter().map(|ld| {
+                let missing = Vertex {
+                    x: Fixed::ZERO,
+                    y: Fixed::ZERO,
+                };
+                (
+                    vertexes.get(ld.v1 as usize).copied().unwrap_or(missing),
+                    vertexes.get(ld.v2 as usize).copied().unwrap_or(missing),
+                )
+            }),
+        )
+    }
+
+    fn build_from_endpoints<I>(vertexes: &[Vertex], lines: I) -> Self
+    where
+        I: IntoIterator<Item = (Vertex, Vertex)>,
+    {
+        const BLKSHIFT: i32 = 7;
+        const BLKMASK: i32 = (1 << BLKSHIFT) - 1;
+        const BLKMARGIN: i32 = 0;
+
+        if vertexes.is_empty() {
+            return Self {
+                orgx: Fixed::ZERO,
+                orgy: Fixed::ZERO,
+                width: 1,
+                height: 1,
+                lump: vec![0, 0, 1, 1, 5, 0, -1],
+            };
+        }
+
+        let mut map_minx = vertexes[0].x.0;
+        let mut map_miny = vertexes[0].y.0;
+        let mut map_maxx = vertexes[0].x.0;
+        let mut map_maxy = vertexes[0].y.0;
+        for v in vertexes {
+            let tx = v.x.0;
+            let ty = v.y.0;
+            if tx < map_minx {
+                map_minx = tx;
+            } else if tx > map_maxx {
+                map_maxx = tx;
+            }
+            if ty < map_miny {
+                map_miny = ty;
+            } else if ty > map_maxy {
+                map_maxy = ty;
+            }
+        }
+        map_minx >>= FRACBITS;
+        map_maxx >>= FRACBITS;
+        map_miny >>= FRACBITS;
+        map_maxy >>= FRACBITS;
+
+        let xorg = map_minx - BLKMARGIN;
+        let yorg = map_miny - BLKMARGIN;
+        let ncols = (map_maxx + BLKMARGIN - xorg + 1 + BLKMASK) >> BLKSHIFT;
+        let nrows = (map_maxy + BLKMARGIN - yorg + 1 + BLKMASK) >> BLKSHIFT;
+        let ncols_s = ncols.max(1);
+        let nrows_s = nrows.max(1);
+        let nblocks = (ncols_s as usize).saturating_mul(nrows_s as usize);
+
+        let mut lists: Vec<Vec<i32>> = vec![Vec::new(); nblocks];
+        let mut done = vec![0u32; nblocks];
+
+        let add_block_line = |lists: &mut [Vec<i32>],
+                                  done: &mut [u32],
+                                  generation: u32,
+                                  blockno: i32,
+                                  lineno: i32| {
+            if blockno < 0 {
+                return;
+            }
+            let bi = blockno as usize;
+            if bi >= lists.len() || done[bi] == generation {
+                return;
+            }
+            done[bi] = generation;
+            lists[bi].push(lineno);
+        };
+
+        for (line_idx, (v1, v2)) in lines.into_iter().enumerate() {
+            let x1 = v1.x.0 >> FRACBITS;
+            let y1 = v1.y.0 >> FRACBITS;
+            let x2 = v2.x.0 >> FRACBITS;
+            let y2 = v2.y.0 >> FRACBITS;
+            let dx = x2.wrapping_sub(x1);
+            let dy = y2.wrapping_sub(y1);
+            let vert = dx == 0;
+            let horiz = dy == 0;
+            let spos = (dx ^ dy) > 0;
+            let sneg = (dx ^ dy) < 0;
+            let minx = if x1 > x2 { x2 } else { x1 };
+            let maxx = if x1 > x2 { x1 } else { x2 };
+            let miny = if y1 > y2 { y2 } else { y1 };
+            let maxy = if y1 > y2 { y1 } else { y2 };
+            let generation = (line_idx as u32).wrapping_add(1);
+            if generation == 0 {
+                done.fill(0);
+            }
+            let lineno = line_idx as i32;
+
+            let bx = (x1 - xorg) >> BLKSHIFT;
+            let by = (y1 - yorg) >> BLKSHIFT;
+            add_block_line(
+                &mut lists,
+                &mut done,
+                generation,
+                by.wrapping_mul(ncols_s).wrapping_add(bx),
+                lineno,
+            );
+            let bx = (x2 - xorg) >> BLKSHIFT;
+            let by = (y2 - yorg) >> BLKSHIFT;
+            add_block_line(
+                &mut lists,
+                &mut done,
+                generation,
+                by.wrapping_mul(ncols_s).wrapping_add(bx),
+                lineno,
+            );
+
+            if !vert {
+                for j in 0..ncols_s {
+                    let x = xorg.wrapping_add(j << BLKSHIFT);
+                    let y = dy
+                        .wrapping_mul(x.wrapping_sub(x1))
+                        .wrapping_div(dx)
+                        .wrapping_add(y1);
+                    let yb = (y - yorg) >> BLKSHIFT;
+                    let yp = (y - yorg) & BLKMASK;
+                    if yb < 0 || yb > nrows_s - 1 {
+                        continue;
+                    }
+                    if x < minx || x > maxx {
+                        continue;
+                    }
+                    add_block_line(
+                        &mut lists,
+                        &mut done,
+                        generation,
+                        ncols_s.wrapping_mul(yb).wrapping_add(j),
+                        lineno,
+                    );
+                    if yp == 0 {
+                        if sneg {
+                            if yb > 0 && miny < y {
+                                add_block_line(
+                                    &mut lists,
+                                    &mut done,
+                                    generation,
+                                    ncols_s.wrapping_mul(yb - 1).wrapping_add(j),
+                                    lineno,
+                                );
+                            }
+                            if j > 0 && minx < x {
+                                add_block_line(
+                                    &mut lists,
+                                    &mut done,
+                                    generation,
+                                    ncols_s.wrapping_mul(yb).wrapping_add(j - 1),
+                                    lineno,
+                                );
+                            }
+                        } else if spos {
+                            if yb > 0 && j > 0 && minx < x {
+                                add_block_line(
+                                    &mut lists,
+                                    &mut done,
+                                    generation,
+                                    ncols_s.wrapping_mul(yb - 1).wrapping_add(j - 1),
+                                    lineno,
+                                );
+                            }
+                        } else if horiz && j > 0 && minx < x {
+                            add_block_line(
+                                &mut lists,
+                                &mut done,
+                                generation,
+                                ncols_s.wrapping_mul(yb).wrapping_add(j - 1),
+                                lineno,
+                            );
+                        }
+                    } else if j > 0 && minx < x {
+                        add_block_line(
+                            &mut lists,
+                            &mut done,
+                            generation,
+                            ncols_s.wrapping_mul(yb).wrapping_add(j - 1),
+                            lineno,
+                        );
+                    }
+                }
+            }
+
+            if !horiz {
+                for j in 0..nrows_s {
+                    let y = yorg.wrapping_add(j << BLKSHIFT);
+                    let x = dx
+                        .wrapping_mul(y.wrapping_sub(y1))
+                        .wrapping_div(dy)
+                        .wrapping_add(x1);
+                    let xb = (x - xorg) >> BLKSHIFT;
+                    let xp = (x - xorg) & BLKMASK;
+                    if xb < 0 || xb > ncols_s - 1 {
+                        continue;
+                    }
+                    if y < miny || y > maxy {
+                        continue;
+                    }
+                    add_block_line(
+                        &mut lists,
+                        &mut done,
+                        generation,
+                        ncols_s.wrapping_mul(j).wrapping_add(xb),
+                        lineno,
+                    );
+                    if xp == 0 {
+                        if sneg {
+                            if j > 0 && miny < y {
+                                add_block_line(
+                                    &mut lists,
+                                    &mut done,
+                                    generation,
+                                    ncols_s.wrapping_mul(j - 1).wrapping_add(xb),
+                                    lineno,
+                                );
+                            }
+                            if xb > 0 && minx < x {
+                                add_block_line(
+                                    &mut lists,
+                                    &mut done,
+                                    generation,
+                                    ncols_s.wrapping_mul(j).wrapping_add(xb - 1),
+                                    lineno,
+                                );
+                            }
+                        } else if vert && j > 0 && miny < y {
+                            add_block_line(
+                                &mut lists,
+                                &mut done,
+                                generation,
+                                ncols_s.wrapping_mul(j - 1).wrapping_add(xb),
+                                lineno,
+                            );
+                        } else if spos && xb > 0 && j > 0 && miny < y {
+                            add_block_line(
+                                &mut lists,
+                                &mut done,
+                                generation,
+                                ncols_s.wrapping_mul(j - 1).wrapping_add(xb - 1),
+                                lineno,
+                            );
+                        }
+                    } else if j > 0 && miny < y {
+                        add_block_line(
+                            &mut lists,
+                            &mut done,
+                            generation,
+                            ncols_s.wrapping_mul(j - 1).wrapping_add(xb),
+                            lineno,
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut linetotal = 0usize;
+        for list in &lists {
+            linetotal += list.len() + 2;
+        }
+        let mut lump = vec![0i32; 4 + nblocks + linetotal];
+        lump[0] = xorg.wrapping_shl(FRACBITS as u32);
+        lump[1] = yorg.wrapping_shl(FRACBITS as u32);
+        lump[2] = ncols_s;
+        lump[3] = nrows_s;
+        let mut offs = 4 + nblocks;
+        for i in 0..nblocks {
+            lump[4 + i] = offs as i32;
+            lump[offs] = 0;
+            offs += 1;
+            for &line in lists[i].iter().rev() {
+                lump[offs] = line;
+                offs += 1;
+            }
+            lump[offs] = -1;
+            offs += 1;
+        }
+        Self {
+            orgx: Fixed(xorg.wrapping_shl(FRACBITS as u32)),
+            orgy: Fixed(yorg.wrapping_shl(FRACBITS as u32)),
+            width: ncols_s,
+            height: nrows_s,
+            lump,
+        }
     }
 
     /// Return the slice of linedef indices in block `(bx, by)`, up to the `-1` terminator.
-    pub fn block_lines(&self, bx: i32, by: i32) -> &[i16] {
+    pub fn block_lines(&self, bx: i32, by: i32) -> &[i32] {
         if bx < 0 || by < 0 || bx >= self.width || by >= self.height {
             return &[];
         }
@@ -233,7 +578,10 @@ impl Blockmap {
         let Some(&offset_raw) = self.lump.get(grid_idx) else {
             return &[];
         };
-        let offset = (offset_raw as u16) as usize;
+        if offset_raw < 0 {
+            return &[];
+        }
+        let offset = offset_raw as usize;
         let Some(tail) = self.lump.get(offset..) else {
             return &[];
         };
@@ -334,6 +682,8 @@ pub struct Level {
     pub overrun_spechit_emulate: bool,
     /// DSDA/PrBoom+ demo-footer `overrun_intercept_emulate` switch.
     pub overrun_intercept_emulate: bool,
+    /// DSDA/PrBoom+ demo-footer `overrun_missedbackside_emulate` switch.
+    pub overrun_missedbackside_emulate: bool,
     pub texture_heights: HashMap<[u8; 8], Fixed>,
     pub texture0_height: Fixed,
     /// cl9 `P_InitSwitchList` table loaded from the `SWITCHES` lump (or Boom's
@@ -348,6 +698,7 @@ pub struct Level {
     pub brain_targets: Vec<usize>,
     pub brain_target_on: usize,
     pub brain_easy: bool,
+    pub umap_info: crate::umapinfo::MapInfo,
     pub skill: u8,
     pub fastparm: bool,
     pub respawnmonsters: bool,
@@ -440,9 +791,11 @@ impl Level {
             // dynamic spechit/intercept lists.
             self.overrun_spechit_emulate = false;
             self.overrun_intercept_emulate = false;
+            self.overrun_missedbackside_emulate = false;
         } else {
             self.overrun_spechit_emulate = cfg.spechit_emulate;
             self.overrun_intercept_emulate = cfg.intercept_emulate;
+            self.overrun_missedbackside_emulate = cfg.missedbackside_emulate;
         }
     }
 
@@ -513,7 +866,7 @@ impl Level {
         for line in &self.lines {
             if line.special != 0 {
                 let front = line.sidenum[0];
-                if front >= 0 {
+                if front != NO_INDEX {
                     if let Some(side) = self.sides.get_mut(front as usize) {
                         side.special = line.special as i32;
                     }
@@ -583,7 +936,7 @@ impl Level {
         for line_idx in 0..self.lines.len() {
             let front = self.lines[line_idx].sidenum[0];
             let back = self.lines[line_idx].sidenum[1];
-            let front_tex = if front >= 0 {
+            let front_tex = if front != NO_INDEX {
                 self.sides
                     .get(front as usize)
                     .map(|s| (s.top_tex, s.mid_tex, s.bottom_tex))
@@ -591,7 +944,7 @@ impl Level {
             } else {
                 ([0; 8], [0; 8], [0; 8])
             };
-            let back_tex = if back >= 0 {
+            let back_tex = if back != NO_INDEX {
                 self.sides
                     .get(back as usize)
                     .map(|s| (s.top_tex, s.mid_tex, s.bottom_tex))
@@ -615,7 +968,7 @@ impl Level {
                 continue;
             }
             let front = self.lines[line_idx].sidenum[0];
-            let lump = if front >= 0 {
+            let lump = if front != NO_INDEX {
                 self.sides
                     .get(front as usize)
                     .map(|s| s.special)
@@ -728,14 +1081,12 @@ impl Level {
         boom: BoomState,
         rng: &mut DoomRng,
     ) -> Option<Self> {
-        let blockmap = Blockmap::parse(&lumps.blockmap)?;
-
         let vertexes: Vec<Vertex> = lumps
             .vertexes
             .iter()
             .map(|v| Vertex {
-                x: Fixed::from_int(v.x as i32),
-                y: Fixed::from_int(v.y as i32),
+                x: Fixed(v.x),
+                y: Fixed(v.y),
             })
             .collect();
 
@@ -755,6 +1106,7 @@ impl Level {
                 floor_pic: s.floor_pic,
                 ceiling_pic: s.ceiling_pic,
                 ceiling_is_sky: is_sky_flat(&s.ceiling_pic),
+                sky_line: None,
                 heightsec: None,
                 floor_xoffs: Fixed::ZERO,
                 floor_yoffs: Fixed::ZERO,
@@ -779,7 +1131,7 @@ impl Level {
             .sidedefs
             .iter()
             .map(|s| {
-                let sector = (s.sector.max(0) as usize).min(sectors.len().saturating_sub(1));
+                let sector = (s.sector as usize).min(sectors.len().saturating_sub(1));
                 SideDef {
                     texture_offset: Fixed::from_int(s.texture_offset as i32),
                     row_offset: Fixed::from_int(s.row_offset as i32),
@@ -825,30 +1177,32 @@ impl Level {
                 bbox[BOXTOP] = v1.y;
             }
 
-            let front_sector = if mld.sidenum[0] >= 0 {
-                sides.get(mld.sidenum[0] as usize).map(|s| s.sector)
+            let front_side = mld.sidenum[0];
+            let back_side = mld.sidenum[1];
+            let front_sector = if front_side != NO_INDEX {
+                sides.get(front_side as usize).map(|s| s.sector)
             } else {
                 None
             };
-            let back_sector = if mld.sidenum[1] >= 0 {
-                sides.get(mld.sidenum[1] as usize).map(|s| s.sector)
+            let back_sector = if back_side != NO_INDEX {
+                sides.get(back_side as usize).map(|s| s.sector)
             } else {
                 None
             };
 
-            let (front_top_tex, front_mid_tex, front_bot_tex) = if mld.sidenum[0] >= 0 {
+            let (front_top_tex, front_mid_tex, front_bot_tex) = if front_side != NO_INDEX {
                 lumps
                     .sidedefs
-                    .get(mld.sidenum[0] as usize)
+                    .get(front_side as usize)
                     .map(|sd| (sd.top_texture, sd.mid_texture, sd.bottom_texture))
                     .unwrap_or(([0; 8], [0; 8], [0; 8]))
             } else {
                 ([0; 8], [0; 8], [0; 8])
             };
-            let (back_top_tex, back_mid_tex, back_bot_tex) = if mld.sidenum[1] >= 0 {
+            let (back_top_tex, back_mid_tex, back_bot_tex) = if back_side != NO_INDEX {
                 lumps
                     .sidedefs
-                    .get(mld.sidenum[1] as usize)
+                    .get(back_side as usize)
                     .map(|sd| (sd.top_texture, sd.mid_texture, sd.bottom_texture))
                     .unwrap_or(([0; 8], [0; 8], [0; 8]))
             } else {
@@ -879,6 +1233,21 @@ impl Level {
             });
         }
 
+        let blockmap = match Blockmap::parse(&lumps.blockmap) {
+            Some(b) => b,
+            None => {
+                let blockmap_vertexes: Vec<Vertex> = lumps
+                    .blockmap_vertexes
+                    .iter()
+                    .map(|v| Vertex {
+                        x: Fixed(v.x),
+                        y: Fixed(v.y),
+                    })
+                    .collect();
+                Blockmap::build_from_linedefs(&blockmap_vertexes, &lumps.linedefs)
+            }
+        };
+
         let nodes: Vec<Node> = lumps
             .nodes
             .iter()
@@ -886,14 +1255,14 @@ impl Level {
                 let mut bbox = [[Fixed::ZERO; 4]; 2];
                 for j in 0..2 {
                     for k in 0..4 {
-                        bbox[j][k] = Fixed::from_int(n.bbox[j][k] as i32);
+                        bbox[j][k] = Fixed(n.bbox[j][k]);
                     }
                 }
                 Node {
-                    x: Fixed::from_int(n.x as i32),
-                    y: Fixed::from_int(n.y as i32),
-                    dx: Fixed::from_int(n.dx as i32),
-                    dy: Fixed::from_int(n.dy as i32),
+                    x: Fixed(n.x),
+                    y: Fixed(n.y),
+                    dx: Fixed(n.dx),
+                    dy: Fixed(n.dy),
                     bbox,
                     children: n.children,
                 }
@@ -905,20 +1274,19 @@ impl Level {
             .segs
             .iter()
             .map(|seg| {
-                let linedef = (seg.linedef.max(0) as usize).min(lines.len().saturating_sub(1));
+                let linedef = (seg.linedef as usize).min(lines.len().saturating_sub(1));
                 let side = if seg.side == 0 { 0usize } else { 1usize };
                 let (front_sector, back_sector) = if let Some(mld) = lumps.linedefs.get(linedef) {
-                    let front = mld
-                        .sidenum
-                        .get(side)
-                        .and_then(|&s| if s >= 0 { sides.get(s as usize) } else { None })
-                        .map(|sd| sd.sector)
-                        .unwrap_or(0);
-                    let back = if (mld.flags & ML_TWOSIDED) != 0 {
-                        mld.sidenum
-                            .get(side ^ 1)
-                            .and_then(|&s| if s >= 0 { sides.get(s as usize) } else { None })
-                            .map(|sd| sd.sector)
+                    let front_side = mld.sidenum.get(side).copied().unwrap_or(NO_INDEX);
+                    let front = if front_side != NO_INDEX {
+                        sides.get(front_side as usize).map(|sd| sd.sector)
+                    } else {
+                        None
+                    }
+                    .unwrap_or(0);
+                    let back_side = mld.sidenum.get(side ^ 1).copied().unwrap_or(NO_INDEX);
+                    let back = if (mld.flags & ML_TWOSIDED) != 0 && back_side != NO_INDEX {
+                        sides.get(back_side as usize).map(|sd| sd.sector)
                     } else {
                         None
                     };
@@ -937,18 +1305,31 @@ impl Level {
         // Link each subsector to its sector via its first seg (`P_GroupLines`).
         let mut subsectors = Vec::with_capacity(lumps.subsectors.len());
         for ss in &lumps.subsectors {
-            let first_seg = ss.first_seg.max(0) as usize;
-            let num_segs = ss.num_segs.max(0) as usize;
-            let sector = lumps
-                .segs
-                .get(first_seg)
-                .and_then(|seg| {
-                    let ld = lumps.linedefs.get(seg.linedef as usize)?;
-                    let side_idx = ld.sidenum.get(seg.side as usize).copied()?;
-                    sides.get(side_idx as usize).map(|s| s.sector)
-                })
-                .unwrap_or(0);
-            subsectors.push(Subsector { sector, num_segs, first_seg });
+            let first_seg = ss.first_seg as usize;
+            let num_segs = ss.num_segs as usize;
+            let mut sector = None;
+            let seg_end = first_seg.saturating_add(num_segs).min(lumps.segs.len());
+            for seg in lumps.segs.get(first_seg..seg_end).unwrap_or(&[]) {
+                let Some(ld) = lumps.linedefs.get(seg.linedef as usize) else {
+                    continue;
+                };
+                let side = if seg.side == 0 { 0usize } else { 1usize };
+                let Some(&side_idx) = ld.sidenum.get(side) else {
+                    continue;
+                };
+                if side_idx == NO_INDEX {
+                    continue;
+                }
+                if let Some(sec) = sides.get(side_idx as usize).map(|s| s.sector) {
+                    sector = Some(sec);
+                    break;
+                }
+            }
+            subsectors.push(Subsector {
+                sector: sector.unwrap_or(0),
+                num_segs,
+                first_seg,
+            });
         }
 
         // Populate per-sector linedef lists and blockboxes (`P_GroupLines`).
@@ -1064,6 +1445,7 @@ impl Level {
             spechit_reset: false,
             overrun_spechit_emulate: true,
             overrun_intercept_emulate: true,
+            overrun_missedbackside_emulate: false,
             texture_heights: HashMap::new(),
             texture0_height: Fixed::from_int(64),
             boom_switch_pairs: None,
@@ -1075,6 +1457,7 @@ impl Level {
             brain_targets: Vec::new(),
             brain_target_on: 0,
             brain_easy: false,
+            umap_info: crate::umapinfo::MapInfo::default(),
             skill,
             fastparm: false,
             respawnmonsters: skill == 4,
@@ -1265,6 +1648,20 @@ impl Level {
             // Skill filter
             if (mt.options & skill_bit) == 0 {
                 continue;
+            }
+
+            // ZDoom ambient-sound and music-source map things. Ambient sources
+            // skip the `P_SpawnMobj` `lastlook` draw; music sources still make
+            // it. Both spawn inert markers with no simulation state, so only
+            // the `lastlook` draw needs to be preserved.
+            if level.compat.contains(CompatFlags::DSDA) {
+                if (14001..=14064).contains(&mt.thing_type) || mt.thing_type == 14065 {
+                    continue;
+                }
+                if (14100..=14164).contains(&mt.thing_type) {
+                    let _ = level.p_random(rng, PrClass::PrLastlook);
+                    continue;
+                }
             }
 
             let x = Fixed::from_int(mt.x as i32);
@@ -1556,8 +1953,9 @@ impl Level {
         }
         // Vanilla clears the player mobj's flags only when that mobj is
         // killed (`p_inter.c:675-717`); voodoo-doll death leaves the main
-        // `player->mo` shootable/solid.
-        if body.mobj_health <= 0 {
+        // `player->mo` shootable/solid, and a later health pickup does not
+        // restore the flags of a dead main mobj.
+        if !body.mobj_shootable {
             mo.flags &= !(crate::things::MF_SHOOTABLE
                 | crate::things::MF_FLOAT
                 | crate::things::MF_SKULLFLY
@@ -1696,13 +2094,16 @@ impl Level {
         if self.nodes.is_empty() {
             return 0;
         }
-        let mut nodenum = (self.nodes.len() - 1) as u16;
+        let mut nodenum = (self.nodes.len() - 1) as i32;
         while (nodenum & NF_SUBSECTOR) == 0 {
             let Some(node) = self.nodes.get(nodenum as usize) else {
                 return 0;
             };
             let side = point_on_node_side(x, y, node);
             nodenum = node.children[side];
+        }
+        if nodenum == -1 {
+            return 0;
         }
         let ss_idx = (nodenum & !NF_SUBSECTOR) as usize;
         ss_idx.min(self.subsectors.len().saturating_sub(1))
@@ -1753,7 +2154,7 @@ impl Level {
     #[inline]
     fn line_two_sided_for_search(&self, ld: &LineDef) -> bool {
         if self.boom_surrounding_heights() {
-            ld.sidenum[1] >= 0
+            ld.sidenum[1] != NO_INDEX
         } else {
             (ld.flags & ML_TWOSIDED) != 0
         }
@@ -2086,7 +2487,10 @@ impl Level {
         let Some(&offset_raw) = self.blockmap.lump.get(grid_idx) else {
             return true;
         };
-        let mut pos = (offset_raw as u16) as usize;
+        if offset_raw < 0 {
+            return true;
+        }
+        let mut pos = offset_raw as usize;
         // Boom `P_BlockLinesIterator` (`P_MAPUTL.C:385-390`): cl9 has
         // `demo_compatibility == false`, so skip the list's starting 0
         // delimiter instead of treating it as linedef 0. Vanilla keeps the
@@ -2100,7 +2504,10 @@ impl Level {
             if raw_line_idx == -1 {
                 break;
             }
-            let line_idx = (raw_line_idx as u16) as usize;
+            if raw_line_idx < 0 {
+                continue;
+            }
+            let line_idx = raw_line_idx as usize;
             let Some(ld) = self.lines.get_mut(line_idx) else {
                 continue;
             };
@@ -2342,6 +2749,9 @@ impl Level {
         p.health = 100;
         // `P_SpawnPlayer` (`p_mobj.c:673`): `mobj->health = p->health`.
         p.mobj_health = p.health;
+        // A fresh `P_SpawnMobj` player mobj gets `mobjinfo[MT_PLAYER].flags`,
+        // including MF_SHOOTABLE/MF_SOLID.
+        p.mobj_shootable = true;
         // `P_SpawnMobj` initializes a fresh mobj's friction/movefactor.
         p.friction = crate::boom::ORIG_FRICTION;
         p.movefactor = crate::boom::ORIG_FRICTION_FACTOR;
@@ -2426,7 +2836,7 @@ impl Level {
         let st = self.tables.states[old_body.state as usize];
         let ss_idx = self.point_in_subsector(old_body.x, old_body.y);
         let mut flags = info.flags;
-        if old_body.mobj_health <= 0 {
+        if !old_body.mobj_shootable {
             // Vanilla `P_KillMobj` (`doom_og/p_inter.c:675-681,705`).
             flags &= !(MF_SHOOTABLE | MF_FLOAT | MF_SKULLFLY | MF_NOGRAVITY | MF_SOLID);
             flags |= MF_CORPSE | MF_DROPOFF;
@@ -2909,5 +3319,135 @@ impl Level {
         } else {
             crate::sound::SoundOrigin::Global
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_blockmap_offsets_and_rejects_malformed_headers() {
+        assert!(Blockmap::parse(&[0u8; 7]).is_none());
+        assert!(Blockmap::parse(&[0u8; 8]).is_none());
+        let mut bad_grid = vec![0u8; 8];
+        bad_grid[4..6].copy_from_slice(&3i16.to_le_bytes());
+        bad_grid[6..8].copy_from_slice(&3i16.to_le_bytes());
+        assert!(Blockmap::parse(&bad_grid).is_none());
+        assert!(Blockmap::parse(&vec![0u8; 0x10000 * 2]).is_none());
+
+        let mut raw = Vec::new();
+        for value in [2i16, -3, 2, 1, 6, -1, 0, 5, -1] {
+            raw.extend_from_slice(&value.to_le_bytes());
+        }
+        let bm = Blockmap::parse(&raw).expect("valid blockmap");
+        assert_eq!(bm.orgx, Fixed::from_int(2));
+        assert_eq!(bm.orgy, Fixed::from_int(-3));
+        assert_eq!(bm.width, 2);
+        assert_eq!(bm.height, 1);
+        assert_eq!(bm.block_lines(0, 0).to_vec(), vec![0, 5]);
+        assert!(bm.block_lines(1, 0).is_empty());
+
+        let mut unsigned = Vec::new();
+        for value in [0i16, 0, 1, 1, i16::MIN] {
+            unsigned.extend_from_slice(&value.to_le_bytes());
+        }
+        let bm = Blockmap::parse(&unsigned).expect("unsigned offset blockmap");
+        assert_eq!(bm.lump[4], 32768);
+    }
+
+    #[test]
+    fn music_and_ambient_mapthings_preserve_setup_rng() {
+        use crate::boom::BoomOptions;
+        use crate::compat::BOOM_LEVEL_BASE;
+        use crate::player::NetGameConfig;
+        use doom_wad::map::{MapSector, MapSubsector, MapThing};
+
+        let mut raw = Vec::new();
+        for value in [2i16, -3, 2, 1, 6, -1, 0, 5, -1] {
+            raw.extend_from_slice(&value.to_le_bytes());
+        }
+        let make_lumps = || MapLumps {
+            things: vec![
+                MapThing { x: 3, y: -3, angle: 0, thing_type: 14101, options: 7 },
+                MapThing { x: 3, y: -3, angle: 0, thing_type: 14001, options: 7 },
+                MapThing { x: 3, y: -3, angle: 0, thing_type: 14164, options: 7 },
+            ],
+            linedefs: vec![],
+            sidedefs: vec![],
+            vertexes: vec![],
+            blockmap_vertexes: vec![],
+            segs: vec![],
+            subsectors: vec![MapSubsector { num_segs: 0, first_seg: 0 }],
+            nodes: vec![],
+            sectors: vec![MapSector {
+                floor_height: 0,
+                ceiling_height: 128,
+                floor_pic: [0; 8],
+                ceiling_pic: [0; 8],
+                light_level: 160,
+                special: 0,
+                tag: 0,
+            }],
+            reject: vec![],
+            blockmap: raw.clone(),
+        };
+
+        let mut rng = DoomRng::new();
+        let level = Level::from_map_lumps_with_netgame_tables_boom(
+            &make_lumps(),
+            3,
+            false,
+            NetGameConfig::default(),
+            BOOM_LEVEL_BASE.union(CompatFlags::DSDA),
+            GameTables::vanilla(),
+            BoomState::new(BoomOptions::default()),
+            &mut rng,
+        )
+        .expect("dsda boom level");
+        assert_eq!(level.boom.rng.rnd_index(), 2);
+        assert!(level.things.is_empty());
+
+        let mut rng = DoomRng::new();
+        let level = Level::from_map_lumps_with_netgame_tables_boom(
+            &make_lumps(),
+            3,
+            false,
+            NetGameConfig::default(),
+            BOOM_LEVEL_BASE,
+            GameTables::vanilla(),
+            BoomState::new(BoomOptions::default()),
+            &mut rng,
+        )
+        .expect("boom level");
+        assert_eq!(level.boom.rng.rnd_index(), 0);
+        assert!(level.things.is_empty());
+    }
+
+    #[test]
+    fn builds_blockmap_with_pre_node_vertexes_and_reverse_line_lists() {
+        let v = |x, y| Vertex {
+            x: Fixed::from_int(x),
+            y: Fixed::from_int(y),
+        };
+        let vertexes = vec![v(0, 0), v(128, 0), v(0, 128)];
+        let line = |v1, v2| MapLinedef {
+            v1,
+            v2,
+            flags: 0,
+            special: 0,
+            tag: 0,
+            sidenum: [0, NO_INDEX],
+        };
+        let lines = vec![line(0, 1), line(1, 2)];
+        let bm = Blockmap::build_from_linedefs(&vertexes, &lines);
+        assert_eq!(bm.orgx, Fixed::ZERO);
+        assert_eq!(bm.orgy, Fixed::ZERO);
+        assert_eq!(bm.width, 2);
+        assert_eq!(bm.height, 2);
+        assert_eq!(bm.block_lines(0, 0).to_vec(), vec![0, 1, 0]);
+        assert_eq!(bm.block_lines(1, 0).to_vec(), vec![0, 1, 0]);
+        assert_eq!(bm.block_lines(0, 1).to_vec(), vec![0, 1]);
+        assert_eq!(bm.block_lines(1, 1).to_vec(), vec![0]);
     }
 }

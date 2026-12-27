@@ -328,8 +328,14 @@ pub struct PlayerBody {
     /// independently (`doom_og/p_inter.c:870-872`).
     pub health: i32,
     /// Vanilla `player->mo->health`: actual `MT_PLAYER` mobj health used for
-    /// `P_DamageMobj` kill checks and `MF_SHOOTABLE`/solid state.
+    /// `P_DamageMobj` kill checks.
     pub mobj_health: i32,
+    /// Vanilla `player->mo->flags & MF_SHOOTABLE` (also `MF_SOLID`; cleared
+    /// together by `P_KillMobj` and restored only by `P_SpawnPlayer`). Tracked
+    /// separately from health and `player_state`: voodoo-doll pickups can
+    /// restore `player->mo->health` on a dead mobj, and a voodoo-doll death
+    /// sets `player_state = Dead` without changing the main mobj's flags.
+    pub mobj_shootable: bool,
     /// Boom `player->mo->friction` / `movefactor` mirrored on the player body.
     pub friction: Fixed,
     pub movefactor: i32,
@@ -462,6 +468,7 @@ impl PlayerBody {
             bonuscount: 0,
             health: tables.misc.initial_health,
             mobj_health: tables.misc.initial_health,
+            mobj_shootable: true,
             friction: crate::boom::ORIG_FRICTION,
             movefactor: crate::boom::ORIG_FRICTION_FACTOR,
             armorpoints: 0,
@@ -497,17 +504,19 @@ impl PlayerBody {
         self.damage_player_from(damage, None);
     }
 
-    /// Vanilla player-mobj `MF_SHOOTABLE`/solid state. `player_state` is not
-    /// used here because killing a voodoo-doll `target->player` leaves the main
-    /// `player->mo` mobj alive in Vanilla (`p_inter.c:699-717`).
+    /// Vanilla player-mobj `MF_SHOOTABLE`/solid state. `player_state` and
+    /// `mobj_health` are not used here because killing a voodoo-doll
+    /// `target->player` leaves the main `player->mo` mobj alive in Vanilla, while
+    /// health pickups on a voodoo doll can raise a dead main mobj's health
+    /// without restoring its flags (`p_inter.c:699-717`).
     #[inline]
     pub fn mobj_alive(&self) -> bool {
-        self.mobj_health > 0
+        self.mobj_shootable
     }
 
     /// Vanilla `P_DamageMobj` with optional external attacker coordinates for status bar face turning.
     pub fn damage_player_from(&mut self, mut damage: i32, attacker_pos: Option<(Fixed, Fixed)>) {
-        if damage <= 0 || self.mobj_health <= 0 {
+        if damage <= 0 || !self.mobj_shootable || self.mobj_health <= 0 {
             return;
         }
         if crate::cheats::player_immune_to_damage(self, damage) {
@@ -535,6 +544,9 @@ impl PlayerBody {
         self.damagecount = (self.damagecount + damage).min(100);
         self.attacker_pos = attacker_pos;
         self.reactiontime = 0;
+        if raw_health <= 0 {
+            self.mobj_shootable = false;
+        }
         if raw_health <= 0 && self.player_state == PlayerState::Live {
             self.player_state = PlayerState::Dead;
             self.height = Fixed(self.height.0 >> 2);
@@ -930,9 +942,13 @@ impl PlayerBody {
             return;
         }
 
-        // Vanilla `P_XYMovement` (`doom_og/p_mobj.c:211-225`):
-        // Do not stop sliding if a corpse is halfway off a step with some momentum.
-        if self.player_state == PlayerState::Dead {
+        // Vanilla `P_XYMovement` (`doom_og/p_mobj.c:207-219`,
+        // `boom202/P_MOBJ.C:244-253`): do not stop sliding if the player
+        // mobj is a corpse (`MF_CORPSE`) halfway off a step with momentum.
+        // A voodoo-doll death marks the player dead without turning the
+        // main player mobj into a corpse; `mobj_shootable` tracks whether
+        // that mobj was killed and thus carries `MF_CORPSE`.
+        if !self.mobj_shootable {
             let quarter = Fixed(FRACUNIT / 4);
             if self.momx > quarter
                 || self.momx < -quarter
@@ -1127,31 +1143,9 @@ impl PlayerBody {
             }
         }
 
-        let buttons = if (cmd.buttons & BT_SPECIAL) != 0 {
-            0
-        } else {
-            cmd.buttons
-        };
-        self.cmd.buttons = buttons;
-        if level.compat.contains(CompatFlags::BOOM_ITEMS_WEAPONS) {
-            // Boom `P_User` modern BT_CHANGE path (fist/SSG remap already done
-            // in G_BuildTiccmd; shareware plasma/BFG still forbidden).
-            handle_weapon_change_boom(self, cmd, level.boom.is_shareware);
-        } else {
-            handle_weapon_change(self, cmd);
-        }
-
-        if (buttons & BT_USE) != 0 {
-            if !self.usedown {
-                use_lines(self, level, rng);
-                self.usedown = true;
-            }
-        } else {
-            self.usedown = false;
-        }
-
-        // Vanilla `P_PlayerInSpecialSector` (`p_spec.c:1005-1071`) runs BEFORE
-        // `pw_ironfeet` / `pw_invulnerability` counters are decremented in `P_PlayerThink`.
+        // `P_PlayerInSpecialSector` runs after `P_CalcHeight` and before weapon
+        // change/use/counters (`p_user.c`), so a USE-triggered teleport applies
+        // the destination sector's damage starting on the following tic.
         let ss_idx = level.point_in_subsector(self.x, self.y);
         let sec_idx = level.subsectors.get(ss_idx).map(|s| s.sector).unwrap_or(0);
         if level.compat.contains(CompatFlags::BOOM_SPECIALS) {
@@ -1225,6 +1219,29 @@ impl PlayerBody {
                 }
                 _ => {}
             }
+        }
+
+        let buttons = if (cmd.buttons & BT_SPECIAL) != 0 {
+            0
+        } else {
+            cmd.buttons
+        };
+        self.cmd.buttons = buttons;
+        if level.compat.contains(CompatFlags::BOOM_ITEMS_WEAPONS) {
+            // Boom `P_User` modern BT_CHANGE path (fist/SSG remap already done
+            // in G_BuildTiccmd; shareware plasma/BFG still forbidden).
+            handle_weapon_change_boom(self, cmd, level.boom.is_shareware);
+        } else {
+            handle_weapon_change(self, cmd);
+        }
+
+        if (buttons & BT_USE) != 0 {
+            if !self.usedown {
+                use_lines(self, level, rng);
+                self.usedown = true;
+            }
+        } else {
+            self.usedown = false;
         }
 
         // Vanilla `P_PlayerThink` powerup & palette counters (`p_user.c:339-360`)
@@ -1474,5 +1491,23 @@ mod tests {
         };
         assert!(!crate::things::touch_special_thing(&medikit, &mut p));
         assert_eq!(p.health, 0);
+    }
+
+    #[test]
+    fn dead_player_mobj_stays_non_shootable_when_health_restored() {
+        let mut p = PlayerBody::spawn(Fixed::ZERO, Fixed::ZERO, Fixed::ZERO, Fixed::from_int(128), 0);
+        assert!(p.mobj_alive());
+        p.damage_player(100);
+        assert!(!p.mobj_alive());
+        assert_eq!(p.player_state, PlayerState::Dead);
+
+        // `P_GiveBody` writes `player->mo->health` from a voodoo-doll pickup,
+        // but does not restore the dead mobj's cleared MF_SHOOTABLE flag.
+        p.health = 50;
+        p.mobj_health = 50;
+        assert!(!p.mobj_alive());
+        p.damage_player(10);
+        assert_eq!(p.health, 50);
+        assert_eq!(p.mobj_health, 50);
     }
 }
