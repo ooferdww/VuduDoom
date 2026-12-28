@@ -588,16 +588,17 @@ fn assign_player_start_health(level: &mut Level, body: &PlayerBody) {
 
 fn usage() -> ! {
     eprintln!("Usage:");
-    eprintln!("  doom_app <wad_path> -cl <complevel> [-dsda] [-blockmap] [-deh <path>]... [-nodeh] [-nocheats] [-warp <map> | -ep <ep> | -episode <ep> -warp <map> | -warp <ep> <map>] [-skill <1-5>] [-nomonsters] [-fast] [-respawn] [-loadgame <0-5>] [-record <name> [-maxdemo <KB>]] [-file <pwad...>] [-config <path>]");
+    eprintln!("  doom_app <wad_path> -cl <complevel> [-dsda] [-blockmap] [-deh <path>]... [-brightmap <path>]... [-nodeh] [-nocheats] [-warp <map> | -ep <ep> | -episode <ep> -warp <map> | -warp <ep> <map>] [-skill <1-5>] [-nomonsters] [-fast] [-respawn] [-loadgame <0-5>] [-record <name> [-maxdemo <KB>]] [-file <pwad...>] [-config <path>]");
     eprintln!("    -record is single-player only; supported demo recording/playback complevels are -cl 2, 3, 4, and 9 (DSDA -complevel N; -cl 9 uses Boom v2.02 demos).");
     eprintln!("    -dsda forces DSDA-Doom cl9 new-game defaults (weapon_recoil=0, player_bobbing=1, monsters_remember=1, demo_insurance=0, compatibility=0).");
     eprintln!("    -blockmap ignores the WAD BLOCKMAP lump and rebuilds it from linedefs.");
     eprintln!("    -record writes <name>.lmp in the current directory; .lmp files store no compat/DeH metadata, so playback requires the same -cl and DeH stack/order.");
     eprintln!("    -deh <path> loads a .deh/.bex file (repeatable); load order: IWAD DEHACKED lumps, PWAD DEHACKED lumps, -deh files.");
+    eprintln!("    -brightmap <path> loads a BRGHTMPS-format file (repeatable, any extension); load order: stack BRGHTMPS lumps, then files in argument order; later entries win.");
     eprintln!("    -nodeh skips WAD DEHACKED lumps (explicit -deh files still load); -nocheats ignores DeH Cheat 0 blocks.");
     eprintln!("    .deh/.bex paths are rejected under -file; pass them with -deh instead.");
     eprintln!("    Native v2 saves validate the DeH stack identity; load with the same -deh/WAD DeHACKED order, or a DeH mismatch is refused visibly.");
-    eprintln!("  doom_app <wad_path> -cl <complevel> [-dsda] [-blockmap] -playdemo <demo_lmp_or_lump> [-skiptic <tic>] [-deh <path>]... [-nodeh] [-nocheats] [-file <pwad...>] [-config <path>]");
+    eprintln!("  doom_app <wad_path> -cl <complevel> [-dsda] [-blockmap] -playdemo <demo_lmp_or_lump> [-skiptic <tic>] [-deh <path>]... [-brightmap <path>]... [-nodeh] [-nocheats] [-file <pwad...>] [-config <path>]");
     eprintln!("  doom_app <wad_path> -cl <complevel> [-dsda] [-blockmap] -tel_check -tel_demo <dir_or_lmp> [-tel_csv <dir_or_csv>] [-deh <path>]... [-nodeh] [-nocheats] [-file <pwad...>] [-trace-rng <tic|s:e>] [-trace-sim <tic|s:e>]");
     process::exit(2);
 }
@@ -903,27 +904,40 @@ fn open_app_window(
     DisplayWindow::open(config)
 }
 
+fn platform_scaling_filter(scaling: config::PixelScaling) -> vudu_platform::ScalingFilter {
+    match scaling {
+        config::PixelScaling::Nearest => vudu_platform::ScalingFilter::Nearest,
+        config::PixelScaling::Smooth => vudu_platform::ScalingFilter::Smooth,
+    }
+}
+
 /// Resolve the requested windowed client/presentation-target size from
-/// aspect/resolution and the available client area of the window's current
-/// monitor. The renderer framebuffer is allocated 1:1 with this target.
+/// Widescreen/resolution, the available client area of the window's current
+/// monitor, and that monitor's detected display aspect.
 fn windowed_target_size(
     cfg: &config::DoomConfig,
     avail: (usize, usize),
+    display_aspect: (usize, usize),
 ) -> (usize, usize) {
     render::resolve_window_size(
-        cfg.aspect_ratio,
+        cfg.widescreen,
         cfg.resolution_width,
         cfg.resolution_height,
         avail.0,
         avail.1,
+        display_aspect.0,
+        display_aspect.1,
     )
 }
 
-/// Full-target renderer framebuffer: 1:1 with the active presentation target
-/// (windowed client area or fullscreen monitor bounds). The centered 4:3
-/// content rectangle is derived inside the framebuffer via `FrameLayout`.
-fn presentation_framebuffer_size(target: (usize, usize)) -> (usize, usize) {
-    (target.0.max(1), target.1.max(1))
+/// Derive the internal renderer framebuffer size from the presentation target
+/// and internal resolution scale. The framebuffer preserves the presentation
+/// target aspect so the full-target layout/present path stays intact.
+fn presentation_framebuffer_size(
+    target: (usize, usize),
+    scale_percent: i32,
+) -> (usize, usize) {
+    render::render_size_for_target(target.0.max(1), target.1.max(1), scale_percent)
 }
 
 /// Presentation classification for the current game state/layer. Gameplay is
@@ -970,7 +984,14 @@ impl ScreenClass {
 struct RepeatedFrameKey {
     width: usize,
     height: usize,
+    resolution_scale: i32,
+    widescreen: bool,
     gamma: usize,
+    lighting_mode: config::LightingMode,
+    brightmaps: bool,
+    stretch_sky: bool,
+    aniso_flats: bool,
+    sky_projection: config::SkyProjection,
     screen: ScreenClass,
     screenblocks: u8,
     paused: bool,
@@ -1009,45 +1030,256 @@ fn choose_display_area(
         .unwrap_or(fallback)
 }
 
-/// Apply a new presentation target (live client/monitor size) to the renderer
-/// allocations. Full-target framebuffer and wipe state are rebuilt together;
-/// `FrameLayout` derives the centered 4:3 content/layout from the new
-/// framebuffer dimensions on every draw. Returns `true` when an allocation
-/// changed.
-fn apply_presentation_target(
+/// Keep bars outside the centered 4:3 content rectangle filled with the
+/// untinted base color. On Hor+ widescreen the side columns are occupied by
+/// the full-width 3D stage/statusbar wings, so only top/bottom bars are kept.
+fn clear_outside_content_bars(
+    fb: &mut render::Framebuffer,
+    layout: render::FrameLayout,
+    color: u32,
+) {
+    if layout.content_is_full_target() {
+        return;
+    }
+    let content = layout.content;
+    let top = content.y.min(fb.height);
+    let bottom = content.bottom().min(fb.height);
+    let left = content.x.min(fb.width);
+    let right = content.right().min(fb.width);
+    if top > 0 {
+        fb.fill_rect_u32(
+            render::ContentRect {
+                x: 0,
+                y: 0,
+                width: fb.width,
+                height: top,
+            },
+            color,
+        );
+    }
+    if bottom < fb.height {
+        fb.fill_rect_u32(
+            render::ContentRect {
+                x: 0,
+                y: bottom,
+                width: fb.width,
+                height: fb.height - bottom,
+            },
+            color,
+        );
+    }
+    if !layout.hor_plus() {
+        let band = bottom.saturating_sub(top);
+        if left > 0 && band > 0 {
+            fb.fill_rect_u32(
+                render::ContentRect {
+                    x: 0,
+                    y: top,
+                    width: left,
+                    height: band,
+                },
+                color,
+            );
+        }
+        if right < fb.width && band > 0 {
+            fb.fill_rect_u32(
+                render::ContentRect {
+                    x: right,
+                    y: top,
+                    width: fb.width - right,
+                    height: band,
+                },
+                color,
+            );
+        }
+    }
+}
+
+/// Apply a concrete presentation target and internal render size/policy to the
+/// renderer allocations. Returns `true` when renderer/framebuffer state changed.
+fn apply_presentation_target_sized(
     client: (usize, usize),
+    new_render: (usize, usize),
+    widescreen: bool,
     present_target: &mut (usize, usize),
+    render_size: &mut (usize, usize),
     fb: &mut render::Framebuffer,
     wipe: &mut render::wipe::ScreenWipe,
 ) -> bool {
-    if client.0 == 0 || client.1 == 0 || client == *present_target {
+    if client.0 == 0 || client.1 == 0 {
+        return false;
+    }
+    let target_changed = *present_target != client;
+    let render_changed = *render_size != new_render
+        || (fb.width, fb.height) != new_render;
+    let policy_changed = fb.widescreen != widescreen;
+    if !target_changed && !render_changed && !policy_changed {
         return false;
     }
     *present_target = client;
-    let (fb_w, fb_h) = presentation_framebuffer_size(client);
-    if (fb_w, fb_h) == (fb.width, fb.height) {
-        return false;
+    *render_size = new_render;
+    if render_changed || (fb.width, fb.height) != new_render {
+        *fb = render::Framebuffer::with_size_and_widescreen(
+            new_render.0,
+            new_render.1,
+            widescreen,
+        );
+        *wipe = render::wipe::ScreenWipe::new();
+        return true;
     }
-    *fb = render::Framebuffer::new(fb_w, fb_h);
-    *wipe = render::wipe::ScreenWipe::new();
-    true
+    if policy_changed {
+        fb.set_widescreen(widescreen);
+        return true;
+    }
+    false
 }
 
-/// Keep the renderer framebuffer sized to the live platform client target.
-/// Covers synchronous window resize/mode changes and asynchronous X11
-/// `ConfigureNotify` updates without touching simulation or menu state.
-fn sync_presentation_target(
-    window: &DisplayWindow,
+/// Apply a new presentation target and/or internal render scale/widescreen
+/// policy to the renderer allocations. The internal framebuffer/wipe are
+/// rebuilt when the derived render size changes; a policy-only change just
+/// updates the framebuffer layout flag. Returns `true` when renderer state
+/// changed.
+fn apply_presentation_target(
+    client: (usize, usize),
+    scale_percent: i32,
+    widescreen: bool,
     present_target: &mut (usize, usize),
+    render_size: &mut (usize, usize),
     fb: &mut render::Framebuffer,
     wipe: &mut render::wipe::ScreenWipe,
 ) -> bool {
-    apply_presentation_target(
-        window.client_size(),
+    if client.0 == 0 || client.1 == 0 {
+        return false;
+    }
+    let new_render = presentation_framebuffer_size(client, scale_percent);
+    apply_presentation_target_sized(
+        client,
+        new_render,
+        widescreen,
         present_target,
+        render_size,
         fb,
         wipe,
     )
+}
+
+/// Apply an explicit internal render height (dynamic resolution), preserving
+/// the presentation target aspect.
+fn apply_presentation_target_height(
+    client: (usize, usize),
+    render_height: usize,
+    widescreen: bool,
+    present_target: &mut (usize, usize),
+    render_size: &mut (usize, usize),
+    fb: &mut render::Framebuffer,
+    wipe: &mut render::wipe::ScreenWipe,
+) -> bool {
+    if client.0 == 0 || client.1 == 0 {
+        return false;
+    }
+    let new_render = render::render_size_for_target_height(client.0, client.1, render_height);
+    apply_presentation_target_sized(
+        client,
+        new_render,
+        widescreen,
+        present_target,
+        render_size,
+        fb,
+        wipe,
+    )
+}
+
+/// Keep the renderer framebuffer sized to the live platform client target and
+/// the active scale/widescreen settings. When `render_height` is `Some`, the
+/// adaptive internal height is applied instead of the configured scale.
+/// Covers synchronous window resize/mode/scale changes and asynchronous X11
+/// `ConfigureNotify` updates without touching simulation or menu state.
+fn sync_presentation_target(
+    window: &DisplayWindow,
+    scale_percent: i32,
+    render_height: Option<usize>,
+    widescreen: bool,
+    present_target: &mut (usize, usize),
+    render_size: &mut (usize, usize),
+    fb: &mut render::Framebuffer,
+    wipe: &mut render::wipe::ScreenWipe,
+) -> bool {
+    match render_height {
+        Some(height) => apply_presentation_target_height(
+            window.client_size(),
+            height,
+            widescreen,
+            present_target,
+            render_size,
+            fb,
+            wipe,
+        ),
+        None => apply_presentation_target(
+            window.client_size(),
+            scale_percent,
+            widescreen,
+            present_target,
+            render_size,
+            fb,
+            wipe,
+        ),
+    }
+}
+
+fn choose_display_aspect(
+    monitor_full: Option<(usize, usize)>,
+    fallback: (usize, usize),
+) -> (usize, usize) {
+    monitor_full
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .or_else(|| (fallback.0 > 0 && fallback.1 > 0).then_some(fallback))
+        .unwrap_or((4, 3))
+}
+
+/// Refresh the display area/aspect from the monitor currently hosting the
+/// window. Called on focus, mode and target events rather than per frame.
+fn refresh_display_info(
+    window: &DisplayWindow,
+    display_area: &mut (usize, usize),
+    display_aspect: &mut (usize, usize),
+) {
+    *display_area = choose_display_area(
+        window.windowed_client_area(),
+        vudu_platform::primary_window_client_area(),
+        *display_area,
+    );
+    *display_aspect = choose_display_aspect(
+        window
+            .current_monitor_bounds()
+            .map(|b| (b.full.width, b.full.height))
+            .or_else(|| {
+                vudu_platform::primary_monitor_bounds().map(|b| (b.full.width, b.full.height))
+            }),
+        *display_area,
+    );
+}
+
+/// Recompute the DRS target cadence and auto-VSync policy from the current
+/// display refresh rate. Explicit manual VSync choices are left untouched.
+/// Called on focus/mode/target events instead of per frame because X11
+/// opens XRandR dynamically on every query.
+fn refresh_display_timing(
+    window: &mut DisplayWindow,
+    cfg: &mut config::DoomConfig,
+    menu: &mut render::menu::Menu,
+    drs_target_refresh: &mut f64,
+) {
+    let refresh_hz = window.current_display_refresh_hz();
+    *drs_target_refresh =
+        render::dynamic_res::target_refresh_hz(cfg.uncapped_fps, cfg.fps_limit, refresh_hz);
+    if !cfg.vsync_manual {
+        let auto = config::default_vsync_for_refresh(refresh_hz);
+        if cfg.vsync != auto {
+            cfg.vsync = auto;
+            menu.vsync = auto;
+            window.set_vsync(auto);
+        }
+    }
 }
 
 /// Present the framebuffer and record one completed presentation for the FPS
@@ -1076,7 +1308,11 @@ fn present_and_record(
 fn run_screen_wipe(
     window: &mut DisplayWindow,
     pal_u32: &[u32; 256],
+    scale_percent: i32,
+    render_height: Option<usize>,
+    widescreen: bool,
     present_target: &mut (usize, usize),
+    render_size: &mut (usize, usize),
     fb: &mut render::Framebuffer,
     wipe: &mut render::wipe::ScreenWipe,
     start_pixels: &[u32],
@@ -1134,7 +1370,18 @@ fn run_screen_wipe(
         // the new target (reallocating fb/wipe) and abort this melt cleanly;
         // the outer loop immediately redraws the transitioned frame at the new
         // dimensions without replaying the wipe.
-        if !forced_target && sync_presentation_target(window, present_target, fb, wipe) {
+        if !forced_target
+            && sync_presentation_target(
+                window,
+                scale_percent,
+                render_height,
+                widescreen,
+                present_target,
+                render_size,
+                fb,
+                wipe,
+            )
+        {
             if let Some(p) = profile.as_deref_mut() {
                 p.abort_frame();
             }
@@ -1252,11 +1499,12 @@ fn run_interactive_map(
     playdemo: Option<PlaybackDemo>,
     record: Option<RecordParams>,
     skiptic: usize,
-    cfg: &mut config::DoomConfig,
+    mut cfg: &mut config::DoomConfig,
     config_path: &std::path::Path,
     compat: CompatFlags,
     force_blockmap_rebuild: bool,
     profile_config: profile::ProfileConfig,
+    brightmap_files: &[Vec<u8>],
 ) {
     let mut profile = if profile_config.enabled {
         Some(profile::Profiler::new(profile_config))
@@ -1404,10 +1652,15 @@ fn run_interactive_map(
         "Vudu Doom".to_string()
     };
     let fallback_avail = vudu_platform::primary_window_client_area().unwrap_or((640, 480));
+    let fallback_monitor = vudu_platform::primary_monitor_bounds();
+    let fallback_aspect = choose_display_aspect(
+        fallback_monitor.map(|b| (b.full.width, b.full.height)),
+        fallback_avail,
+    );
     let (window_width, window_height) = profile
         .as_ref()
         .and_then(|p| p.forced_resolution())
-        .unwrap_or_else(|| windowed_target_size(cfg, fallback_avail));
+        .unwrap_or_else(|| windowed_target_size(cfg, fallback_avail, fallback_aspect));
     let mut window = open_app_window(
         title.as_str(),
         window_width,
@@ -1422,7 +1675,7 @@ fn run_interactive_map(
     // fullscreen request fell back to windowed).
     cfg.window_mode = window.window_mode();
     // Profiling-only render-target override: the OS may clamp a window larger
-    // than the monitor work area, so keep the framebuffer/target at the
+    // than the monitor work area, so keep the presentation target at the
     // requested profiling resolution and let present compose it into whatever
     // client the platform actually opened. Disabled unless VUDU_PROFILE_RES
     // was set at startup.
@@ -1433,7 +1686,38 @@ fn run_interactive_map(
         vudu_platform::primary_window_client_area(),
         fallback_avail,
     );
-    let (fb_width, fb_height) = presentation_framebuffer_size(present_target);
+    let mut display_aspect = choose_display_aspect(
+        window
+            .current_monitor_bounds()
+            .map(|b| (b.full.width, b.full.height))
+            .or_else(|| {
+                vudu_platform::primary_monitor_bounds().map(|b| (b.full.width, b.full.height))
+            }),
+        display_area,
+    );
+    let mut base_scale_percent = config::normalize_resolution_scale(cfg.resolution_scale);
+    let mut effective_scale_percent = base_scale_percent;
+    let mut effective_render_height: Option<usize> = None;
+    let mut render_size =
+        presentation_framebuffer_size(present_target, effective_scale_percent);
+    let mut base_render_height = render_size.1;
+    let mut drs = render::dynamic_res::DynamicResolution::new();
+    let mut drs_target_refresh = render::dynamic_res::target_refresh_hz(
+        cfg.uncapped_fps,
+        cfg.fps_limit,
+        window.current_display_refresh_hz(),
+    );
+    drs.reset(drs_target_refresh);
+    let mut drs_last_focus = window.has_focus();
+
+    // Effective VSync: an explicit config choice wins; untouched configs use
+    // the detected refresh-rate policy (ON for 60/75 Hz, OFF otherwise). This
+    // auto value is runtime-only and not persisted as a manual choice.
+    if !cfg.vsync_manual {
+        cfg.vsync = config::default_vsync_for_refresh(window.current_display_refresh_hz());
+    }
+    window.set_vsync(cfg.vsync);
+    window.set_pixel_scaling(platform_scaling_filter(cfg.pixel_scaling));
 
     let playpal = stack.lump_data_by_name("PLAYPAL").unwrap_or_else(|| {
         eprintln!("PLAYPAL lump not found in WAD");
@@ -1448,6 +1732,8 @@ fn run_interactive_map(
     hud.start(map_mission, episode, current_map, &deh.state);
     let mut menu = render::menu::Menu::load_with_deh(stack, mode, &deh.state);
     menu.sync_from_config(cfg, display_area);
+    menu.set_display_info(display_area, display_aspect);
+    menu.set_base_render_height(base_render_height);
     menu.configure_boom_menu(
         compat.contains(CompatFlags::BOOM_BASE),
         start.skill,
@@ -1465,6 +1751,12 @@ fn run_interactive_map(
         &level.tables,
         compat,
     );
+    let brightmap_set = render::brightmaps::BrightmapSet::load(
+        stack,
+        brightmap_files,
+        mode,
+        &level.tables.sprnames,
+    );
     let mut rmap = render::viewport::RenderMap::build(
         &lumps,
         &level,
@@ -1474,28 +1766,36 @@ fn run_interactive_map(
         episode,
         current_map,
     );
-    let mut tables = render::ColorTables::build_with_extra_colormaps(
+    let mut tables = render::ColorTables::build_with_extra_colormaps_mode(
         &pal,
         atlas.colormap_lump(),
         atlas.boom_extra_colormaps(),
         menu.usegamma,
+        cfg.lighting_mode,
     );
-    let mut fb = render::Framebuffer::new(fb_width, fb_height);
+    let mut fb = render::Framebuffer::with_size_and_widescreen(
+        render_size.0,
+        render_size.1,
+        cfg.widescreen,
+    );
     let mut vp_renderer = render::viewport::ViewportRenderer::new();
     vp_renderer.reset_mapped(&mut level);
     let mut automap = render::am_map::Automap::load_with_deh(stack, &deh.state);
     if let Some(p) = profile.as_mut() {
         let client = window.client_size();
         p.set_session_info(format!(
-            "iwad={} map={} client={}x{} fb={}x{} window_mode={:?} aspect={:?} cfg_res={}x{} screenblocks={} uncapped={} fps_limit={} show_fps={} sound_channels={}",
+            "iwad={} map={} client={}x{} target={}x{} fb={}x{} scale={}% widescreen={} window_mode={:?} cfg_res={}x{} screenblocks={} uncapped={} fps_limit={} show_fps={} sound_channels={}",
             iwad_path,
             map_name,
             client.0,
             client.1,
             present_target.0,
             present_target.1,
+            render_size.0,
+            render_size.1,
+            effective_scale_percent,
+            cfg.widescreen,
             window.window_mode(),
-            cfg.aspect_ratio,
             cfg.resolution_width,
             cfg.resolution_height,
             cfg.screenblocks,
@@ -1905,10 +2205,51 @@ fn run_interactive_map(
         if !window.is_open() {
             break;
         }
+        let focused_now = window.has_focus();
+        if focused_now != drs_last_focus {
+            drs_last_focus = focused_now;
+            refresh_display_info(&window, &mut display_area, &mut display_aspect);
+            menu.set_display_info(display_area, display_aspect);
+            refresh_display_timing(&mut window, &mut cfg, &mut menu, &mut drs_target_refresh);
+            // Focus transitions reset DRS history (Nugget resets on window
+            // events) and skip the next eligible frame.
+            drs.reset(drs_target_refresh);
+        }
         // Follow platform-driven target changes (async X11 fullscreen resize or
         // WM/monitor changes) and sync mode changes back to config/menu.
         if forced_target.is_none() {
-            sync_presentation_target(&window, &mut present_target, &mut fb, &mut wipe);
+            let live_client = window.client_size();
+            let target_resized = live_client != present_target;
+            if target_resized {
+                effective_render_height = None;
+                effective_scale_percent = base_scale_percent;
+                drs.restore_base();
+                repeated_frame_cache = None;
+            }
+            let target_changed = sync_presentation_target(
+                &window,
+                effective_scale_percent,
+                effective_render_height,
+                cfg.widescreen,
+                &mut present_target,
+                &mut render_size,
+                &mut fb,
+                &mut wipe,
+            );
+            if target_resized || target_changed {
+                refresh_display_info(&window, &mut display_area, &mut display_aspect);
+                menu.set_display_info(display_area, display_aspect);
+                refresh_display_timing(&mut window, &mut cfg, &mut menu, &mut drs_target_refresh);
+                drs.reset(drs_target_refresh);
+            }
+            if target_changed {
+                base_render_height = presentation_framebuffer_size(
+                    present_target,
+                    base_scale_percent,
+                )
+                .1;
+                menu.set_base_render_height(base_render_height);
+            }
         }
         if profile.is_some() {
             fb.set_2d_profiling(true);
@@ -1917,12 +2258,10 @@ fn run_interactive_map(
         if live_mode != menu.window_mode {
             menu.set_window_mode(live_mode);
             cfg.window_mode = live_mode;
-            display_area = choose_display_area(
-                window.windowed_client_area(),
-                vudu_platform::primary_window_client_area(),
-                display_area,
-            );
-            menu.set_display_area(display_area);
+            refresh_display_info(&window, &mut display_area, &mut display_aspect);
+            menu.set_display_info(display_area, display_aspect);
+            refresh_display_timing(&mut window, &mut cfg, &mut menu, &mut drs_target_refresh);
+            drs.reset(drs_target_refresh);
             let _ = cfg.save(config_path);
         }
         if let Some(p) = profile.as_mut() {
@@ -2067,6 +2406,7 @@ fn run_interactive_map(
                                 false,
                                 fb.width,
                                 fb.height,
+                                fb.widescreen,
                             );
                             if let Some(msg) = automap.take_message() {
                                 hud.push_message(&msg, false);
@@ -2152,6 +2492,7 @@ fn run_interactive_map(
                         iddt_allowed,
                         fb.width,
                         fb.height,
+                        fb.widescreen,
                     );
                     if let Some(msg) = automap.take_message() {
                         hud.push_message(&msg, false);
@@ -2397,6 +2738,7 @@ fn run_interactive_map(
                             snap_requested = true;
                             frame_pacer.reset();
                         }
+                        window.set_pixel_scaling(platform_scaling_filter(cfg.pixel_scaling));
                         if let Err(err) = window.set_window_mode(cfg.window_mode) {
                             eprintln!("Failed to set window mode: {}", err);
                         }
@@ -2405,17 +2747,20 @@ fn run_interactive_map(
                             cfg.window_mode = live_mode;
                             menu.set_window_mode(live_mode);
                         }
-                        display_area = choose_display_area(
-                            window.windowed_client_area(),
-                            vudu_platform::primary_window_client_area(),
-                            display_area,
-                        );
-                        menu.set_display_area(display_area);
-                        // Resolution/aspect changes resize the existing window in
+                        refresh_display_info(&window, &mut display_area, &mut display_aspect);
+                        menu.set_display_info(display_area, display_aspect);
+                        let refresh_hz = window.current_display_refresh_hz();
+                        if !cfg.vsync_manual {
+                            cfg.vsync = config::default_vsync_for_refresh(refresh_hz);
+                            menu.vsync = cfg.vsync;
+                        }
+                        window.set_vsync(cfg.vsync);
+                        // Resolution/widescreen changes resize the existing window in
                         // place on its current monitor; fullscreen covers the
                         // monitor and remembers the windowed target for exit.
                         if window.window_mode() == WindowMode::Windowed {
-                            let (want_w, want_h) = windowed_target_size(cfg, display_area);
+                            let (want_w, want_h) =
+                                windowed_target_size(cfg, display_area, display_aspect);
                             if window.client_size() != (want_w, want_h) {
                                 if let Err(err) = window.resize_windowed_client(want_w, want_h) {
                                     eprintln!(
@@ -2425,16 +2770,56 @@ fn run_interactive_map(
                                 }
                             }
                         }
+                        let new_base_scale = config::normalize_resolution_scale(cfg.resolution_scale);
+                        base_scale_percent = new_base_scale;
+                        effective_scale_percent = base_scale_percent;
+                        effective_render_height = None;
+                        drs_target_refresh = render::dynamic_res::target_refresh_hz(
+                            cfg.uncapped_fps,
+                            cfg.fps_limit,
+                            refresh_hz,
+                        );
+                        drs.restore_base();
+                        drs.reset(drs_target_refresh);
+                        pal.set_gamma(menu.usegamma);
+                        tables.sync_lighting_mode(
+                            &pal,
+                            atlas.colormap_lump(),
+                            atlas.boom_extra_colormaps(),
+                            cfg.lighting_mode,
+                        );
+                        repeated_frame_cache = None;
                         let _ = cfg.save(config_path);
                         sound.set_num_channels(cfg.snd_channels.clamp(1, 8) as usize);
                         if forced_target.is_none() {
                             sync_presentation_target(
                                 &window,
+                                effective_scale_percent,
+                                effective_render_height,
+                                cfg.widescreen,
                                 &mut present_target,
+                                &mut render_size,
+                                &mut fb,
+                                &mut wipe,
+                            );
+                        } else {
+                            let client = present_target;
+                            apply_presentation_target(
+                                client,
+                                effective_scale_percent,
+                                cfg.widescreen,
+                                &mut present_target,
+                                &mut render_size,
                                 &mut fb,
                                 &mut wipe,
                             );
                         }
+                        base_render_height = presentation_framebuffer_size(
+                            present_target,
+                            base_scale_percent,
+                        )
+                        .1;
+                        menu.set_base_render_height(base_render_height);
                     }
                     render::menu::MenuCommand::Quit => {
                         quit_requested = true;
@@ -3514,6 +3899,9 @@ fn run_interactive_map(
         let need_wipe = wipe_gamestate != Some(gamestate);
         if need_wipe {
             snap_requested = true;
+            // Screen changes/level loads flush DRS history and skip the next
+            // eligible rendered frame (matching Nugget's reset hooks).
+            drs.reset(drs_target_refresh);
         }
         if snap_requested {
             render_interp.snap_all(&body, &level);
@@ -3596,7 +3984,14 @@ fn run_interactive_map(
                 let key = RepeatedFrameKey {
                     width: fb.width,
                     height: fb.height,
+                    resolution_scale: effective_scale_percent,
+                    widescreen: fb.widescreen,
                     gamma: menu.usegamma,
+                    lighting_mode: cfg.lighting_mode,
+                    brightmaps: cfg.brightmaps,
+                    stretch_sky: cfg.stretch_sky,
+                    aniso_flats: cfg.aniso_flats,
+                    sky_projection: cfg.sky_projection,
                     screen,
                     screenblocks,
                     paused,
@@ -3630,6 +4025,14 @@ fn run_interactive_map(
         if let Some(p) = profile.as_mut() {
             p.record_phase(profile::Phase::Flash, flash_start);
         }
+        // Dynamic-resolution timing covers only this frame's CPU rendering
+        // (scene + 2D overlays), sampled before presentation. Reused/wiped
+        // frames are excluded by the eligibility check below.
+        let drs_render_start = if !reused_frame && start_pixels.is_none() {
+            Some(Instant::now())
+        } else {
+            None
+        };
         if !reused_frame {
             match screen {
                 ScreenClass::Automap => {
@@ -3672,39 +4075,15 @@ fn run_interactive_map(
                     }
                 }
                 ScreenClass::Gameplay3d => {
-                    // The full-width gameplay stage and statusbar band cover
-                    // the target horizontally; only letterbox rows outside the
-                    // centered 4:3 content rectangle are never drawn.
+                    // Clear pillarbox/letterbox bars outside the centered 4:3
+                    // content. On Hor+ widescreen the 3D stage/statusbar wings
+                    // cover the side columns; otherwise all four content bars
+                    // stay black/base-palette.
                     let layout = fb.layout();
-                    let content = layout.content;
-                    let content_bottom = content.bottom().min(fb.height);
-                    let top_bars = content.y.min(fb.height);
-                    let bottom_bars = fb.height.saturating_sub(content_bottom);
-                    if !layout.content_is_full_target() && (top_bars > 0 || bottom_bars > 0) {
+                    if !layout.content_is_full_target() {
                         let phase_start = profile.as_ref().map(|p| p.phase_start());
-                        let clear_color = tables.pal_u32[0];
-                        if top_bars > 0 {
-                            fb.fill_rect_u32(
-                                render::ContentRect {
-                                    x: 0,
-                                    y: 0,
-                                    width: fb.width,
-                                    height: top_bars,
-                                },
-                                clear_color,
-                            );
-                        }
-                        if bottom_bars > 0 {
-                            fb.fill_rect_u32(
-                                render::ContentRect {
-                                    x: 0,
-                                    y: content_bottom,
-                                    width: fb.width,
-                                    height: bottom_bars,
-                                },
-                                clear_color,
-                            );
-                        }
+                        let clear_color = tables.base_pal_color(0);
+                        clear_outside_content_bars(&mut fb, layout, clear_color);
                         if let Some(p) = profile.as_mut() {
                             p.record_phase(profile::Phase::ScreenClear, phase_start);
                         }
@@ -3732,6 +4111,12 @@ fn run_interactive_map(
                         0, // Graphic Detail Low/High removed: always high detail.
                         cfg.aniso_flats,
                         cfg.sky_projection,
+                        if cfg.brightmaps {
+                            Some(&brightmap_set)
+                        } else {
+                            None
+                        },
+                        cfg.stretch_sky,
                         vp_stats.as_mut(),
                     );
                     if let (Some(p), Some(s)) = (profile.as_mut(), vp_stats.as_ref()) {
@@ -3826,10 +4211,15 @@ fn run_interactive_map(
                 // frame; wipe frames report their own compositing work.
                 let _ = fb.take_2d_profile();
             }
+            let target_before_wipe = present_target;
             if !run_screen_wipe(
                 &mut window,
                 &tables.pal_u32,
+                effective_scale_percent,
+                effective_render_height,
+                cfg.widescreen,
                 &mut present_target,
+                &mut render_size,
                 &mut fb,
                 &mut wipe,
                 &start,
@@ -3845,6 +4235,32 @@ fn run_interactive_map(
                 profile.as_mut(),
             ) {
                 break 'app;
+            }
+            // run_screen_wipe aborts the melt when a live target change forces
+            // a reallocation. That target sync happened before the outer loop
+            // could observe it, so restore the base render size and reset DRS
+            // here instead of leaving an adaptive height/base stale.
+            if present_target != target_before_wipe && forced_target.is_none() {
+                effective_scale_percent = base_scale_percent;
+                effective_render_height = None;
+                repeated_frame_cache = None;
+                refresh_display_info(&window, &mut display_area, &mut display_aspect);
+                menu.set_display_info(display_area, display_aspect);
+                refresh_display_timing(&mut window, &mut cfg, &mut menu, &mut drs_target_refresh);
+                drs.restore_base();
+                drs.reset(drs_target_refresh);
+                apply_presentation_target(
+                    present_target,
+                    base_scale_percent,
+                    cfg.widescreen,
+                    &mut present_target,
+                    &mut render_size,
+                    &mut fb,
+                    &mut wipe,
+                );
+                base_render_height =
+                    presentation_framebuffer_size(present_target, base_scale_percent).1;
+                menu.set_base_render_height(base_render_height);
             }
             // The blocking melt freezes simulation by pausing the outer
             // clock. Rebase on exit so no catch-up burst is owed and no
@@ -3901,32 +4317,12 @@ fn run_interactive_map(
             // base palette, matching the pre-flash letterbox fill.
             if screen == ScreenClass::Automap && tables.active_palette_index() != 0 {
                 let layout = fb.layout();
-                let top = layout.content.y.min(fb.height);
-                let bottom = layout.content.bottom().min(fb.height);
                 let bar = tables.base_pal_color(0);
-                if top > 0 {
-                    fb.fill_rect_u32(
-                        render::ContentRect {
-                            x: 0,
-                            y: 0,
-                            width: fb.width,
-                            height: top,
-                        },
-                        bar,
-                    );
-                }
-                if bottom < fb.height {
-                    fb.fill_rect_u32(
-                        render::ContentRect {
-                            x: 0,
-                            y: bottom,
-                            width: fb.width,
-                            height: fb.height - bottom,
-                        },
-                        bar,
-                    );
-                }
+                clear_outside_content_bars(&mut fb, layout, bar);
             }
+            let drs_render_ns = drs_render_start
+                .map(|start| start.elapsed().as_nanos().min(u64::MAX as u128) as u64)
+                .unwrap_or(0);
             present_and_record(
                 &mut window,
                 &fb.pixels,
@@ -3936,7 +4332,87 @@ fn run_interactive_map(
                 &mut fps_window,
                 profile.as_mut(),
             );
-            if let Some(key) = repeat_key {
+            // Dynamic resolution observes only eligible gameplay 3D frames:
+            // no menu overlay, pause, wipe, static/reused frame, or unfocused
+            // presentation. The controller itself handles disabled/minimum
+            // height, skip-frame, cooldown and hysteresis.
+            let drs_adjustment = if screen == ScreenClass::Gameplay3d
+                && !menu_active
+                && !paused
+                && window.has_focus()
+                && cfg.dynamic_resolution
+                && base_render_height > render::dynamic_res::DRS_MIN_HEIGHT
+            {
+                drs.observe(
+                    drs_render_ns,
+                    fb.height,
+                    base_render_height,
+                    drs_target_refresh,
+                    true,
+                )
+            } else {
+                None
+            };
+            if let Some(adjustment) = drs_adjustment {
+                if adjustment.new_height >= base_render_height {
+                    effective_render_height = None;
+                    effective_scale_percent = base_scale_percent;
+                    if forced_target.is_some() {
+                        let client = present_target;
+                        apply_presentation_target(
+                            client,
+                            base_scale_percent,
+                            cfg.widescreen,
+                            &mut present_target,
+                            &mut render_size,
+                            &mut fb,
+                            &mut wipe,
+                        );
+                    } else {
+                        sync_presentation_target(
+                            &window,
+                            base_scale_percent,
+                            None,
+                            cfg.widescreen,
+                            &mut present_target,
+                            &mut render_size,
+                            &mut fb,
+                            &mut wipe,
+                        );
+                    }
+                } else {
+                    effective_render_height = Some(adjustment.new_height);
+                    let target_h = present_target.1.max(1);
+                    effective_scale_percent = (((adjustment.new_height * 100
+                        + target_h / 2)
+                        / target_h) as i32)
+                        .clamp(1, base_scale_percent);
+                    if forced_target.is_some() {
+                        let client = present_target;
+                        apply_presentation_target_height(
+                            client,
+                            adjustment.new_height,
+                            cfg.widescreen,
+                            &mut present_target,
+                            &mut render_size,
+                            &mut fb,
+                            &mut wipe,
+                        );
+                    } else {
+                        sync_presentation_target(
+                            &window,
+                            effective_scale_percent,
+                            Some(adjustment.new_height),
+                            cfg.widescreen,
+                            &mut present_target,
+                            &mut render_size,
+                            &mut fb,
+                            &mut wipe,
+                        );
+                    }
+                }
+                repeated_frame_cache = None;
+            } else if let Some(key) = repeat_key {
                 repeated_frame_cache = Some(RepeatedFrameCache { key });
             }
             if let Some(p) = profile.as_mut() {
@@ -3989,6 +4465,7 @@ fn main() {
     let mut config_path = config::DoomConfig::default_path();
     let mut pwad_files: Vec<String> = Vec::new();
     let mut deh_files: Vec<String> = Vec::new();
+    let mut brightmap_files: Vec<Vec<u8>> = Vec::new();
     let mut nodeh = false;
     let mut nocheats = false;
     let mut args: Vec<String> = Vec::new();
@@ -4028,6 +4505,20 @@ fn main() {
                     deh_files.push(raw_args[i].clone());
                 } else {
                     eprintln!("-deh requires a .deh/.bex path");
+                    usage();
+                }
+            }
+            "-brightmap" => {
+                if i + 1 < raw_args.len() && !raw_args[i + 1].is_empty() {
+                    i += 1;
+                    let path = &raw_args[i];
+                    let data = fs::read(path).unwrap_or_else(|e| {
+                        eprintln!("Failed to read brightmap '{}': {}", path, e);
+                        process::exit(1);
+                    });
+                    brightmap_files.push(data);
+                } else {
+                    eprintln!("-brightmap requires a file path");
                     usage();
                 }
             }
@@ -4319,6 +4810,7 @@ fn main() {
             compat_flags,
             force_blockmap_rebuild,
             profile_config,
+            &brightmap_files,
         );
         return;
     }
@@ -4410,6 +4902,7 @@ fn main() {
             compat_flags,
             force_blockmap_rebuild,
             profile_config,
+            &brightmap_files,
         );
         return;
     }
@@ -5344,15 +5837,15 @@ mod tests {
         assert_eq!(choose_display_area(Some((0, 0)), None, (640, 480)), (640, 480));
 
         let mut cfg = config::DoomConfig::default();
-        cfg.aspect_ratio = config::AspectRatio::Ratio16x9;
+        cfg.widescreen = true;
         cfg.resolution_width = 1280;
         cfg.resolution_height = 720;
         // Windowed resolution is remembered independently of fullscreen.
-        let win = windowed_target_size(&cfg, (1600, 900));
+        let win = windowed_target_size(&cfg, (1600, 900), (1920, 1080));
         assert_eq!(win, (1280, 720));
         // The framebuffer is full presentation target; only the 4:3 content
         // rectangle is centered inside it by FrameLayout.
-        assert_eq!(presentation_framebuffer_size(win), (1280, 720));
+        assert_eq!(presentation_framebuffer_size(win, 100), (1280, 720));
         let win_layout = render::FrameLayout::new(win.0, win.1);
         assert_eq!(
             (
@@ -5363,7 +5856,13 @@ mod tests {
             ),
             (160, 0, 960, 720)
         );
-        let wide = presentation_framebuffer_size((1920, 1080));
+        // Internal resolution scaling preserves the target aspect.
+        assert_eq!(presentation_framebuffer_size(win, 50), (640, 360));
+        // Minimum internal height is 240px, so 25% of 1280x720 clamps up to
+        // the 34% step to preserve the 16:9 target aspect.
+        assert_eq!(presentation_framebuffer_size(win, 25), (435, 245));
+        assert_eq!(presentation_framebuffer_size((1920, 1080), 75), (1440, 810));
+        let wide = presentation_framebuffer_size((1920, 1080), 100);
         assert_eq!(wide, (1920, 1080));
         let wide_layout = render::FrameLayout::new(wide.0, wide.1);
         assert_eq!(
@@ -5375,7 +5874,7 @@ mod tests {
             ),
             (240, 0, 1440, 1080)
         );
-        let tall = presentation_framebuffer_size((1280, 1024));
+        let tall = presentation_framebuffer_size((1280, 1024), 100);
         assert_eq!(tall, (1280, 1024));
         let tall_layout = render::FrameLayout::new(tall.0, tall.1);
         assert_eq!(
@@ -5388,12 +5887,29 @@ mod tests {
             (0, 32, 1280, 960)
         );
         // Returning to windowed reuses the persisted remembered resolution.
-        assert_eq!(windowed_target_size(&cfg, (1600, 900)), (1280, 720));
-        // System Native ignores the remembered resolution.
-        cfg.aspect_ratio = config::AspectRatio::SystemNative;
-        let native = windowed_target_size(&cfg, (1366, 768));
+        assert_eq!(
+            windowed_target_size(&cfg, (1600, 900), (1920, 1080)),
+            (1280, 720)
+        );
+        // Widescreen OFF ignores the 16:9 remembered resolution and picks the
+        // largest 4:3 target inside the available client area.
+        cfg.widescreen = false;
+        assert_eq!(
+            windowed_target_size(&cfg, (1920, 1080), (1920, 1080)),
+            (1440, 1080)
+        );
+        // Widescreen ON on a 5:4 display letterboxes to a 4:3-safe target.
+        cfg.widescreen = true;
+        assert_eq!(
+            windowed_target_size(&cfg, (1280, 1024), (1280, 1024)),
+            (1280, 960)
+        );
+        // Auto on a 16:9 display ignores the remembered 4:3/16:9 resolution.
+        cfg.resolution_width = 0;
+        cfg.resolution_height = 0;
+        let native = windowed_target_size(&cfg, (1366, 768), (1920, 1080));
         assert_eq!(native, (1366, 768));
-        assert_eq!(presentation_framebuffer_size(native), (1366, 768));
+        assert_eq!(presentation_framebuffer_size(native, 100), (1366, 768));
         let native_layout = render::FrameLayout::new(native.0, native.1);
         assert_eq!(
             (
@@ -5404,11 +5920,18 @@ mod tests {
             ),
             (171, 0, 1024, 768)
         );
+        // Widescreen OFF auto selects the largest 4:3 fit.
+        cfg.widescreen = false;
+        assert_eq!(
+            windowed_target_size(&cfg, (1920, 1080), (1920, 1080)),
+            (1440, 1080)
+        );
     }
 
     #[test]
     fn apply_presentation_target_rebuilds_full_target_and_wipe() {
         let mut present_target = (640usize, 480usize);
+        let mut render_size = (640usize, 480usize);
         let mut fb = render::Framebuffer::new(640, 480);
         fb.clear_u32(7);
         let mut wipe = render::wipe::ScreenWipe::new();
@@ -5419,13 +5942,19 @@ mod tests {
         // no-op and preserves existing pixels/wipe state.
         assert!(!apply_presentation_target(
             (0, 0),
+            100,
+            true,
             &mut present_target,
+            &mut render_size,
             &mut fb,
             &mut wipe
         ));
         assert!(!apply_presentation_target(
             (640, 480),
+            100,
+            true,
             &mut present_target,
+            &mut render_size,
             &mut fb,
             &mut wipe
         ));
@@ -5436,11 +5965,15 @@ mod tests {
         // in-progress wipe state; FrameLayout derives new centered content.
         assert!(apply_presentation_target(
             (1920, 1080),
+            100,
+            true,
             &mut present_target,
+            &mut render_size,
             &mut fb,
             &mut wipe
         ));
         assert_eq!(present_target, (1920, 1080));
+        assert_eq!(render_size, (1920, 1080));
         assert_eq!((fb.width, fb.height), (1920, 1080));
         assert_eq!(fb.pixels.len(), 1920 * 1080);
         let wide_layout = fb.layout();
@@ -5454,10 +5987,65 @@ mod tests {
             (240, 0, 1440, 1080)
         );
 
-        // Letterboxed 5:4 target is also full-target 1:1 (content stays centered).
+        // Changing only the Widescreen policy keeps the allocation/pixels and
+        // updates the layout policy.
+        fb.clear_u32(9);
+        assert!(apply_presentation_target(
+            (1920, 1080),
+            100,
+            false,
+            &mut present_target,
+            &mut render_size,
+            &mut fb,
+            &mut wipe
+        ));
+        assert_eq!((fb.width, fb.height), (1920, 1080));
+        assert!(!fb.widescreen);
+        assert!(fb.pixels.iter().all(|&p| p == 9));
+        let off_layout = fb.layout();
+        assert_eq!(
+            (
+                off_layout.content.x,
+                off_layout.content.y,
+                off_layout.content.width,
+                off_layout.content.height
+            ),
+            (240, 0, 1440, 1080)
+        );
+
+        // Resolution scaling changes the internal render size while keeping
+        // the presentation target authoritative.
+        assert!(apply_presentation_target(
+            (1920, 1080),
+            50,
+            true,
+            &mut present_target,
+            &mut render_size,
+            &mut fb,
+            &mut wipe
+        ));
+        assert_eq!(present_target, (1920, 1080));
+        assert_eq!(render_size, (960, 540));
+        assert_eq!((fb.width, fb.height), (960, 540));
+        assert!(fb.widescreen);
+        let scaled_layout = fb.layout();
+        assert_eq!(
+            (
+                scaled_layout.content.x,
+                scaled_layout.content.y,
+                scaled_layout.content.width,
+                scaled_layout.content.height
+            ),
+            (120, 0, 720, 540)
+        );
+
+        // Letterboxed 5:4 target with scale 100 is full-target 1:1.
         assert!(apply_presentation_target(
             (1280, 1024),
+            100,
+            true,
             &mut present_target,
+            &mut render_size,
             &mut fb,
             &mut wipe
         ));
@@ -5674,7 +6262,14 @@ mod tests {
         let base = RepeatedFrameKey {
             width: 1920,
             height: 1080,
+            resolution_scale: 100,
+            widescreen: true,
             gamma: 0,
+            lighting_mode: config::LightingMode::TrueColor,
+            brightmaps: false,
+            stretch_sky: false,
+            aniso_flats: false,
+            sky_projection: config::SkyProjection::Cylindrical,
             screen: ScreenClass::Gameplay3d,
             screenblocks: 10,
             paused: false,
@@ -5694,7 +6289,14 @@ mod tests {
         let variants = [
             RepeatedFrameKey { width: 1280, ..base },
             RepeatedFrameKey { height: 720, ..base },
+            RepeatedFrameKey { resolution_scale: 50, ..base },
+            RepeatedFrameKey { widescreen: false, ..base },
             RepeatedFrameKey { gamma: 1, ..base },
+            RepeatedFrameKey { lighting_mode: config::LightingMode::Vanilla, ..base },
+            RepeatedFrameKey { brightmaps: true, ..base },
+            RepeatedFrameKey { stretch_sky: true, ..base },
+            RepeatedFrameKey { aniso_flats: true, ..base },
+            RepeatedFrameKey { sky_projection: config::SkyProjection::Linear, ..base },
             RepeatedFrameKey { screen: ScreenClass::Automap, ..base },
             RepeatedFrameKey { screenblocks: 11, ..base },
             RepeatedFrameKey { paused: true, ..base },

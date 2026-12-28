@@ -7,10 +7,11 @@
 
 use crate::fixed::FRACUNIT;
 use crate::info::{
-    Action, MobjInfo, MobjType, State, StateNum, MF_COUNTKILL, MF_TRANSLUCENT, MOBJINFO,
-    NUMSTATES, NUMMOBJTYPES, NUMSPRITES, SPRNAMES, STATES,
+    Action, MobjInfo, MobjType, SpriteNum, State, StateNum, MF_COUNTKILL, MF_TRANSLUCENT,
+    MOBJINFO, NUMSTATES, NUMMOBJTYPES, NUMSPRITES, SPRNAMES, STATES,
 };
 use crate::intermission::{CPARS, PARS};
+use crate::sound::SfxId;
 use crate::weapons::{BASE_MAX_AMMO, CLIP_AMMO, WP_BFG, WP_CHAINSAW, WP_CHAINGUN, WP_FIST, WP_MISSILE, WP_NOCHANGE, WP_PISTOL, WP_PLASMA, WP_SHOTGUN, WP_SUPERSHOTGUN};
 
 /// Vanilla `weaponinfo_t` (`doom_og/d_items.c`).
@@ -87,6 +88,83 @@ impl Default for MiscTables {
     }
 }
 
+/// DSDA extended `Frame` metadata beyond the fixed `NUMSTATES` table.
+/// Only populated when the host enables extended DeH tables (Boom/cl9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtendedState {
+    /// DEH frame number (`0`-based in DSDA's state table).
+    pub deh_index: u32,
+    pub sprite: i32,
+    pub frame: u32,
+    pub tics: i32,
+    pub nextstate: i32,
+    pub misc1: i32,
+    pub misc2: i32,
+}
+
+/// DSDA extended `Thing` metadata beyond the fixed `NUMMOBJTYPES` table.
+/// State fields remain raw DEH state numbers so extended state references
+/// resolve without widening the fixed `StateNum` enum.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtendedMobjInfo {
+    /// DSDA DEH internal mobj index (`Thing N` uses `N - 1`).
+    pub deh_index: u32,
+    pub doomednum: i32,
+    pub spawnstate: i32,
+    pub spawnhealth: i32,
+    pub seestate: i32,
+    pub seesound: SfxId,
+    pub reactiontime: i32,
+    pub attacksound: SfxId,
+    pub painstate: i32,
+    pub painchance: i32,
+    pub painsound: SfxId,
+    pub meleestate: i32,
+    pub missilestate: i32,
+    pub deathstate: i32,
+    pub xdeathstate: i32,
+    pub deathsound: SfxId,
+    pub speed: i32,
+    pub radius: i32,
+    pub height: i32,
+    pub mass: i32,
+    pub damage: i32,
+    pub activesound: SfxId,
+    pub flags: u32,
+    pub raisestate: i32,
+}
+
+impl Default for ExtendedMobjInfo {
+    fn default() -> Self {
+        Self {
+            deh_index: 0,
+            doomednum: 0,
+            spawnstate: 0,
+            spawnhealth: 0,
+            seestate: 0,
+            seesound: SfxId::None,
+            reactiontime: 0,
+            attacksound: SfxId::None,
+            painstate: 0,
+            painchance: 0,
+            painsound: SfxId::None,
+            meleestate: 0,
+            missilestate: 0,
+            deathstate: 0,
+            xdeathstate: 0,
+            deathsound: SfxId::None,
+            speed: 0,
+            radius: 0,
+            height: 0,
+            mass: 0,
+            damage: 0,
+            activesound: SfxId::None,
+            flags: 0,
+            raisestate: 0,
+        }
+    }
+}
+
 /// All mutable game tables. Cloned cheaply enough only at level setup/staging.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameTables {
@@ -94,6 +172,9 @@ pub struct GameTables {
     pub state_misc1: [i32; NUMSTATES],
     pub state_misc2: [i32; NUMSTATES],
     pub mobjinfo: [MobjInfo; NUMMOBJTYPES],
+    /// Extended DeH definitions in first-reference order (DSDA dense index order).
+    pub extended_states: Vec<ExtendedState>,
+    pub extended_mobjinfo: Vec<ExtendedMobjInfo>,
     pub weaponinfo: [WeaponInfo; 9],
     pub clip_ammo: [i32; 4],
     pub max_ammo: [i32; 4],
@@ -149,6 +230,8 @@ impl GameTables {
             state_misc1: [0; NUMSTATES],
             state_misc2: [0; NUMSTATES],
             mobjinfo: MOBJINFO,
+            extended_states: Vec::new(),
+            extended_mobjinfo: Vec::new(),
             weaponinfo: VANILLA_WEAPONINFO,
             clip_ammo: CLIP_AMMO,
             max_ammo: BASE_MAX_AMMO,
@@ -248,6 +331,77 @@ impl GameTables {
         None
     }
 
+    pub(crate) fn ensure_extended_state(&mut self, deh_index: u32) -> usize {
+        if let Some(slot) = self
+            .extended_states
+            .iter()
+            .position(|state| state.deh_index == deh_index)
+        {
+            return slot;
+        }
+        let slot = self.extended_states.len();
+        self.extended_states.push(ExtendedState {
+            deh_index,
+            sprite: SpriteNum::SPR_TNT1 as i32,
+            frame: 0,
+            tics: -1,
+            nextstate: deh_index as i32,
+            misc1: 0,
+            misc2: 0,
+        });
+        slot
+    }
+
+    pub(crate) fn ensure_extended_mobj(&mut self, deh_index: u32) -> usize {
+        if let Some(slot) = self
+            .extended_mobjinfo
+            .iter()
+            .position(|info| info.deh_index == deh_index)
+        {
+            return slot;
+        }
+        let slot = self.extended_mobjinfo.len();
+        self.extended_mobjinfo.push(ExtendedMobjInfo {
+            deh_index,
+            ..ExtendedMobjInfo::default()
+        });
+        slot
+    }
+
+    pub fn extended_mobj_by_doomednum(&self, doomednum: i16) -> Option<usize> {
+        let target = doomednum as i32;
+        if target == 0 {
+            return None;
+        }
+        self.extended_mobjinfo
+            .iter()
+            .position(|info| info.doomednum == target)
+    }
+
+    /// Spawn-state duration for an extended DeH mobj, resolving both fixed
+    /// state numbers and extended state numbers.
+    pub fn extended_spawn_tics(&self, state: i32, fast_monsters: bool) -> i32 {
+        if state >= 0 && (state as usize) < NUMSTATES {
+            let base = self.states[state as usize].tics;
+            if fast_monsters
+                && state >= StateNum::S_SARG_RUN1 as i32
+                && state <= StateNum::S_SARG_PAIN2 as i32
+            {
+                base >> 1
+            } else {
+                base
+            }
+        } else if state >= 0 {
+            self.extended_states
+                .iter()
+                .find(|extended| extended.deh_index == state as u32)
+                .map(|extended| extended.tics)
+                .unwrap_or(-1)
+        } else {
+            -1
+        }
+    }
+
     /// DSDA `deh_applyCompatibility` (`d_deh.c:1646-1675`) for finalizing
     /// parsed DeH `Misc`/`Thing` edits. No-op when no DeH patch is active, so
     /// the zero-DeH default path stays untouched.
@@ -336,6 +490,8 @@ mod tests {
         let tables = GameTables::vanilla();
         assert_eq!(tables.states, STATES);
         assert_eq!(tables.mobjinfo, MOBJINFO);
+        assert!(tables.extended_states.is_empty());
+        assert!(tables.extended_mobjinfo.is_empty());
         assert_eq!(tables.sprnames, SPRNAMES);
         assert_eq!(tables.pars, PARS);
         assert_eq!(tables.cpars, CPARS);

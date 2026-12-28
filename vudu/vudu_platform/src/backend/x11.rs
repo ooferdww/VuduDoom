@@ -15,7 +15,7 @@ use std::time::Instant;
 use super::vulkan::VulkanPresenter;
 use super::{gpu_present_preference, GpuPresentPreference, GpuPresentResult};
 use crate::audio::dl::DynLib;
-use crate::present::{compose_present_argb, BLACK_PIXEL};
+use crate::present::{compose_present_argb_filtered, BLACK_PIXEL, ScalingFilter};
 use crate::scaler::Scaler;
 use crate::{
     DisplayRect, Key, KeyState, MonitorBounds, MouseButton, PlatformError, PresentFit,
@@ -603,6 +603,9 @@ unsafe fn intern_atom(display: *mut Display, name: &str) -> Atom {
     }
 }
 
+type XRRGetScreenInfoFn = unsafe extern "C" fn(*mut Display, Window) -> *mut c_void;
+type XRRConfigCurrentRateFn = unsafe extern "C" fn(*mut c_void) -> c_short;
+type XRRFreeScreenConfigInfoFn = unsafe extern "C" fn(*mut c_void);
 type XRRGetMonitorsFn =
     unsafe extern "C" fn(*mut Display, Window, c_int, *mut c_int) -> *mut XRRMonitorInfo;
 type XRRFreeMonitorsFn = unsafe extern "C" fn(*mut XRRMonitorInfo);
@@ -885,9 +888,11 @@ pub struct X11Window {
     /// Current present target (client) dimensions; kept in sync with `XImage`.
     out_width: usize,
     out_height: usize,
-    last_present_layout: Option<(usize, usize, usize, usize, PresentFit)>,
+    last_present_layout: Option<(usize, usize, usize, usize, PresentFit, ScalingFilter)>,
     window_mode: WindowMode,
     present_fit: PresentFit,
+    scaling_filter: ScalingFilter,
+    vsync: bool,
     present_profiling: bool,
     present_profile: PresentProfile,
     gpu: Option<VulkanPresenter>,
@@ -1134,6 +1139,8 @@ impl X11Window {
                 last_present_layout: None,
                 window_mode: WindowMode::Windowed,
                 present_fit,
+                scaling_filter: ScalingFilter::Nearest,
+                vsync: false,
                 present_profiling: false,
                 present_profile: PresentProfile::default(),
                 gpu: None,
@@ -1195,6 +1202,9 @@ impl X11Window {
                     ),
                 }
             }
+        }
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.set_vsync(self.vsync);
         }
     }
 
@@ -2260,6 +2270,41 @@ impl X11Window {
         }
     }
 
+    pub fn set_vsync(&mut self, enabled: bool) {
+        self.vsync = enabled;
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.set_vsync(enabled);
+        }
+    }
+
+    pub fn set_pixel_scaling(&mut self, filter: ScalingFilter) {
+        if self.scaling_filter != filter {
+            self.scaling_filter = filter;
+            self.last_present_layout = None;
+        }
+    }
+
+    pub fn current_display_refresh_hz(&self) -> Option<u32> {
+        // SAFETY: `self.display`/`self.root` are valid while the window is open;
+        // XRandR is loaded dynamically and only queried for its current rate.
+        unsafe {
+            let lib = DynLib::open(CStr::from_bytes_with_nul(b"libXrandr.so.2\0").unwrap())?;
+            let get: XRRGetScreenInfoFn =
+                lib.symbol(CStr::from_bytes_with_nul(b"XRRGetScreenInfo\0").unwrap())?;
+            let rate: XRRConfigCurrentRateFn =
+                lib.symbol(CStr::from_bytes_with_nul(b"XRRConfigCurrentRate\0").unwrap())?;
+            let free: XRRFreeScreenConfigInfoFn = lib
+                .symbol(CStr::from_bytes_with_nul(b"XRRFreeScreenConfigInfo\0").unwrap())?;
+            let config = get(self.display, self.root);
+            if config.is_null() {
+                return None;
+            }
+            let hz = rate(config);
+            free(config);
+            (hz > 0).then_some(hz as u32)
+        }
+    }
+
     pub fn set_present_profiling(&mut self, enabled: bool) {
         self.present_profiling = enabled;
         if !enabled {
@@ -2273,7 +2318,7 @@ impl X11Window {
 
     pub fn present_argb(&mut self, pixels: &[u32], width: usize, height: usize) {
         let profile_start = self.present_profiling.then(Instant::now);
-        if !self.open || self.ximage.is_null() || width == 0 || height == 0 {
+        if !self.open || width == 0 || height == 0 {
             return;
         }
         let Some(src_len) = width.checked_mul(height) else {
@@ -2284,36 +2329,49 @@ impl X11Window {
         }
         let out_width = self.out_width;
         let out_height = self.out_height;
-        // Full-target identity presentation: try the Vulkan presenter directly
-        // on the caller's buffer (no scaled copy), then fall back to the X11
-        // XImage/XPutImage path if no GPU backend is active or it needs a
-        // transient fallback.
-        if width == out_width && height == out_height {
-            let mut gpu_result = None;
-            if let Some(gpu) = self.gpu.as_mut() {
-                gpu_result = Some(gpu.present(pixels, out_width, out_height));
-            }
-            match gpu_result {
-                Some(GpuPresentResult::Presented) => {
-                    if let Some(start) = profile_start {
-                        let elapsed = profile_elapsed_ns(start);
-                        self.present_profile = PresentProfile {
-                            total_ns: elapsed,
-                            compose_ns: 0,
-                            blit_ns: elapsed,
-                            path: PresentPath::Identity,
-                        };
-                    }
-                    return;
+        let identity = width == out_width && height == out_height;
+        // Preferred path: raw source frame straight to the Vulkan presenter,
+        // which uploads the source image and scales/blits it into the
+        // centered destination rectangle on the GPU.
+        let mut gpu_result = None;
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu_result = Some(gpu.present(
+                pixels,
+                width,
+                height,
+                out_width,
+                out_height,
+                self.present_fit,
+                self.scaling_filter,
+            ));
+        }
+        match gpu_result {
+            Some(GpuPresentResult::Presented) => {
+                if let Some(start) = profile_start {
+                    let elapsed = profile_elapsed_ns(start);
+                    self.present_profile = PresentProfile {
+                        total_ns: elapsed,
+                        compose_ns: 0,
+                        blit_ns: elapsed,
+                        path: if identity {
+                            PresentPath::Identity
+                        } else {
+                            PresentPath::GpuScale
+                        },
+                    };
                 }
-                Some(GpuPresentResult::Failed) => {
-                    self.gpu = None;
-                    eprintln!(
-                        "vudu_platform: GPU present failed; falling back to software present"
-                    );
-                }
-                Some(GpuPresentResult::Fallback) | None => {}
+                return;
             }
+            Some(GpuPresentResult::Failed) => {
+                self.gpu = None;
+                eprintln!(
+                    "vudu_platform: GPU present failed; falling back to software present"
+                );
+            }
+            Some(GpuPresentResult::Fallback) | None => {}
+        }
+        if self.ximage.is_null() {
+            return;
         }
         // Full-target identity presentation: wrap the caller's source buffer
         // in a temporary XImage header and hand it straight to XPutImage,
@@ -2322,7 +2380,7 @@ impl X11Window {
         // XDestroyImage) so the caller's buffer remains owned by Rust. If the
         // temporary header cannot be allocated, fall through to the compose
         // path so presentation still succeeds.
-        if width == out_width && height == out_height {
+        if identity {
             let bytes_per_line = match width.checked_mul(4).and_then(|v| c_int::try_from(v).ok()) {
                 Some(v) => v,
                 None => return,
@@ -2391,12 +2449,14 @@ impl X11Window {
             self.out_width,
             self.out_height,
             self.present_fit,
+            self.scaling_filter,
         );
         if self.last_present_layout != Some(layout) {
             self.scaled_buf.fill(BLACK_PIXEL);
             self.last_present_layout = Some(layout);
         }
-        let legacy_fast_path = self.present_fit == PresentFit::Fill
+        let legacy_fast_path = self.scaling_filter == ScalingFilter::Nearest
+            && self.present_fit == PresentFit::Fill
             && width == self.scaler.src_width()
             && height == self.scaler.src_height()
             && self.out_width == self.scaler.out_width()
@@ -2405,7 +2465,7 @@ impl X11Window {
             if !self.scaler.scale_argb(pixels, &mut self.scaled_buf) {
                 return;
             }
-        } else if !compose_present_argb(
+        } else if !compose_present_argb_filtered(
             pixels,
             width,
             height,
@@ -2413,39 +2473,11 @@ impl X11Window {
             self.out_width,
             self.out_height,
             self.present_fit,
+            self.scaling_filter,
         ) {
             return;
         }
         let compose_ns = compose_start.map(profile_elapsed_ns).unwrap_or(0);
-        let mut gpu_result = None;
-        if let Some(gpu) = self.gpu.as_mut() {
-            gpu_result = Some(gpu.present(&self.scaled_buf, out_width, out_height));
-        }
-        match gpu_result {
-            Some(GpuPresentResult::Presented) => {
-                if let Some(start) = profile_start {
-                    let now = Instant::now();
-                    let elapsed = now
-                        .saturating_duration_since(compose_start.unwrap_or(start))
-                        .as_nanos()
-                        .min(u64::MAX as u128) as u64;
-                    self.present_profile = PresentProfile {
-                        total_ns: profile_elapsed_ns(start),
-                        compose_ns,
-                        blit_ns: elapsed.saturating_sub(compose_ns),
-                        path: PresentPath::Compose,
-                    };
-                }
-                return;
-            }
-            Some(GpuPresentResult::Failed) => {
-                self.gpu = None;
-                eprintln!(
-                    "vudu_platform: GPU present failed; falling back to software present"
-                );
-            }
-            Some(GpuPresentResult::Fallback) | None => {}
-        }
         let blit_start = self.present_profiling.then(Instant::now);
 
         // SAFETY: `self.ximage` points to `self.scaled_buf`; resize paths free

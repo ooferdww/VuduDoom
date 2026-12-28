@@ -11,7 +11,8 @@ use vudu_platform::{Key, WindowMode};
 
 use crate::config::{
     doom_key_name, is_reserved_key, joystick_button_name, mouse_button_name,
-    platform_key_to_doom_code, AspectRatio, DoomConfig, SkyProjection,
+    normalize_resolution_scale, platform_key_to_doom_code, DoomConfig, LightingMode,
+    PixelScaling, SkyProjection, RESOLUTION_SCALE_PRESETS,
 };
 use crate::render::{
     resolution_choices, resolution_matches_aspect, resolve_window_size, Framebuffer, VIRTUAL_WIDTH,
@@ -20,11 +21,16 @@ use crate::save_io::{SlotSummary, SAVE_SLOT_COUNT};
 
 const SKULL_X_OFF: i32 = -32;
 const LINE_HEIGHT: i32 = 16;
-/// Row spacing, label/control gap, and right margin for the text-based Options submenus.
-const OPTION_ROW_HEIGHT: i32 = 14;
-const OPTION_HEADER_Y: i32 = 14;
+/// Row spacing, header/row origin, label/control gap, and right margin for
+/// the text-based Options submenus. Long lists scroll inside a fixed window of
+/// `OPTION_VISIBLE_ROWS` rows so every page keeps comfortable vertical
+/// breathing room and never crowds the bottom of the 320x200 canvas.
+const OPTION_ROW_HEIGHT: i32 = 13;
+const OPTION_HEADER_Y: i32 = 12;
+const OPTION_ROWS_START_Y: i32 = 32;
+const OPTION_VISIBLE_ROWS: usize = 11;
 const OPTION_CONTROL_GAP: i32 = 8;
-const OPTION_RIGHT_MARGIN: i32 = 8;
+const OPTION_RIGHT_MARGIN: i32 = 10;
 const MAX_SLIDER_CELLS: i32 = 16;
 
 const HU_FONTSTART: u8 = b'!'; // 33
@@ -64,6 +70,7 @@ enum MenuPage {
     NewGame,
     Options,
     Display,
+    Rendering,
     Gameplay,
     Sound,
     Keyboard,
@@ -80,6 +87,7 @@ enum MenuPage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OptionField {
     OpenDisplay,
+    OpenRendering,
     OpenGameplay,
     OpenSound,
     OpenKeyboard,
@@ -87,8 +95,12 @@ enum OptionField {
     OpenJoystick,
     EndGame,
     WindowMode,
-    AspectRatio,
+    Widescreen,
     Resolution,
+    ResolutionScale,
+    PixelScaling,
+    Vsync,
+    DynamicResolution,
     ScreenSize,
     Gamma,
     Messages,
@@ -97,6 +109,9 @@ enum OptionField {
     ShowFps,
     AnisoFlats,
     SkyProjection,
+    LightingMode,
+    Brightmaps,
+    StretchSky,
     AlwaysRun,
     SfxVolume,
     MusicVolume,
@@ -143,15 +158,26 @@ const OPTIONS_ENTRIES: &[OptionEntry] = &[
 
 const DISPLAY_ENTRIES: &[OptionEntry] = &[
     OptionEntry { field: OptionField::WindowMode, label: "Window Mode", alpha_key: 'w' },
-    OptionEntry { field: OptionField::AspectRatio, label: "Aspect Ratio", alpha_key: 'a' },
+    OptionEntry { field: OptionField::Widescreen, label: "Widescreen", alpha_key: 'i' },
     OptionEntry { field: OptionField::Resolution, label: "Resolution", alpha_key: 'r' },
-    OptionEntry { field: OptionField::ScreenSize, label: "Screen Size", alpha_key: 's' },
-    OptionEntry { field: OptionField::Gamma, label: "Gamma Correction", alpha_key: 'g' },
-    OptionEntry { field: OptionField::Messages, label: "Messages", alpha_key: 'm' },
+    OptionEntry { field: OptionField::ResolutionScale, label: "Resolution Scale", alpha_key: 'e' },
+    OptionEntry { field: OptionField::PixelScaling, label: "Pixel Scaling", alpha_key: 'x' },
+    OptionEntry { field: OptionField::Vsync, label: "VSync", alpha_key: 'v' },
+    OptionEntry { field: OptionField::DynamicResolution, label: "Dynamic Resolution", alpha_key: 'y' },
     OptionEntry { field: OptionField::UncappedFps, label: "Uncapped FPS", alpha_key: 'u' },
     OptionEntry { field: OptionField::FpsLimit, label: "FPS Limit", alpha_key: 'f' },
     OptionEntry { field: OptionField::ShowFps, label: "Show FPS", alpha_key: 'p' },
-    OptionEntry { field: OptionField::AnisoFlats, label: "Anisotropic Flats", alpha_key: 'n' },
+    OptionEntry { field: OptionField::ScreenSize, label: "Screen Size", alpha_key: 's' },
+    OptionEntry { field: OptionField::Gamma, label: "Gamma Correction", alpha_key: 'g' },
+    OptionEntry { field: OptionField::Messages, label: "Messages", alpha_key: 'm' },
+    OptionEntry { field: OptionField::OpenRendering, label: "Rendering...", alpha_key: 'n' },
+];
+
+const RENDERING_ENTRIES: &[OptionEntry] = &[
+    OptionEntry { field: OptionField::LightingMode, label: "Lighting Mode", alpha_key: 'l' },
+    OptionEntry { field: OptionField::Brightmaps, label: "Brightmaps", alpha_key: 'b' },
+    OptionEntry { field: OptionField::StretchSky, label: "Stretch Short Skies", alpha_key: 't' },
+    OptionEntry { field: OptionField::AnisoFlats, label: "Anisotropic Flats", alpha_key: 'a' },
     OptionEntry { field: OptionField::SkyProjection, label: "Sky Projection", alpha_key: 'k' },
 ];
 
@@ -199,6 +225,7 @@ fn option_entries(page: MenuPage) -> Option<&'static [OptionEntry]> {
     match page {
         MenuPage::Options => Some(OPTIONS_ENTRIES),
         MenuPage::Display => Some(DISPLAY_ENTRIES),
+        MenuPage::Rendering => Some(RENDERING_ENTRIES),
         MenuPage::Gameplay => Some(GAMEPLAY_ENTRIES),
         MenuPage::Sound => Some(SOUND_ENTRIES),
         MenuPage::Keyboard => Some(KEYBOARD_ENTRIES),
@@ -211,6 +238,7 @@ fn option_entries(page: MenuPage) -> Option<&'static [OptionEntry]> {
 fn option_page_title(page: MenuPage) -> &'static str {
     match page {
         MenuPage::Display => "Display",
+        MenuPage::Rendering => "Rendering",
         MenuPage::Gameplay => "Gameplay",
         MenuPage::Sound => "Sound",
         MenuPage::Keyboard => "Keyboard",
@@ -282,6 +310,7 @@ pub struct Menu {
     last_on_newgame: usize,
     last_on_options: usize,
     last_on_display: usize,
+    last_on_rendering: usize,
     last_on_gameplay: usize,
     last_on_sound: usize,
     last_on_keyboard: usize,
@@ -313,14 +342,24 @@ pub struct Menu {
     pub usegamma: usize,       // 0..=4 (`usegamma`)
     pub snd_channels: u8,      // 1..=8
     pub window_mode: WindowMode,
-    pub aspect_ratio: AspectRatio,
+    pub widescreen: bool,
     pub resolution_width: usize,
     pub resolution_height: usize,
+    pub resolution_scale: i32,
+    pub pixel_scaling: PixelScaling,
+    pub vsync: bool,
+    /// True once the user explicitly toggled VSync; keeps the auto 60/75 Hz
+    /// default separate from a manual preference in `default.cfg`.
+    pub vsync_manual: bool,
     pub uncapped_fps: bool,
     pub fps_limit: i32,
     pub show_fps: bool,
     pub aniso_flats: bool,
     pub sky_projection: SkyProjection,
+    pub lighting_mode: LightingMode,
+    pub brightmaps: bool,
+    pub stretch_sky: bool,
+    pub dynamic_resolution: bool,
     pub always_run: bool,
     pub key_right: i32,
     pub key_left: i32,
@@ -342,8 +381,15 @@ pub struct Menu {
     pub joyb_strafe: i32,
     pub joyb_speed: i32,
     pub joyb_use: i32,
-    /// Platform-reported available primary client area for resolution choices.
+    /// Platform-reported available client area (the largest window/presentation
+    /// target that fits) used to bound resolution choices.
     display_area: (usize, usize),
+    /// Detected active display bounds, used for aspect-ratio matching and
+    /// resolution family selection.
+    display_aspect: (usize, usize),
+    /// Configured/base internal render height at the active presentation
+    /// target and Resolution Scale (Dynamic Resolution needs > 400).
+    base_render_height: usize,
     /// Active keyboard-binding capture for the Keyboard submenu.
     key_capture: Option<OptionField>,
 
@@ -420,6 +466,7 @@ impl Menu {
             last_on_newgame: 2, // Vanilla default: Hurt me plenty (`hurtme`)
             last_on_options: 0,
             last_on_display: 0,
+            last_on_rendering: 0,
             last_on_gameplay: 0,
             last_on_sound: 0,
             last_on_keyboard: 0,
@@ -442,14 +489,22 @@ impl Menu {
             usegamma: 0,
             snd_channels: 8,
             window_mode: WindowMode::Windowed,
-            aspect_ratio: AspectRatio::Ratio4x3,
+            widescreen: true,
             resolution_width: 0,
             resolution_height: 0,
+            resolution_scale: 100,
+            pixel_scaling: PixelScaling::Nearest,
+            vsync: false,
+            vsync_manual: false,
             uncapped_fps: true,
             fps_limit: crate::timing::FPS_LIMIT_DEFAULT,
             show_fps: false,
             aniso_flats: false,
             sky_projection: SkyProjection::Cylindrical,
+            lighting_mode: LightingMode::TrueColor,
+            brightmaps: false,
+            stretch_sky: false,
+            dynamic_resolution: false,
             always_run: true,
             key_right: crate::config::KEY_RIGHTARROW,
             key_left: crate::config::KEY_LEFTARROW,
@@ -472,6 +527,8 @@ impl Menu {
             joyb_speed: 2,
             joyb_use: 3,
             display_area: (640, 480),
+            display_aspect: (640, 480),
+            base_render_height: 480,
             key_capture: None,
             message_text: None,
             message_needs_input: false,
@@ -505,30 +562,33 @@ impl Menu {
         self.usegamma = cfg.usegamma.clamp(0, 4) as usize;
         self.snd_channels = cfg.snd_channels.clamp(1, 8) as u8;
         self.window_mode = cfg.window_mode;
-        self.aspect_ratio = cfg.aspect_ratio;
+        self.widescreen = cfg.widescreen;
+        self.resolution_scale = normalize_resolution_scale(cfg.resolution_scale);
+        self.pixel_scaling = cfg.pixel_scaling;
+        self.vsync = cfg.vsync;
+        self.vsync_manual = cfg.vsync_manual;
         self.uncapped_fps = cfg.uncapped_fps;
         self.fps_limit = crate::timing::clamp_fps_limit(cfg.fps_limit);
         self.show_fps = cfg.show_fps;
         self.aniso_flats = cfg.aniso_flats;
         self.sky_projection = cfg.sky_projection;
+        self.lighting_mode = cfg.lighting_mode;
+        self.brightmaps = cfg.brightmaps;
+        self.stretch_sky = cfg.stretch_sky;
+        self.dynamic_resolution = cfg.dynamic_resolution;
         self.always_run = cfg.always_run;
         self.default_skill = cfg.default_skill.clamp(1, 5);
         self.fps_editor = None;
         self.display_area = display_area;
-        if self.aspect_ratio == AspectRatio::SystemNative {
+        self.display_aspect = display_area;
+        self.resolution_width = cfg.resolution_width.max(0) as usize;
+        self.resolution_height = cfg.resolution_height.max(0) as usize;
+        if !self.resolution_matches_selected_aspect(
+            self.resolution_width,
+            self.resolution_height,
+        ) {
             self.resolution_width = 0;
             self.resolution_height = 0;
-        } else {
-            self.resolution_width = cfg.resolution_width.max(0) as usize;
-            self.resolution_height = cfg.resolution_height.max(0) as usize;
-            if !resolution_matches_aspect(
-                self.resolution_width,
-                self.resolution_height,
-                self.aspect_ratio,
-            ) {
-                self.resolution_width = 0;
-                self.resolution_height = 0;
-            }
         }
         self.key_right = cfg.key_right;
         self.key_left = cfg.key_left;
@@ -571,23 +631,29 @@ impl Menu {
         cfg.usegamma = self.usegamma as i32;
         cfg.snd_channels = self.snd_channels as i32;
         cfg.window_mode = self.window_mode;
-        cfg.aspect_ratio = self.aspect_ratio;
+        cfg.widescreen = self.widescreen;
+        cfg.resolution_scale = normalize_resolution_scale(self.resolution_scale);
+        cfg.pixel_scaling = self.pixel_scaling;
+        cfg.vsync = self.vsync;
+        cfg.vsync_manual = self.vsync_manual;
         cfg.uncapped_fps = self.uncapped_fps;
         cfg.fps_limit = crate::timing::clamp_fps_limit(self.fps_limit);
         cfg.show_fps = self.show_fps;
         cfg.aniso_flats = self.aniso_flats;
         cfg.sky_projection = self.sky_projection;
+        cfg.lighting_mode = self.lighting_mode;
+        cfg.brightmaps = self.brightmaps;
+        cfg.stretch_sky = self.stretch_sky;
+        cfg.dynamic_resolution = self.dynamic_resolution;
         cfg.always_run = self.always_run;
         if self.boom_menu {
             cfg.default_skill = self.default_skill.clamp(1, 5);
         }
-        if self.aspect_ratio == AspectRatio::SystemNative
-            || self.resolution_width == 0
+        if self.resolution_width == 0
             || self.resolution_height == 0
-            || !resolution_matches_aspect(
+            || !self.resolution_matches_selected_aspect(
                 self.resolution_width,
                 self.resolution_height,
-                self.aspect_ratio,
             )
         {
             cfg.resolution_width = 0;
@@ -622,9 +688,66 @@ impl Menu {
     /// Resolution Auto label and choice list (for example after moving to
     /// another monitor or toggling fullscreen).
     pub fn set_display_area(&mut self, display_area: (usize, usize)) {
-        if self.display_area != display_area {
+        self.set_display_info(display_area, display_area);
+    }
+
+    /// Update the available fit area and the detected display aspect bounds.
+    /// `display_aspect` should come from the active monitor's full pixel
+    /// bounds; `display_area` is the maximum usable window client box.
+    pub fn set_display_info(&mut self, display_area: (usize, usize), display_aspect: (usize, usize)) {
+        if self.display_area != display_area || self.display_aspect != display_aspect {
             self.display_area = display_area;
+            self.display_aspect = display_aspect;
             self.mark_draw_dirty();
+        }
+    }
+
+    /// Update the configured/base internal render height (at the current
+    /// presentation target and Resolution Scale) used to grey out Dynamic
+    /// Resolution when the minimum adaptive height cannot be reached.
+    pub fn set_base_render_height(&mut self, height: usize) {
+        if self.base_render_height != height {
+            self.base_render_height = height;
+            self.mark_draw_dirty();
+        }
+    }
+
+    fn aspect_reference(&self) -> (usize, usize) {
+        if self.display_aspect.0 > 0 && self.display_aspect.1 > 0 {
+            self.display_aspect
+        } else {
+            self.display_area
+        }
+    }
+
+    fn resolution_matches_selected_aspect(&self, width: usize, height: usize) -> bool {
+        let aspect = self.aspect_reference();
+        resolution_matches_aspect(
+            width,
+            height,
+            self.widescreen,
+            aspect.0,
+            aspect.1,
+        )
+    }
+
+    fn resolution_fits_area(&self, width: usize, height: usize) -> bool {
+        width == 0 && height == 0
+            || (width > 0
+                && height > 0
+                && width <= self.display_area.0
+                && height <= self.display_area.1)
+    }
+
+    fn clear_resolution_if_invalid(&mut self) {
+        let w = self.resolution_width;
+        let h = self.resolution_height;
+        let aspect = self.aspect_reference();
+        if !resolution_matches_aspect(w, h, self.widescreen, aspect.0, aspect.1)
+            || !self.resolution_fits_area(w, h)
+        {
+            self.resolution_width = 0;
+            self.resolution_height = 0;
         }
     }
 
@@ -647,10 +770,17 @@ impl Menu {
         self.draw_revision = self.draw_revision.wrapping_add(1);
     }
 
-    /// Resolutions available for the currently selected aspect-ratio mode
-    /// (excluding the implicit Auto entry).
+    /// Resolutions available for the currently selected widescreen mode and
+    /// detected display aspect (excluding the implicit Auto entry).
     pub fn current_resolution_choices(&self) -> Vec<(usize, usize)> {
-        resolution_choices(self.aspect_ratio, self.display_area.0, self.display_area.1)
+        let aspect = self.aspect_reference();
+        resolution_choices(
+            self.widescreen,
+            self.display_area.0,
+            self.display_area.1,
+            aspect.0,
+            aspect.1,
+        )
     }
 
     fn resolution_choice_entries(&self) -> Vec<(usize, usize)> {
@@ -815,6 +945,7 @@ impl Menu {
             MenuPage::NewGame => self.last_on_newgame = self.item_on,
             MenuPage::Options => self.last_on_options = self.item_on,
             MenuPage::Display => self.last_on_display = self.item_on,
+            MenuPage::Rendering => self.last_on_rendering = self.item_on,
             MenuPage::Gameplay => self.last_on_gameplay = self.item_on,
             MenuPage::Sound => self.last_on_sound = self.item_on,
             MenuPage::Keyboard => self.last_on_keyboard = self.item_on,
@@ -837,6 +968,7 @@ impl Menu {
             MenuPage::NewGame => self.last_on_newgame,
             MenuPage::Options => self.last_on_options,
             MenuPage::Display => self.last_on_display,
+            MenuPage::Rendering => self.last_on_rendering,
             MenuPage::Gameplay => self.last_on_gameplay,
             MenuPage::Sound => self.last_on_sound,
             MenuPage::Keyboard => self.last_on_keyboard,
@@ -874,6 +1006,7 @@ impl Menu {
             }
             MenuPage::Options => Some(MenuPage::Main),
             MenuPage::Display
+            | MenuPage::Rendering
             | MenuPage::Gameplay
             | MenuPage::Sound
             | MenuPage::Keyboard
@@ -896,11 +1029,12 @@ impl Menu {
             MenuPage::Episode | MenuPage::NewGame => (48, 63),
             MenuPage::Options => (72, 48),
             MenuPage::Display
+            | MenuPage::Rendering
             | MenuPage::Gameplay
             | MenuPage::Sound
             | MenuPage::Keyboard
             | MenuPage::Mouse
-            | MenuPage::Joystick => (36, 44),
+            | MenuPage::Joystick => (36, OPTION_ROWS_START_Y),
             MenuPage::Load | MenuPage::Save => (80, 54),
             MenuPage::ReadThis1 => {
                 if self.mode == GameMode::Commercial {
@@ -966,12 +1100,17 @@ impl Menu {
                 .map(|e| {
                     let status = match e.field {
                         OptionField::Resolution
-                            if self.aspect_ratio == AspectRatio::SystemNative
-                                || self.window_mode == WindowMode::BorderlessFullscreen =>
+                            if self.window_mode == WindowMode::BorderlessFullscreen =>
                         {
                             0
                         }
                         OptionField::FpsLimit if !self.uncapped_fps => 0,
+                        OptionField::DynamicResolution
+                            if self.base_render_height
+                                <= super::dynamic_res::DRS_MIN_HEIGHT =>
+                        {
+                            0
+                        }
                         OptionField::ScreenSize | OptionField::Gamma => 2,
                         _ => 1,
                     };
@@ -980,6 +1119,14 @@ impl Menu {
                         patch: "",
                         alpha_key: e.alpha_key,
                     }
+                })
+                .collect(),
+            MenuPage::Rendering => RENDERING_ENTRIES
+                .iter()
+                .map(|e| MenuItemDef {
+                    status: 1,
+                    patch: "",
+                    alpha_key: e.alpha_key,
                 })
                 .collect(),
             MenuPage::Gameplay => GAMEPLAY_ENTRIES
@@ -1639,24 +1786,35 @@ impl Menu {
                 WindowMode::Windowed => "Windowed".to_string(),
                 WindowMode::BorderlessFullscreen => "Fullscreen".to_string(),
             },
-            OptionField::AspectRatio => self.aspect_ratio.label().to_string(),
+            OptionField::Widescreen => {
+                if self.widescreen { "ON" } else { "OFF" }.to_string()
+            }
             OptionField::Resolution => {
-                if self.aspect_ratio == AspectRatio::SystemNative {
-                    "N/A".to_string()
-                } else if self.window_mode == WindowMode::BorderlessFullscreen {
+                if self.window_mode == WindowMode::BorderlessFullscreen {
                     "WINDOWED ONLY".to_string()
                 } else if self.resolution_width == 0 || self.resolution_height == 0 {
+                    let aspect = self.aspect_reference();
                     let (w, h) = resolve_window_size(
-                        self.aspect_ratio,
+                        self.widescreen,
                         0,
                         0,
                         self.display_area.0,
                         self.display_area.1,
+                        aspect.0,
+                        aspect.1,
                     );
                     format!("AUTO ({}X{})", w, h)
                 } else {
                     format!("{}X{}", self.resolution_width, self.resolution_height)
                 }
+            }
+            OptionField::ResolutionScale => {
+                format!("{}%", normalize_resolution_scale(self.resolution_scale))
+            }
+            OptionField::PixelScaling => self.pixel_scaling.label().to_string(),
+            OptionField::Vsync => if self.vsync { "ON" } else { "OFF" }.to_string(),
+            OptionField::DynamicResolution => {
+                if self.dynamic_resolution { "ON" } else { "OFF" }.to_string()
             }
             OptionField::ScreenSize => format!("{}", self.screen_size),
             OptionField::Gamma => format!("{}", self.usegamma),
@@ -1678,6 +1836,9 @@ impl Menu {
                 if self.aniso_flats { "ON" } else { "OFF" }.to_string()
             }
             OptionField::SkyProjection => self.sky_projection.label().to_string(),
+            OptionField::LightingMode => self.lighting_mode.label().to_string(),
+            OptionField::Brightmaps => if self.brightmaps { "ON" } else { "OFF" }.to_string(),
+            OptionField::StretchSky => if self.stretch_sky { "ON" } else { "OFF" }.to_string(),
             OptionField::AlwaysRun => if self.always_run { "ON" } else { "OFF" }.to_string(),
             OptionField::SfxVolume => format!("{}", self.sfx_volume),
             OptionField::MusicVolume => format!("{}", self.music_volume),
@@ -1706,6 +1867,7 @@ impl Menu {
             OptionField::JoySpeed => joystick_button_name(self.joyb_speed),
             OptionField::JoyUse => joystick_button_name(self.joyb_use),
             OptionField::OpenDisplay
+            | OptionField::OpenRendering
             | OptionField::OpenGameplay
             | OptionField::OpenSound
             | OptionField::OpenKeyboard
@@ -1748,35 +1910,13 @@ impl Menu {
                 self.window_mode = next;
                 changed
             }
-            OptionField::AspectRatio => {
-                let current = self.aspect_ratio.as_i32();
-                let next = if dir == 0 {
-                    (current + 2) % 3
-                } else {
-                    (current + 1) % 3
-                };
-                let next = AspectRatio::from_i32(next);
-                if next == self.aspect_ratio {
-                    return false;
-                }
-                self.aspect_ratio = next;
-                if next == AspectRatio::SystemNative {
-                    self.resolution_width = 0;
-                    self.resolution_height = 0;
-                } else if !resolution_matches_aspect(
-                    self.resolution_width,
-                    self.resolution_height,
-                    next,
-                ) {
-                    self.resolution_width = 0;
-                    self.resolution_height = 0;
-                }
+            OptionField::Widescreen => {
+                self.widescreen = !self.widescreen;
+                self.clear_resolution_if_invalid();
                 true
             }
             OptionField::Resolution => {
-                if self.aspect_ratio == AspectRatio::SystemNative
-                    || self.window_mode == WindowMode::BorderlessFullscreen
-                {
+                if self.window_mode == WindowMode::BorderlessFullscreen {
                     return false;
                 }
                 let entries = self.resolution_choice_entries();
@@ -1795,6 +1935,41 @@ impl Menu {
                 let (w, h) = entries[next];
                 self.resolution_width = w;
                 self.resolution_height = h;
+                true
+            }
+            OptionField::ResolutionScale => {
+                let current = normalize_resolution_scale(self.resolution_scale);
+                let idx = RESOLUTION_SCALE_PRESETS
+                    .iter()
+                    .position(|&p| p == current)
+                    .unwrap_or(0);
+                let len = RESOLUTION_SCALE_PRESETS.len();
+                let next_idx = if dir == 0 {
+                    (idx + len - 1) % len
+                } else {
+                    (idx + 1) % len
+                };
+                let next = RESOLUTION_SCALE_PRESETS[next_idx];
+                let changed = next != self.resolution_scale;
+                self.resolution_scale = next;
+                changed
+            }
+            OptionField::PixelScaling => {
+                let next = match self.pixel_scaling {
+                    PixelScaling::Nearest => PixelScaling::Smooth,
+                    PixelScaling::Smooth => PixelScaling::Nearest,
+                };
+                let changed = next != self.pixel_scaling;
+                self.pixel_scaling = next;
+                changed
+            }
+            OptionField::Vsync => {
+                self.vsync = !self.vsync;
+                self.vsync_manual = true;
+                true
+            }
+            OptionField::DynamicResolution => {
+                self.dynamic_resolution = !self.dynamic_resolution;
                 true
             }
             OptionField::ScreenSize => {
@@ -1856,6 +2031,26 @@ impl Menu {
                 self.sky_projection = next;
                 changed
             }
+            OptionField::LightingMode => {
+                let current = self.lighting_mode.as_i32();
+                let next = if dir == 0 {
+                    (current + 3) % 4
+                } else {
+                    (current + 1) % 4
+                };
+                let next = LightingMode::from_i32(next);
+                let changed = next != self.lighting_mode;
+                self.lighting_mode = next;
+                changed
+            }
+            OptionField::Brightmaps => {
+                self.brightmaps = !self.brightmaps;
+                true
+            }
+            OptionField::StretchSky => {
+                self.stretch_sky = !self.stretch_sky;
+                true
+            }
             OptionField::AlwaysRun => {
                 self.always_run = !self.always_run;
                 true
@@ -1898,6 +2093,7 @@ impl Menu {
             }
             OptionField::JoySpeed => Self::step_i32(&mut self.joyb_speed, -1, 29, dir),
             OptionField::OpenDisplay
+            | OptionField::OpenRendering
             | OptionField::OpenGameplay
             | OptionField::OpenSound
             | OptionField::OpenKeyboard
@@ -1922,6 +2118,11 @@ impl Menu {
         match field {
             OptionField::OpenDisplay => {
                 self.setup_next_menu(MenuPage::Display);
+                self.pending_sound = Some(doom_sim::sound::SfxId::Pistol);
+                None
+            }
+            OptionField::OpenRendering => {
+                self.setup_next_menu(MenuPage::Rendering);
                 self.pending_sound = Some(doom_sim::sound::SfxId::Pistol);
                 None
             }
@@ -2079,6 +2280,7 @@ impl Menu {
             // Options submenus dispatch through `activate_option`.
             MenuPage::Options
             | MenuPage::Display
+            | MenuPage::Rendering
             | MenuPage::Gameplay
             | MenuPage::Sound
             | MenuPage::Keyboard
@@ -2125,6 +2327,20 @@ impl Menu {
         if let Some(p) = self.patches.get(name) {
             fb.draw_patch(pal_u32, x, y, p);
         }
+    }
+
+    /// Visible item range for a scrolling option page. Lists shorter than
+    /// `OPTION_VISIBLE_ROWS` show every row; longer lists keep the selected row
+    /// inside a fixed-height window centered as far as the list bounds allow.
+    fn option_scroll_window(item_on: usize, total: usize) -> (usize, usize) {
+        if total <= OPTION_VISIBLE_ROWS {
+            return (0, total);
+        }
+        let max_start = total - OPTION_VISIBLE_ROWS;
+        let start = item_on
+            .saturating_sub(OPTION_VISIBLE_ROWS / 2)
+            .min(max_start);
+        (start, start + OPTION_VISIBLE_ROWS)
     }
 
     /// Common left-aligned control column for all rows of the current menu,
@@ -2315,6 +2531,7 @@ impl Menu {
                 self.draw_patch(fb, pal_u32, 108, 15, "M_OPTTTL");
             }
             MenuPage::Display
+            | MenuPage::Rendering
             | MenuPage::Gameplay
             | MenuPage::Sound
             | MenuPage::Keyboard
@@ -2370,34 +2587,67 @@ impl Menu {
             .map(|e| self.option_control_x(ox, e))
             .unwrap_or(ox);
         let slider_cells = self.page_slider_cells(control_x);
+        let (scroll_start, scroll_end) = if text_options {
+            Self::option_scroll_window(self.item_on, items.len())
+        } else {
+            (0, items.len())
+        };
+        // Disabled entries use a dimmed/desaturated palette like Nugget's
+        // `cr_dark` menu translation, while remaining visible in place.
+        let disabled_pal = disabled_menu_palette(pal_u32);
         let mut y = oy;
-        for (i, item) in items.iter().enumerate() {
+        for (i, item) in items
+            .iter()
+            .enumerate()
+            .skip(scroll_start)
+            .take(scroll_end.saturating_sub(scroll_start))
+        {
+            let item_pal = if item.status == 0 {
+                &disabled_pal
+            } else {
+                pal_u32
+            };
             if let Some(entry) = entries.and_then(|e| e.get(i)) {
-                self.write_text(fb, pal_u32, ox, y, entry.label);
+                let row_y = if text_options {
+                    oy + (i - scroll_start) as i32 * row_height
+                } else {
+                    y
+                };
+                self.write_text(fb, item_pal, ox, row_y, entry.label);
                 if Self::is_slider_field(entry.field) {
                     if let Some((width, dot)) = self.slider_thermo(entry.field, slider_cells) {
-                        self.draw_thermo(fb, pal_u32, control_x, y, width, dot);
+                        self.draw_thermo(fb, item_pal, control_x, row_y, width, dot);
                     }
                 } else {
                     let value = if item.status == 0 && entry.field == OptionField::Resolution {
-                        if self.aspect_ratio == AspectRatio::SystemNative {
-                            "DISABLED".to_string()
-                        } else {
-                            self.option_value(OptionField::Resolution)
-                        }
+                        self.option_value(OptionField::Resolution)
                     } else {
                         self.option_value(entry.field)
                     };
                     if !value.is_empty() {
                         // Left-align every control in the menu-wide column
                         // computed from the longest label.
-                        self.write_text(fb, pal_u32, control_x, y, &value);
+                        self.write_text(fb, item_pal, control_x, row_y, &value);
                     }
                 }
             } else if !item.patch.is_empty() {
-                self.draw_patch(fb, pal_u32, ox, y, item.patch);
+                self.draw_patch(fb, item_pal, ox, y, item.patch);
             }
             y += row_height;
+        }
+        if text_options && items.len() > OPTION_VISIBLE_ROWS {
+            if scroll_start > 0 {
+                self.write_text(fb, pal_u32, VIRTUAL_WIDTH as i32 - 12, oy - 10, "^");
+            }
+            if scroll_end < items.len() {
+                self.write_text(
+                    fb,
+                    pal_u32,
+                    VIRTUAL_WIDTH as i32 - 12,
+                    oy + OPTION_VISIBLE_ROWS as i32 * row_height,
+                    "V",
+                );
+            }
         }
 
         // 4. Animated skull cursor
@@ -2406,14 +2656,34 @@ impl Menu {
         } else {
             "M_SKULL2"
         };
+        let cursor_row = if text_options {
+            self.item_on.saturating_sub(scroll_start) as i32
+        } else {
+            self.item_on as i32
+        };
         self.draw_patch(
             fb,
             pal_u32,
             ox + SKULL_X_OFF,
-            oy - 5 + (self.item_on as i32) * row_height,
+            oy - 5 + cursor_row * row_height,
             skull,
         );
     }
+}
+
+/// Dim and mostly desaturate a gamma-baked palette for disabled menu entries.
+/// Nugget draws disabled rows with `cr_dark` (`COLORMAP` row 15); the menu
+/// only receives packed RGB, so mix toward luma and darken to approximate it.
+fn disabled_menu_palette(pal_u32: &[u32; 256]) -> [u32; 256] {
+    std::array::from_fn(|i| {
+        let color = pal_u32[i];
+        let r = (color >> 16) & 0xFF;
+        let g = (color >> 8) & 0xFF;
+        let b = color & 0xFF;
+        let luma = (r * 77 + g * 150 + b * 29) >> 8;
+        let dim = |channel: u32| ((channel + 2 * luma) / 3) / 2;
+        (dim(r) << 16) | (dim(g) << 8) | dim(b)
+    })
 }
 
 #[cfg(test)]
@@ -2732,19 +3002,34 @@ mod tests {
         assert!(menu.handle_key(Key::Enter, true, true, false, 0).is_none());
     }
 
+    fn display_index(field: OptionField) -> usize {
+        DISPLAY_ENTRIES
+            .iter()
+            .position(|e| e.field == field)
+            .unwrap()
+    }
+
+    fn rendering_index(field: OptionField) -> usize {
+        RENDERING_ENTRIES
+            .iter()
+            .position(|e| e.field == field)
+            .unwrap()
+    }
+
+    fn open_rendering(menu: &mut Menu) {
+        open_submenu(menu, 0);
+        assert_eq!(menu.page, MenuPage::Display);
+        menu.item_on = display_index(OptionField::OpenRendering);
+        assert!(menu.handle_key(Key::Enter, true, true, false, 0).is_none());
+        assert_eq!(menu.page, MenuPage::Rendering);
+    }
+
     fn labels_for(page: MenuPage) -> Vec<&'static str> {
         option_entries(page)
             .unwrap()
             .iter()
             .map(|e| e.label)
             .collect()
-    }
-
-    fn display_index(field: OptionField) -> usize {
-        DISPLAY_ENTRIES
-            .iter()
-            .position(|e| e.field == field)
-            .unwrap()
     }
 
     #[test]
@@ -2754,16 +3039,19 @@ mod tests {
                 MenuPage::Display,
                 vec![
                     "Window Mode",
-                    "Aspect Ratio",
+                    "Widescreen",
                     "Resolution",
-                    "Screen Size",
-                    "Gamma Correction",
-                    "Messages",
+                    "Resolution Scale",
+                    "Pixel Scaling",
+                    "VSync",
+                    "Dynamic Resolution",
                     "Uncapped FPS",
                     "FPS Limit",
                     "Show FPS",
-                    "Anisotropic Flats",
-                    "Sky Projection",
+                    "Screen Size",
+                    "Gamma Correction",
+                    "Messages",
+                    "Rendering...",
                 ],
             ),
             (MenuPage::Gameplay, vec!["Always Run"]),
@@ -2841,6 +3129,32 @@ mod tests {
             assert_eq!(menu.page, MenuPage::Options);
         }
 
+        // Rendering is reached from the Display page's final entry.
+        let mut menu = test_menu();
+        open_submenu(&mut menu, 0);
+        assert_eq!(menu.page, MenuPage::Display);
+        let rendering_index = display_index(OptionField::OpenRendering);
+        menu.item_on = rendering_index;
+        assert!(menu.handle_key(Key::Enter, true, true, false, 0).is_none());
+        assert_eq!(menu.page, MenuPage::Rendering);
+        assert_eq!(
+            labels_for(MenuPage::Rendering),
+            vec![
+                "Lighting Mode",
+                "Brightmaps",
+                "Stretch Short Skies",
+                "Anisotropic Flats",
+                "Sky Projection",
+            ]
+        );
+        let count = menu.page_items().len();
+        for _ in 0..count {
+            assert!(menu.handle_key(Key::Down, true, true, false, 0).is_none());
+        }
+        assert_eq!(menu.item_on, 0);
+        assert!(menu.handle_key(Key::Backspace, true, true, false, 0).is_none());
+        assert_eq!(menu.page, MenuPage::Options);
+
         // End Game is the seventh option and prompts for confirmation in game.
         let mut menu = test_menu();
         open_options(&mut menu);
@@ -2866,8 +3180,16 @@ mod tests {
         assert_eq!(menu.mouse_sensitivity, 5);
         assert_eq!(menu.usegamma, 0);
         assert_eq!(menu.window_mode, WindowMode::Windowed);
-        assert_eq!(menu.aspect_ratio, AspectRatio::Ratio4x3);
+        assert!(menu.widescreen);
+        assert_eq!(menu.resolution_scale, 100);
+        assert_eq!(menu.pixel_scaling, PixelScaling::Nearest);
+        assert!(!menu.vsync);
+        assert!(!menu.vsync_manual);
         assert_eq!((menu.resolution_width, menu.resolution_height), (0, 0));
+        assert_eq!(menu.lighting_mode, LightingMode::TrueColor);
+        assert!(!menu.brightmaps);
+        assert!(!menu.stretch_sky);
+        assert!(!menu.dynamic_resolution);
         assert!(!menu.show_fps);
         assert!(!menu.aniso_flats);
         assert_eq!(menu.sky_projection, SkyProjection::Cylindrical);
@@ -2893,7 +3215,15 @@ mod tests {
         cfg.usegamma = 4;
         cfg.snd_channels = 5;
         cfg.window_mode = WindowMode::BorderlessFullscreen;
-        cfg.aspect_ratio = AspectRatio::Ratio16x9;
+        cfg.widescreen = true;
+        cfg.resolution_scale = 50;
+        cfg.pixel_scaling = PixelScaling::Smooth;
+        cfg.vsync = true;
+        cfg.vsync_manual = true;
+        cfg.lighting_mode = LightingMode::Vanilla;
+        cfg.brightmaps = true;
+        cfg.stretch_sky = true;
+        cfg.dynamic_resolution = true;
         cfg.resolution_width = 1280;
         cfg.resolution_height = 720;
         cfg.show_fps = true;
@@ -2929,7 +3259,15 @@ mod tests {
         assert_eq!(menu.usegamma, 4);
         assert_eq!(menu.snd_channels, 5);
         assert_eq!(menu.window_mode, WindowMode::BorderlessFullscreen);
-        assert_eq!(menu.aspect_ratio, AspectRatio::Ratio16x9);
+        assert!(menu.widescreen);
+        assert_eq!(menu.resolution_scale, 50);
+        assert_eq!(menu.pixel_scaling, PixelScaling::Smooth);
+        assert!(menu.vsync);
+        assert!(menu.vsync_manual);
+        assert_eq!(menu.lighting_mode, LightingMode::Vanilla);
+        assert!(menu.brightmaps);
+        assert!(menu.stretch_sky);
+        assert!(menu.dynamic_resolution);
         assert_eq!((menu.resolution_width, menu.resolution_height), (1280, 720));
         assert!(menu.show_fps);
         assert!(menu.aniso_flats);
@@ -2955,8 +3293,8 @@ mod tests {
     fn display_anisotropic_flats_toggles_and_roundtrips() {
         let mut menu = test_menu();
         menu.sync_from_config(&DoomConfig::default(), (1920, 1080));
-        open_submenu(&mut menu, 0);
-        let aniso_index = display_index(OptionField::AnisoFlats);
+        open_rendering(&mut menu);
+        let aniso_index = rendering_index(OptionField::AnisoFlats);
         assert_eq!(menu.option_value(OptionField::AnisoFlats), "OFF");
 
         menu.item_on = aniso_index;
@@ -2972,9 +3310,9 @@ mod tests {
         );
         assert!(!menu.aniso_flats);
 
-        // Alpha shortcut 'n' selects Anisotropic Flats within Display.
+        // Alpha shortcut 'a' selects Anisotropic Flats within Rendering.
         menu.item_on = 0;
-        assert_eq!(menu.handle_key(Key::Char('n'), true, true, false, 0), None);
+        assert_eq!(menu.handle_key(Key::Char('a'), true, true, false, 0), None);
         assert_eq!(menu.item_on, aniso_index);
 
         let mut cfg = DoomConfig::default();
@@ -2996,8 +3334,8 @@ mod tests {
     fn display_sky_projection_cycles_labels_and_roundtrips() {
         let mut menu = test_menu();
         menu.sync_from_config(&DoomConfig::default(), (1920, 1080));
-        open_submenu(&mut menu, 0);
-        let index = display_index(OptionField::SkyProjection);
+        open_rendering(&mut menu);
+        let index = rendering_index(OptionField::SkyProjection);
         assert_eq!(menu.option_value(OptionField::SkyProjection), "CYLINDRICAL");
 
         menu.item_on = index;
@@ -3024,7 +3362,7 @@ mod tests {
         );
         assert_eq!(menu.sky_projection, SkyProjection::Vanilla);
 
-        // Alpha shortcut 'k' selects Sky Projection within Display.
+        // Alpha shortcut 'k' selects Sky Projection within Rendering.
         menu.item_on = 0;
         assert_eq!(menu.handle_key(Key::Char('k'), true, true, false, 0), None);
         assert_eq!(menu.item_on, index);
@@ -3092,9 +3430,12 @@ mod tests {
         open_submenu(&mut menu, 0);
         assert_eq!(menu.page, MenuPage::Display);
         let window_index = display_index(OptionField::WindowMode);
-        let aspect_index = display_index(OptionField::AspectRatio);
+        let widescreen_index = display_index(OptionField::Widescreen);
         let res_index = display_index(OptionField::Resolution);
-        let screen_index = display_index(OptionField::ScreenSize);
+        let scale_index = display_index(OptionField::ResolutionScale);
+        let scaling_index = display_index(OptionField::PixelScaling);
+        let vsync_index = display_index(OptionField::Vsync);
+        let dyn_index = display_index(OptionField::DynamicResolution);
         assert_eq!(menu.item_on, window_index);
 
         // Window Mode cycles Windowed -> Fullscreen -> Windowed; Resolution is
@@ -3110,6 +3451,10 @@ mod tests {
         assert_eq!(menu.option_value(OptionField::Resolution), "WINDOWED ONLY");
         menu.item_on = res_index;
         assert_eq!(menu.handle_key(Key::Right, true, true, false, 0), None);
+        // Disabled Resolution is skipped by navigation.
+        menu.item_on = widescreen_index;
+        assert!(menu.handle_key(Key::Down, true, true, false, 0).is_none());
+        assert_eq!(menu.item_on, scale_index);
         menu.item_on = window_index;
         assert_eq!(
             menu.handle_key(Key::Left, true, true, false, 0),
@@ -3118,16 +3463,34 @@ mod tests {
         assert_eq!(menu.window_mode, WindowMode::Windowed);
         assert_eq!(menu.page_items()[res_index].status, 1);
 
-        // Aspect Ratio cycles 4:3 -> 16:9 -> System Native -> 4:3.
-        menu.item_on = aspect_index;
+        // Widescreen is a simple ON/OFF toggle; Auto resolution lists follow
+        // the active policy (4:3 when OFF, 16:9 when ON on a 16:9 display).
+        assert!(menu.widescreen);
+        assert_eq!(menu.option_value(OptionField::Widescreen), "ON");
+        menu.item_on = widescreen_index;
+        assert_eq!(
+            menu.handle_key(Key::Enter, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert!(!menu.widescreen);
+        assert_eq!(menu.option_value(OptionField::Widescreen), "OFF");
+
+        menu.item_on = res_index;
         assert_eq!(
             menu.handle_key(Key::Right, true, true, false, 0),
             Some(MenuCommand::SettingsChanged)
         );
-        assert_eq!(menu.aspect_ratio, AspectRatio::Ratio16x9);
-        assert_eq!(menu.option_value(OptionField::AspectRatio), "16:9");
+        assert_eq!((menu.resolution_width, menu.resolution_height), (1440, 1080));
 
-        // Resolution is enabled for 16:9 and cycles Auto -> largest fit.
+        menu.item_on = widescreen_index;
+        assert_eq!(
+            menu.handle_key(Key::Right, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert!(menu.widescreen);
+        // A 4:3 resolution becomes invalid when Widescreen turns ON.
+        assert_eq!((menu.resolution_width, menu.resolution_height), (0, 0));
+
         menu.item_on = res_index;
         assert_eq!(menu.page_items()[res_index].status, 1);
         assert_eq!(
@@ -3136,25 +3499,63 @@ mod tests {
         );
         assert_eq!((menu.resolution_width, menu.resolution_height), (1920, 1080));
 
-        // Switching to System Native resets resolution and disables the row.
-        menu.item_on = aspect_index;
+        // Resolution Scale cycles the fixed percent presets and wraps.
+        assert_eq!(menu.option_value(OptionField::ResolutionScale), "100%");
+        menu.item_on = scale_index;
         assert_eq!(
             menu.handle_key(Key::Right, true, true, false, 0),
             Some(MenuCommand::SettingsChanged)
         );
-        assert_eq!(menu.aspect_ratio, AspectRatio::SystemNative);
-        assert_eq!((menu.resolution_width, menu.resolution_height), (0, 0));
-        assert_eq!(menu.page_items()[res_index].status, 0);
-        assert_eq!(menu.option_value(OptionField::Resolution), "N/A");
-        menu.item_on = res_index;
+        assert_eq!(menu.resolution_scale, 75);
+        assert_eq!(menu.option_value(OptionField::ResolutionScale), "75%");
+        assert_eq!(
+            menu.handle_key(Key::Left, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert_eq!(menu.resolution_scale, 100);
+
+        // Pixel Scaling toggles NEAREST/SMOOTH.
+        assert_eq!(menu.option_value(OptionField::PixelScaling), "NEAREST");
+        menu.item_on = scaling_index;
         assert_eq!(
             menu.handle_key(Key::Right, true, true, false, 0),
-            None
+            Some(MenuCommand::SettingsChanged)
         );
-        // Disabled Resolution is skipped by navigation.
-        menu.item_on = aspect_index;
-        assert!(menu.handle_key(Key::Down, true, true, false, 0).is_none());
-        assert_eq!(menu.item_on, screen_index);
+        assert_eq!(menu.pixel_scaling, PixelScaling::Smooth);
+        assert_eq!(menu.option_value(OptionField::PixelScaling), "SMOOTH");
+        assert_eq!(
+            menu.handle_key(Key::Left, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert_eq!(menu.pixel_scaling, PixelScaling::Nearest);
+
+        // VSync toggles and marks the choice as a manual override.
+        assert!(!menu.vsync);
+        assert!(!menu.vsync_manual);
+        menu.item_on = vsync_index;
+        assert_eq!(
+            menu.handle_key(Key::Enter, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert!(menu.vsync);
+        assert!(menu.vsync_manual);
+        assert_eq!(menu.option_value(OptionField::Vsync), "ON");
+        assert_eq!(
+            menu.handle_key(Key::Enter, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert!(!menu.vsync);
+        assert!(menu.vsync_manual);
+        assert_eq!(menu.option_value(OptionField::Vsync), "OFF");
+
+        // Dynamic Resolution toggles.
+        menu.item_on = dyn_index;
+        assert_eq!(
+            menu.handle_key(Key::Enter, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert!(menu.dynamic_resolution);
+        assert_eq!(menu.option_value(OptionField::DynamicResolution), "ON");
 
         // Gamma slider clamped to 0..4.
         let gamma_index = display_index(OptionField::Gamma);
@@ -3181,6 +3582,7 @@ mod tests {
         for page in [
             MenuPage::Options,
             MenuPage::Display,
+            MenuPage::Rendering,
             MenuPage::Gameplay,
             MenuPage::Sound,
             MenuPage::Keyboard,
@@ -3200,6 +3602,102 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_resolution_disables_at_min_height_and_greys_row() {
+        use crate::render::{test_solid_patch, FrameLayout};
+
+        let mut stack = WadStack::new();
+        // Distinct solid glyphs for the label's 'A' and value's 'O'.
+        stack.add_single_lump("STCFN065", test_solid_patch(4, 8, 0, 0, 7));
+        stack.add_single_lump("STCFN079", test_solid_patch(4, 8, 0, 0, 7));
+        let mut menu = Menu::load(&stack, GameMode::Doom1);
+        menu.sync_from_config(&DoomConfig::default(), (1920, 1080));
+        open_submenu(&mut menu, 0);
+        assert_eq!(menu.page, MenuPage::Display);
+        let dyn_index = display_index(OptionField::DynamicResolution);
+        let uncapped_index = display_index(OptionField::UncappedFps);
+        let vsync_index = display_index(OptionField::Vsync);
+
+        menu.set_base_render_height(480);
+        assert_eq!(menu.page_items()[dyn_index].status, 1);
+        let revision = menu.draw_revision();
+        menu.set_base_render_height(480);
+        assert_eq!(menu.draw_revision(), revision);
+        menu.set_base_render_height(400);
+        assert_ne!(menu.draw_revision(), revision);
+        assert_eq!(menu.page_items()[dyn_index].status, 0);
+
+        // Disabled row is skipped by navigation and cannot be activated.
+        menu.item_on = vsync_index;
+        assert!(menu.handle_key(Key::Down, true, true, false, 0).is_none());
+        assert_eq!(menu.item_on, uncapped_index);
+        menu.item_on = dyn_index;
+        assert_eq!(
+            menu.handle_key(Key::Enter, true, true, false, 0),
+            None
+        );
+        assert_eq!(menu.handle_key(Key::Right, true, true, false, 0), None);
+        assert_eq!(menu.handle_key(Key::Left, true, true, false, 0), None);
+        assert!(!menu.dynamic_resolution);
+
+        // Raising the base height re-enables the row and the setting.
+        menu.set_base_render_height(480);
+        assert_eq!(menu.page_items()[dyn_index].status, 1);
+        assert_eq!(
+            menu.handle_key(Key::Enter, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert!(menu.dynamic_resolution);
+        assert_eq!(
+            menu.handle_key(Key::Enter, true, true, false, 0),
+            Some(MenuCommand::SettingsChanged)
+        );
+        assert!(!menu.dynamic_resolution);
+
+        // Disabled label and value both use the dimmed palette.
+        let pal = test_pal_u32();
+        let dim = disabled_menu_palette(&pal);
+        assert_ne!(dim[7], pal[7]);
+        let (ox, oy) = menu.page_origin();
+        let row_y = oy + dyn_index as i32 * OPTION_ROW_HEIGHT;
+        let label_x = ox + menu.string_width("DYN");
+        let value_x = menu.option_control_x(ox, DISPLAY_ENTRIES);
+        let layout = FrameLayout::with_widescreen(320, 240, false);
+        let lx = layout.virtual_x_to_target(label_x);
+        let ly = layout.virtual_y_to_target(row_y);
+        let vx = layout.virtual_x_to_target(value_x);
+        let sentinel = 0x00DEADBE;
+
+        let mut fb = Framebuffer::with_size_and_widescreen(320, 240, false);
+        menu.item_on = 0;
+        menu.set_base_render_height(480);
+        fb.clear_u32(sentinel);
+        menu.draw(&mut fb, &pal);
+        assert_eq!(fb.pixels[ly * 320 + lx], pal[7]);
+        assert_eq!(fb.pixels[ly * 320 + vx], pal[7]);
+
+        fb.clear_u32(sentinel);
+        menu.set_base_render_height(400);
+        menu.draw(&mut fb, &pal);
+        assert_eq!(fb.pixels[ly * 320 + lx], dim[7]);
+        assert_eq!(fb.pixels[ly * 320 + vx], dim[7]);
+    }
+
+    #[test]
+    fn option_lists_scroll_inside_fixed_eleven_row_window() {
+        assert_eq!(OPTION_VISIBLE_ROWS, 11);
+        assert!(OPTION_ROWS_START_Y
+            + OPTION_VISIBLE_ROWS as i32 * OPTION_ROW_HEIGHT
+            <= crate::render::VIRTUAL_HEIGHT as i32);
+        assert_eq!(DISPLAY_ENTRIES.len(), 14);
+        assert_eq!(Menu::option_scroll_window(0, 14), (0, 11));
+        assert_eq!(Menu::option_scroll_window(5, 14), (0, 11));
+        assert_eq!(Menu::option_scroll_window(6, 14), (1, 12));
+        assert_eq!(Menu::option_scroll_window(10, 14), (3, 14));
+        assert_eq!(Menu::option_scroll_window(13, 14), (3, 14));
+        assert_eq!(Menu::option_scroll_window(2, 5), (0, 5));
+    }
+
+    #[test]
     fn display_uncapped_fps_and_writable_limit_editor() {
         let mut menu = test_menu();
         menu.sync_from_config(&DoomConfig::default(), (1920, 1080));
@@ -3207,7 +3705,8 @@ mod tests {
         let uncapped_index = display_index(OptionField::UncappedFps);
         let fps_index = display_index(OptionField::FpsLimit);
         let show_index = display_index(OptionField::ShowFps);
-        assert_eq!(menu.page_items().len(), 11);
+        assert_eq!(menu.page_items().len(), DISPLAY_ENTRIES.len());
+        assert_eq!(menu.page_items().len(), 14);
         assert_eq!(menu.option_value(OptionField::UncappedFps), "ON");
         assert_eq!(menu.option_value(OptionField::FpsLimit), "120");
         assert_eq!(menu.page_items()[fps_index].status, 1);
@@ -3321,7 +3820,7 @@ mod tests {
         menu.sync_from_config(&DoomConfig::default(), (1920, 1080));
         open_submenu(&mut menu, 0);
         let show_index = display_index(OptionField::ShowFps);
-        assert_eq!(show_index, 8);
+        assert_eq!(show_index, 9);
         assert_eq!(menu.page_items()[show_index].status, 1);
         assert_eq!(menu.option_value(OptionField::ShowFps), "OFF");
         assert!(!menu.show_fps);
@@ -3374,7 +3873,7 @@ mod tests {
         menu.write_to_config(&mut written);
         assert!(written.show_fps);
 
-        // Layout check: ninth row stays inside the 320x200 virtual canvas.
+        // Layout check: tenth row stays inside the 320x200 virtual canvas.
         let (_, oy) = menu.page_origin();
         let row_bottom = oy + show_index as i32 * OPTION_ROW_HEIGHT + 8;
         assert!(row_bottom <= 200);
@@ -3384,20 +3883,9 @@ mod tests {
     fn display_resolution_labels_report_presentation_target_by_aspect() {
         let mut menu = test_menu();
         let mut cfg = DoomConfig::default();
+        cfg.widescreen = true;
         menu.sync_from_config(&cfg, (1920, 1080));
-        // 4:3 Auto picks the largest exact 4:3 presentation target.
-        assert_eq!(
-            menu.option_value(OptionField::Resolution),
-            "AUTO (1440X1080)"
-        );
-        assert!(menu.current_resolution_choices().contains(&(1440, 1080)));
-
-        // 16:9 Auto picks the largest exact 16:9 presentation target (and
-        // resolution choices are 16:9 targets, not 4:3 render sizes).
-        cfg.aspect_ratio = AspectRatio::Ratio16x9;
-        cfg.resolution_width = 0;
-        cfg.resolution_height = 0;
-        menu.sync_from_config(&cfg, (1920, 1080));
+        // Widescreen ON on a 16:9 display picks the full 16:9 target.
         assert_eq!(
             menu.option_value(OptionField::Resolution),
             "AUTO (1920X1080)"
@@ -3405,16 +3893,33 @@ mod tests {
         assert!(menu.current_resolution_choices().contains(&(1920, 1080)));
         assert!(!menu.current_resolution_choices().contains(&(1440, 1080)));
 
-        // System Native uses the available native target and disables Resolution.
-        cfg.aspect_ratio = AspectRatio::SystemNative;
-        menu.sync_from_config(&cfg, (1366, 768));
-        assert_eq!(menu.option_value(OptionField::Resolution), "N/A");
-        assert!(menu.current_resolution_choices().is_empty());
+        // Widescreen OFF picks the largest exact 4:3 presentation target.
+        cfg.widescreen = false;
+        cfg.resolution_width = 0;
+        cfg.resolution_height = 0;
+        menu.sync_from_config(&cfg, (1920, 1080));
+        assert_eq!(
+            menu.option_value(OptionField::Resolution),
+            "AUTO (1440X1080)"
+        );
+        assert!(menu.current_resolution_choices().contains(&(1440, 1080)));
+        assert!(!menu.current_resolution_choices().contains(&(1920, 1080)));
+
+        // 5:4 display with Widescreen ON letterboxes to 4:3 choices.
+        cfg.widescreen = true;
+        menu.sync_from_config(&cfg, (1280, 1024));
+        menu.set_display_info((1280, 1024), (1280, 1024));
+        assert_eq!(
+            menu.option_value(OptionField::Resolution),
+            "AUTO (1280X960)"
+        );
+        assert!(menu.current_resolution_choices().contains(&(1280, 960)));
+        assert!(!menu.current_resolution_choices().contains(&(1280, 1024)));
 
         // Fullscreen covers the monitor target; Resolution is windowed-only but
         // its remembered windowed specification remains intact.
         cfg.window_mode = WindowMode::BorderlessFullscreen;
-        cfg.aspect_ratio = AspectRatio::Ratio16x9;
+        cfg.widescreen = true;
         cfg.resolution_width = 1280;
         cfg.resolution_height = 720;
         menu.sync_from_config(&cfg, (1920, 1080));
@@ -3426,7 +3931,7 @@ mod tests {
     fn window_mode_remembers_windowed_resolution_and_roundtrips_config() {
         let mut cfg = DoomConfig::default();
         cfg.window_mode = WindowMode::BorderlessFullscreen;
-        cfg.aspect_ratio = AspectRatio::Ratio16x9;
+        cfg.widescreen = true;
         cfg.resolution_width = 1280;
         cfg.resolution_height = 720;
         let mut menu = test_menu();
@@ -3442,7 +3947,7 @@ mod tests {
         let mut written = DoomConfig::default();
         menu.write_to_config(&mut written);
         assert_eq!(written.window_mode, WindowMode::BorderlessFullscreen);
-        assert_eq!(written.aspect_ratio, AspectRatio::Ratio16x9);
+        assert!(written.widescreen);
         assert_eq!((written.resolution_width, written.resolution_height), (1280, 720));
         let text = written.to_vanilla_string();
         let mut loaded = DoomConfig::default();
@@ -3655,7 +4160,7 @@ mod tests {
             assert!(dot >= 0 && dot < 16);
         }
         assert!(!Menu::is_slider_field(OptionField::Messages));
-        assert!(!Menu::is_slider_field(OptionField::AspectRatio));
+        assert!(!Menu::is_slider_field(OptionField::Widescreen));
         // Sound channels 1..=8 spans the full thermometer length.
         menu.snd_channels = 1;
         assert_eq!(
@@ -3668,9 +4173,9 @@ mod tests {
             Some((16, 15))
         );
         // Per-menu sliders share one length that fits the menu's control column.
-        assert_eq!(menu.page_slider_cells(216), 10);
+        assert_eq!(menu.page_slider_cells(216), 9);
         assert_eq!(menu.page_slider_cells(150), 16);
-        assert!(216 + 16 + 10 * 8 <= VIRTUAL_WIDTH as i32 - OPTION_RIGHT_MARGIN);
+        assert!(216 + 16 + 9 * 8 <= VIRTUAL_WIDTH as i32 - OPTION_RIGHT_MARGIN);
         // Control column follows the longest label in that menu.
         let entries = option_entries(MenuPage::Mouse).unwrap();
         let ox = menu.page_origin().0;

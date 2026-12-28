@@ -530,8 +530,8 @@ impl Automap {
         let rect = layout.automap_rect();
         let f_x = rect.x as i32;
         let f_y = rect.y as i32;
-        let f_w = rect.width.max(1) as i32;
-        let f_h = rect.height.max(1) as i32;
+        let f_w = rect.width.min(layout.target_width).max(1) as i32;
+        let f_h = rect.height.min(layout.target_height).max(1) as i32;
         if self.f_x != f_x || self.f_y != f_y || self.f_w != f_w || self.f_h != f_h {
             self.f_x = f_x;
             self.f_y = f_y;
@@ -622,11 +622,16 @@ impl Automap {
         body: &PlayerBody,
         fb_width: usize,
         fb_height: usize,
+        widescreen: bool,
     ) {
         if self.active {
             self.stop();
         }
-        if self.set_window_size(FrameLayout::new(fb_width, fb_height)) {
+        if self.set_window_size(FrameLayout::with_widescreen(
+            fb_width,
+            fb_height,
+            widescreen,
+        )) {
             // Recompute level bounds/zoom for the new native window.
             self.last_level = -1;
             self.last_episode = -1;
@@ -884,6 +889,7 @@ impl Automap {
         cheats_allowed: bool,
         fb_width: usize,
         fb_height: usize,
+        widescreen: bool,
     ) -> bool {
         let Some(byte) = key_to_doom_byte(key) else {
             return false;
@@ -891,7 +897,15 @@ impl Automap {
 
         if !self.active {
             if byte == KEY_TAB {
-                self.start(episode, map, level, body, fb_width, fb_height);
+                self.start(
+                    episode,
+                    map,
+                    level,
+                    body,
+                    fb_width,
+                    fb_height,
+                    widescreen,
+                );
                 true
             } else {
                 false
@@ -1907,7 +1921,7 @@ mod tests {
         // Real AMMNUM patches are 3x5 in the IWADs while Vanilla bounds-checks
         // against a hardcoded 5x6; preserve the actual patch draw size.
         am.marknums[0] = Some(crate::render::test_solid_patch(3, 5, 0, 0, 200));
-        am.start(1, 1, &level, &body, fb_w, fb_h);
+        am.start(1, 1, &level, &body, fb_w, fb_h, true);
         am.markpoints[0] = mp(0, 0);
         am.markpointnum = 1;
         am.draw(&mut fb, &pal, &level, &body, &mapped);
@@ -2074,7 +2088,7 @@ mod tests {
             let mut fb = Framebuffer::new(fb_w, fb_h);
             fb.clear_u32(sentinel);
             let mut am = Automap::new();
-            am.start(1, 1, &level, &body, fb_w, fb_h);
+            am.start(1, 1, &level, &body, fb_w, fb_h, true);
             am.grid = true;
             am.draw(&mut fb, &pal, &level, &body, &mapped);
             assert_eq!((am.f_x, am.f_y), (0, layout.content.y as i32));
@@ -2122,7 +2136,7 @@ mod tests {
         let mapped = vec![true; level.lines.len()];
         let mut fb = Framebuffer::new(1920, 1080);
         let mut am = Automap::new();
-        am.start(1, 1, &level, &body, 1920, 1080);
+        am.start(1, 1, &level, &body, 1920, 1080, true);
 
         let mut frame = RenderFrameState::default();
         frame.view_x = 64.0;
@@ -2228,7 +2242,7 @@ mod tests {
         for (fb_w, fb_h) in [(1920usize, 1080usize), (320, 200)] {
             let mut fb = Framebuffer::new(fb_w, fb_h);
             let mut am = Automap::new();
-            am.start(1, 1, &level, &body, fb_w, fb_h);
+            am.start(1, 1, &level, &body, fb_w, fb_h, true);
             assert!(am.m_w.0 > 0, "{fb_w}x{fb_h} m_w overflow: {}", am.m_w.0);
             assert!(am.m_h.0 > 0, "{fb_w}x{fb_h} m_h overflow: {}", am.m_h.0);
             assert!(am.m_x2 > am.m_x);

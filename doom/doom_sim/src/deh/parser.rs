@@ -2,8 +2,9 @@
 //!
 //! This is a safe transcription of `prboom2/src/d_deh.c`'s parser behavior.
 //! It intentionally keeps the line-buffer sizing, `fgets`/lump EOF, `deh_GetData`
-//! key-dropping, and BEX re-dispatch quirks, while bounds-checking every array
-//! index instead of expanding engine tables.
+//! key-dropping, and BEX re-dispatch quirks, while bounds-checking all fixed
+//! array indices; extended DeH Thing/Frame records go to side tables under
+//! `DehParserOptions::extended_tables`.
 
 use super::tables::{
     ascii_equals_ci, lookup_bex_pointer, lookup_deh_cheat, sfx_from_index,
@@ -876,9 +877,15 @@ impl<'s, 't, 'r> Parser<'s, 't, 'r> {
                 return;
             }
         };
-        if indexnum < 1 || (indexnum as usize) > NUMMOBJTYPES {
+        if indexnum < 1
+            || ((indexnum as usize) > NUMMOBJTYPES && !self.options.extended_tables)
+        {
             self.warn(frame, format!("Bad thing number {}", indexnum));
             self.skip_block(frame, header);
+            return;
+        }
+        if (indexnum as usize) > NUMMOBJTYPES {
+            self.deh_proc_extended_thing(frame, header, indexnum);
             return;
         }
         let idx = (indexnum - 1) as usize;
@@ -892,73 +899,9 @@ impl<'s, 't, 'r> Parser<'s, 't, 'r> {
             }
             let key = pair.key.clone();
             if self.key_eq(&key, "Bits") {
-                if pair.okrc == 1 {
-                    let raw_bits = pair.value as u32;
-                    let supported_mask = if self.options.boom_mobj_flags {
-                        0x8fff_ffff
-                    } else {
-                        0x0fff_ffff
-                    };
-                    let supported = raw_bits & supported_mask;
-                    if raw_bits & !supported_mask != 0 {
-                        self.warn(
-                            frame,
-                            format!(
-                                "Thing {} Bits: deferred/unsupported flags 0x{:08X} ignored",
-                                indexnum,
-                                raw_bits & !supported_mask
-                            ),
-                        );
-                    }
-                    self.tables.mobjinfo[idx].flags = supported;
-                    self.tables.mobj_flags_edited[idx] = true;
-                } else {
-                    let mut translated = 0u32;
-                    let delimiters: &[u8] = if self.options.boom_bit_delimiters {
-                        b"+"
-                    } else {
-                        // DSDA `deh_getBitsDelims`: ",+| \t\f\r" (space included).
-                        b",+| \t\x0c\r"
-                    };
-                    for token in pair.strval.split(|b| delimiters.contains(b)) {
-                        if token.is_empty() {
-                            continue;
-                        }
-                        if let Some(flag) = DEH_MOBJ_FLAGS.iter().find(|f| {
-                            if self.options.key_case_sensitive {
-                                token == f.name.as_bytes()
-                            } else {
-                                token.eq_ignore_ascii_case(f.name.as_bytes())
-                            }
-                        }) {
-                            if flag.supported
-                                || (self.options.boom_mobj_flags
-                                    && flag.value == crate::info::MF_TRANSLUCENT)
-                            {
-                                translated |= flag.value;
-                            } else {
-                                self.warn(
-                                    frame,
-                                    format!(
-                                        "Thing {} Bits: deferred/unsupported flag '{}' ignored",
-                                        indexnum, flag.name
-                                    ),
-                                );
-                            }
-                        } else {
-                            self.warn(
-                                frame,
-                                format!(
-                                    "Thing {} Bits: unknown bit mnemonic '{}'",
-                                    indexnum,
-                                    String::from_utf8_lossy(token)
-                                ),
-                            );
-                        }
-                    }
-                    self.tables.mobjinfo[idx].flags = translated;
-                    self.tables.mobj_flags_edited[idx] = true;
-                }
+                let bits = self.parse_thing_bits(frame, indexnum, &pair);
+                self.tables.mobjinfo[idx].flags = bits;
+                self.tables.mobj_flags_edited[idx] = true;
                 continue;
             }
 
@@ -1089,6 +1032,179 @@ impl<'s, 't, 'r> Parser<'s, 't, 'r> {
         }
     }
 
+    fn parse_thing_bits(&mut self, frame: &Frame, indexnum: i32, pair: &Pair) -> u32 {
+        if pair.okrc == 1 {
+            let raw_bits = pair.value as u32;
+            let supported_mask = if self.options.boom_mobj_flags {
+                0x8fff_ffff
+            } else {
+                0x0fff_ffff
+            };
+            let supported = raw_bits & supported_mask;
+            if raw_bits & !supported_mask != 0 {
+                self.warn(
+                    frame,
+                    format!(
+                        "Thing {} Bits: deferred/unsupported flags 0x{:08X} ignored",
+                        indexnum,
+                        raw_bits & !supported_mask
+                    ),
+                );
+            }
+            return supported;
+        }
+        let mut translated = 0u32;
+        let delimiters: &[u8] = if self.options.boom_bit_delimiters {
+            b"+"
+        } else {
+            // DSDA `deh_getBitsDelims`: ",+| \t\f\r" (space included).
+            b",+| \t\x0c\r"
+        };
+        for token in pair.strval.split(|b| delimiters.contains(b)) {
+            if token.is_empty() {
+                continue;
+            }
+            if let Some(flag) = DEH_MOBJ_FLAGS.iter().find(|f| {
+                if self.options.key_case_sensitive {
+                    token == f.name.as_bytes()
+                } else {
+                    token.eq_ignore_ascii_case(f.name.as_bytes())
+                }
+            }) {
+                if flag.supported
+                    || (self.options.boom_mobj_flags
+                        && flag.value == crate::info::MF_TRANSLUCENT)
+                {
+                    translated |= flag.value;
+                } else {
+                    self.warn(
+                        frame,
+                        format!(
+                            "Thing {} Bits: deferred/unsupported flag '{}' ignored",
+                            indexnum, flag.name
+                        ),
+                    );
+                }
+            } else {
+                self.warn(
+                    frame,
+                    format!(
+                        "Thing {} Bits: unknown bit mnemonic '{}'",
+                        indexnum,
+                        String::from_utf8_lossy(token)
+                    ),
+                );
+            }
+        }
+        translated
+    }
+
+    fn deh_proc_extended_thing(&mut self, frame: &mut Frame, header: &[u8], indexnum: i32) {
+        let slot = self.tables.ensure_extended_mobj((indexnum - 1) as u32);
+
+        let mut current = header.to_vec();
+        while let Some(line) = self.body_line(frame, &mut current) {
+            let pair = parse_pair(&line);
+            if pair.okrc == 0 {
+                self.warn(frame, format!("Bad data pair in '{}'", String::from_utf8_lossy(&line)));
+                continue;
+            }
+            let key = pair.key.clone();
+            if self.key_eq(&key, "Bits") {
+                let bits = self.parse_thing_bits(frame, indexnum, &pair);
+                self.tables.extended_mobjinfo[slot].flags = bits;
+            } else if self.key_eq(&key, "ID #") {
+                self.tables.extended_mobjinfo[slot].doomednum = iv32(pair.value);
+            } else if self.key_eq(&key, "Initial frame") {
+                self.tables.extended_mobjinfo[slot].spawnstate = iv32(pair.value);
+            } else if self.key_eq(&key, "Hit points") {
+                self.tables.extended_mobjinfo[slot].spawnhealth = iv32(pair.value);
+            } else if self.key_eq(&key, "First moving frame") {
+                self.tables.extended_mobjinfo[slot].seestate = iv32(pair.value);
+            } else if self.key_eq(&key, "Alert sound") {
+                if let Some((_, sfx)) = valid_sfx(pair.value) {
+                    self.tables.extended_mobjinfo[slot].seesound = sfx;
+                } else {
+                    self.warn(frame, format!("Thing {} Alert sound out of range", indexnum));
+                }
+            } else if self.key_eq(&key, "Reaction time") {
+                self.tables.extended_mobjinfo[slot].reactiontime = iv32(pair.value);
+            } else if self.key_eq(&key, "Attack sound") {
+                if let Some((_, sfx)) = valid_sfx(pair.value) {
+                    self.tables.extended_mobjinfo[slot].attacksound = sfx;
+                } else {
+                    self.warn(frame, format!("Thing {} Attack sound out of range", indexnum));
+                }
+            } else if self.key_eq(&key, "Injury frame") {
+                self.tables.extended_mobjinfo[slot].painstate = iv32(pair.value);
+            } else if self.key_eq(&key, "Pain chance") {
+                self.tables.extended_mobjinfo[slot].painchance = iv32(pair.value);
+            } else if self.key_eq(&key, "Pain sound") {
+                if let Some((_, sfx)) = valid_sfx(pair.value) {
+                    self.tables.extended_mobjinfo[slot].painsound = sfx;
+                } else {
+                    self.warn(frame, format!("Thing {} Pain sound out of range", indexnum));
+                }
+            } else if self.key_eq(&key, "Close attack frame") {
+                self.tables.extended_mobjinfo[slot].meleestate = iv32(pair.value);
+            } else if self.key_eq(&key, "Far attack frame") {
+                self.tables.extended_mobjinfo[slot].missilestate = iv32(pair.value);
+            } else if self.key_eq(&key, "Death frame") {
+                self.tables.extended_mobjinfo[slot].deathstate = iv32(pair.value);
+            } else if self.key_eq(&key, "Exploding frame") {
+                self.tables.extended_mobjinfo[slot].xdeathstate = iv32(pair.value);
+            } else if self.key_eq(&key, "Death sound") {
+                if let Some((_, sfx)) = valid_sfx(pair.value) {
+                    self.tables.extended_mobjinfo[slot].deathsound = sfx;
+                } else {
+                    self.warn(frame, format!("Thing {} Death sound out of range", indexnum));
+                }
+            } else if self.key_eq(&key, "Speed") {
+                self.tables.extended_mobjinfo[slot].speed = iv32(pair.value);
+            } else if self.key_eq(&key, "Width") {
+                self.tables.extended_mobjinfo[slot].radius = iv32(pair.value);
+            } else if self.key_eq(&key, "Height") {
+                self.tables.extended_mobjinfo[slot].height = iv32(pair.value);
+            } else if self.key_eq(&key, "Mass") {
+                self.tables.extended_mobjinfo[slot].mass = iv32(pair.value);
+            } else if self.key_eq(&key, "Missile damage") {
+                self.tables.extended_mobjinfo[slot].damage = iv32(pair.value);
+            } else if self.key_eq(&key, "Action sound") {
+                if let Some((_, sfx)) = valid_sfx(pair.value) {
+                    self.tables.extended_mobjinfo[slot].activesound = sfx;
+                } else {
+                    self.warn(frame, format!("Thing {} Action sound out of range", indexnum));
+                }
+            } else if self.key_eq(&key, "Respawn frame") {
+                self.tables.extended_mobjinfo[slot].raisestate = iv32(pair.value);
+            } else if self.key_eq(&key, "Bits2")
+                || self.key_eq(&key, "Dropped item")
+                || self.key_eq(&key, "Infighting group")
+                || self.key_eq(&key, "Projectile group")
+                || self.key_eq(&key, "Splash group")
+                || self.key_eq(&key, "MBF21 Bits")
+                || self.key_eq(&key, "Rip sound")
+                || self.key_eq(&key, "Fast speed")
+                || self.key_eq(&key, "Melee range")
+                || self.key_eq(&key, "Blood color")
+            {
+                self.warn(
+                    frame,
+                    format!(
+                        "Thing {} field '{}' is deferred/unsupported and was ignored",
+                        indexnum,
+                        String::from_utf8_lossy(&key)
+                    ),
+                );
+            } else {
+                self.warn(
+                    frame,
+                    format!("Invalid thing string index for '{}'", String::from_utf8_lossy(&key)),
+                );
+            }
+        }
+    }
+
     fn deh_proc_frame(&mut self, frame: &mut Frame, header: &[u8]) {
         let mut pos = 0;
         let _key = scan_token(header, &mut pos);
@@ -1106,8 +1222,12 @@ impl<'s, 't, 'r> Parser<'s, 't, 'r> {
             return;
         }
         if (indexnum as usize) >= NUMSTATES {
-            self.warn(frame, format!("Bad frame number {}", indexnum));
-            self.skip_block(frame, header);
+            if self.options.extended_tables {
+                self.deh_proc_extended_frame(frame, header, indexnum);
+            } else {
+                self.warn(frame, format!("Bad frame number {}", indexnum));
+                self.skip_block(frame, header);
+            }
             return;
         }
         let idx = indexnum as usize;
@@ -1170,6 +1290,58 @@ impl<'s, 't, 'r> Parser<'s, 't, 'r> {
                         "Invalid frame string index for '{}'",
                         String::from_utf8_lossy(&key)
                     ),
+                );
+            }
+        }
+    }
+
+    fn deh_proc_extended_frame(&mut self, frame: &mut Frame, header: &[u8], indexnum: i32) {
+        let slot = self.tables.ensure_extended_state(indexnum as u32);
+
+        let mut current = header.to_vec();
+        while let Some(line) = self.body_line(frame, &mut current) {
+            let pair = parse_pair(&line);
+            if pair.okrc == 0 {
+                self.warn(frame, format!("Bad data pair in '{}'", String::from_utf8_lossy(&line)));
+                continue;
+            }
+            let key = pair.key.clone();
+            if self.key_eq(&key, "Sprite number") {
+                self.tables.extended_states[slot].sprite = iv32(pair.value);
+            } else if self.key_eq(&key, "Sprite subnumber") {
+                self.tables.extended_states[slot].frame = pair.value as u32;
+            } else if self.key_eq(&key, "Duration") {
+                self.tables.extended_states[slot].tics = iv32(pair.value);
+            } else if self.key_eq(&key, "Next frame") {
+                self.tables.extended_states[slot].nextstate = iv32(pair.value);
+            } else if self.key_eq(&key, "Codep Frame") {
+                // Not set in Frame deh block (DSDA nop).
+            } else if self.key_eq(&key, "Unknown 1") {
+                self.tables.extended_states[slot].misc1 = iv32(pair.value);
+            } else if self.key_eq(&key, "Unknown 2") {
+                self.tables.extended_states[slot].misc2 = iv32(pair.value);
+            } else if self.key_eq(&key, "Args1")
+                || self.key_eq(&key, "Args2")
+                || self.key_eq(&key, "Args3")
+                || self.key_eq(&key, "Args4")
+                || self.key_eq(&key, "Args5")
+                || self.key_eq(&key, "Args6")
+                || self.key_eq(&key, "Args7")
+                || self.key_eq(&key, "Args8")
+                || self.key_eq(&key, "MBF21 Bits")
+            {
+                self.warn(
+                    frame,
+                    format!(
+                        "Frame {} field '{}' is deferred/unsupported and was ignored",
+                        indexnum,
+                        String::from_utf8_lossy(&key)
+                    ),
+                );
+            } else {
+                self.warn(
+                    frame,
+                    format!("Invalid frame string index for '{}'", String::from_utf8_lossy(&key)),
                 );
             }
         }
@@ -2407,6 +2579,62 @@ mod tests {
             .new_diagnostics
             .iter()
             .any(|d| d.message.contains("Bad data pair in 'Pointer bad'")));
+    }
+
+    #[test]
+    fn extended_thing_and_frame_tables_are_parsed_only_when_enabled() {
+        let data = b"Thing 151 (White Flower)\nID # = 150\nWidth = 1048576\nHeight = 1048576\nInitial frame = 1100\n\nFrame 1100\nSprite number = 146\nNext frame = 0\n\nThing 152 (White Shrub)\nID # = 151\nWidth = 4194304\nInitial frame = 1101\n\nFrame 1101\nSprite number = 147\nNext frame = 0\n";
+
+        let mut state = DehState::new();
+        let mut tables = GameTables::vanilla();
+        let mut options = DehParserOptions::vanilla();
+        options.extended_tables = true;
+        let report = state.apply_source(
+            &mut tables,
+            DehSource::lump("ext.deh", data),
+            None,
+            &options,
+        );
+        assert!(
+            report.new_diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            report.new_diagnostics
+        );
+        assert_eq!(tables.extended_mobjinfo.len(), 2);
+        assert_eq!(tables.extended_mobjinfo[0].deh_index, 150);
+        assert_eq!(tables.extended_mobjinfo[0].doomednum, 150);
+        assert_eq!(tables.extended_mobjinfo[0].spawnstate, 1100);
+        assert_eq!(tables.extended_mobjinfo[0].radius, 1048576);
+        assert_eq!(tables.extended_mobjinfo[1].doomednum, 151);
+        assert_eq!(tables.extended_mobjinfo[1].spawnstate, 1101);
+        assert_eq!(tables.extended_mobjinfo[1].radius, 4194304);
+        assert_eq!(tables.extended_states.len(), 2);
+        assert_eq!(tables.extended_states[0].deh_index, 1100);
+        assert_eq!(tables.extended_states[0].sprite, 146);
+        assert_eq!(tables.extended_states[0].tics, -1);
+        assert_eq!(tables.extended_states[0].nextstate, 0);
+        assert_eq!(tables.extended_states[1].deh_index, 1101);
+        assert_eq!(tables.extended_states[1].sprite, 147);
+        assert_eq!(tables.extended_spawn_tics(1100, false), -1);
+
+        let mut state = DehState::new();
+        let mut tables = GameTables::vanilla();
+        let report = state.apply_source(
+            &mut tables,
+            DehSource::lump("ext.deh", data),
+            None,
+            &DehParserOptions::vanilla(),
+        );
+        assert!(tables.extended_mobjinfo.is_empty());
+        assert!(tables.extended_states.is_empty());
+        assert!(report
+            .new_diagnostics
+            .iter()
+            .any(|d| d.message.contains("Bad thing number 151")));
+        assert!(report
+            .new_diagnostics
+            .iter()
+            .any(|d| d.message.contains("Bad frame number 1100")));
     }
 
     #[test]

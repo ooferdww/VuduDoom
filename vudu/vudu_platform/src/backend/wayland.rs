@@ -2,7 +2,7 @@
 
 use crate::{
     Key, KeyState, MonitorBounds, MouseButton, PlatformError, PresentFit, PresentProfile,
-    WindowConfig, WindowMode,
+    ScalingFilter, WindowConfig, WindowMode,
 };
 
 pub struct WaylandWindow;
@@ -80,6 +80,11 @@ impl WaylandWindow {
     }
     pub fn set_window_mode(&mut self, _mode: WindowMode) -> Result<(), PlatformError> {
         Err(PlatformError::UnsupportedBackend("wayland"))
+    }
+    pub fn set_vsync(&mut self, _enabled: bool) {}
+    pub fn set_pixel_scaling(&mut self, _filter: ScalingFilter) {}
+    pub fn current_display_refresh_hz(&self) -> Option<u32> {
+        None
     }
     pub fn present_argb(&mut self, _pixels: &[u32], _width: usize, _height: usize) {}
     pub fn set_present_profiling(&mut self, _enabled: bool) {}

@@ -83,6 +83,9 @@ mod loader {
 
 use loader::VulkanLibrary;
 
+use super::vulkan_shaders::{PS_NEAREST_SPV, PS_SMOOTH_SPV, VS_FULLSCREEN_SPV};
+use crate::present::{present_rect, PresentFit, ScalingFilter};
+
 // Vulkan handles. Dispatchable handles are pointers; non-dispatchable handles
 // are pointer-sized on every target we support.
 type VkInstance = *mut c_void;
@@ -98,6 +101,16 @@ type VkImage = usize;
 type VkCommandPool = usize;
 type VkSurfaceKHR = usize;
 type VkSwapchainKHR = usize;
+type VkImageView = usize;
+type VkSampler = usize;
+type VkDescriptorSetLayout = usize;
+type VkPipelineLayout = usize;
+type VkShaderModule = usize;
+type VkPipeline = usize;
+type VkRenderPass = usize;
+type VkFramebuffer = usize;
+type VkDescriptorPool = usize;
+type VkDescriptorSet = usize;
 type VkResult = i32;
 
 const VK_SUCCESS: VkResult = 0;
@@ -118,9 +131,30 @@ const VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE: i32 = 6;
 const VK_STRUCTURE_TYPE_FENCE_CREATE_INFO: i32 = 8;
 const VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO: i32 = 9;
 const VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO: i32 = 12;
+const VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO: i32 = 13;
+const VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO: i32 = 14;
+const VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO: i32 = 15;
+const VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO: i32 = 17;
+const VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO: i32 = 18;
+const VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO: i32 = 19;
+const VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO: i32 = 21;
+const VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO: i32 = 22;
+const VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO: i32 = 23;
+const VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO: i32 = 25;
+const VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO: i32 = 26;
+const VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO: i32 = 28;
+const VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO: i32 = 30;
+const VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO: i32 = 31;
+const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO: i32 = 32;
+const VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO: i32 = 33;
+const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO: i32 = 34;
+const VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET: i32 = 35;
+const VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO: i32 = 37;
+const VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO: i32 = 38;
 const VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: i32 = 39;
 const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: i32 = 40;
 const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: i32 = 42;
+const VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO: i32 = 43;
 const VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER: i32 = 45;
 const VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR: i32 = 1000001000;
 const VK_STRUCTURE_TYPE_PRESENT_INFO_KHR: i32 = 1000001001;
@@ -131,6 +165,8 @@ const VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR: i32 = 1000009000;
 
 const VK_QUEUE_GRAPHICS_BIT: u32 = 0x1;
 const VK_IMAGE_USAGE_TRANSFER_DST_BIT: u32 = 0x2;
+const VK_IMAGE_USAGE_SAMPLED_BIT: u32 = 0x4;
+const VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT: u32 = 0x10;
 const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: u32 = 0x1;
 const VK_SHARING_MODE_EXCLUSIVE: i32 = 0;
 const VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR: u32 = 0x1;
@@ -147,14 +183,20 @@ const VK_PRESENT_MODE_FIFO_KHR: i32 = 2;
 const VK_PRESENT_MODE_FIFO_RELAXED_KHR: i32 = 3;
 
 const VK_IMAGE_LAYOUT_UNDEFINED: i32 = 0;
+const VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: i32 = 2;
+const VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: i32 = 5;
 const VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: i32 = 7;
 const VK_IMAGE_LAYOUT_PRESENT_SRC_KHR: i32 = 1000001002;
 
 const VK_IMAGE_ASPECT_COLOR_BIT: u32 = 0x1;
 const VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT: u32 = 0x1;
+const VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT: u32 = 0x80;
+const VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT: u32 = 0x400;
 const VK_PIPELINE_STAGE_TRANSFER_BIT: u32 = 0x1000;
-const VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT: u32 = 0x2000;
+const VK_ACCESS_SHADER_READ_BIT: u32 = 0x20;
+const VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT: u32 = 0x400;
 const VK_ACCESS_TRANSFER_WRITE_BIT: u32 = 0x1000;
+const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 0x1;
 const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 0x2;
 const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: u32 = 0x4;
 const VK_COMMAND_BUFFER_LEVEL_PRIMARY: i32 = 0;
@@ -162,6 +204,37 @@ const VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: u32 = 0x1;
 const VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT: u32 = 0x2;
 const VK_QUEUE_FAMILY_IGNORED: u32 = u32::MAX;
 const VK_WHOLE_SIZE: u64 = !0u64;
+
+const VK_IMAGE_TYPE_2D: i32 = 1;
+const VK_IMAGE_TILING_OPTIMAL: i32 = 0;
+const VK_IMAGE_VIEW_TYPE_2D: i32 = 1;
+const VK_SAMPLE_COUNT_1_BIT: i32 = 1;
+const VK_ATTACHMENT_LOAD_OP_CLEAR: i32 = 1;
+const VK_ATTACHMENT_STORE_OP_STORE: i32 = 0;
+const VK_ATTACHMENT_LOAD_OP_DONT_CARE: i32 = 2;
+const VK_ATTACHMENT_STORE_OP_DONT_CARE: i32 = 1;
+const VK_PIPELINE_BIND_POINT_GRAPHICS: i32 = 0;
+const VK_SUBPASS_EXTERNAL: u32 = u32::MAX;
+const VK_SUBPASS_CONTENTS_INLINE: i32 = 0;
+const VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: i32 = 3;
+const VK_POLYGON_MODE_FILL: i32 = 0;
+const VK_CULL_MODE_NONE: i32 = 0;
+const VK_FRONT_FACE_COUNTER_CLOCKWISE: i32 = 0;
+const VK_COMPARE_OP_NEVER: i32 = 0;
+const VK_FILTER_NEAREST: i32 = 0;
+const VK_FILTER_LINEAR: i32 = 1;
+const VK_SAMPLER_MIPMAP_MODE_NEAREST: i32 = 0;
+const VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE: i32 = 2;
+const VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK: i32 = 2;
+const VK_DYNAMIC_STATE_VIEWPORT: i32 = 0;
+const VK_DYNAMIC_STATE_SCISSOR: i32 = 1;
+const VK_SHADER_STAGE_VERTEX_BIT: u32 = 0x1;
+const VK_SHADER_STAGE_FRAGMENT_BIT: u32 = 0x10;
+const VK_DESCRIPTOR_TYPE_SAMPLER: i32 = 0;
+const VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: i32 = 2;
+const VK_BLEND_FACTOR_ZERO: i32 = 0;
+const VK_BLEND_FACTOR_ONE: i32 = 1;
+const VK_BLEND_OP_ADD: i32 = 0;
 
 const MAX_MEMORY_TYPES: usize = 32;
 const MAX_MEMORY_HEAPS: usize = 16;
@@ -457,6 +530,407 @@ struct VkSemaphoreCreateInfo {
     flags: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkOffset2D {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkRect2D {
+    offset: VkOffset2D,
+    extent: VkExtent2D,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkViewport {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    min_depth: f32,
+    max_depth: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkPushConstantRange {
+    stage_flags: u32,
+    offset: u32,
+    size: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkDescriptorSetLayoutBinding {
+    binding: u32,
+    descriptor_type: i32,
+    descriptor_count: u32,
+    stage_flags: u32,
+    p_immutable_samplers: *const VkSampler,
+}
+
+#[repr(C)]
+struct VkDescriptorSetLayoutCreateInfo {
+    s_type: i32,
+    p_next: *const c_void,
+    flags: u32,
+    binding_count: u32,
+    p_bindings: *const VkDescriptorSetLayoutBinding,
+}
+
+#[repr(C)]
+struct VkPipelineLayoutCreateInfo {
+    s_type: i32,
+    p_next: *const c_void,
+    flags: u32,
+    set_layout_count: u32,
+    p_set_layouts: *const VkDescriptorSetLayout,
+    push_constant_range_count: u32,
+    p_push_constant_ranges: *const VkPushConstantRange,
+}
+
+#[repr(C)]
+struct VkShaderModuleCreateInfo {
+    s_type: i32,
+    p_next: *const c_void,
+    flags: u32,
+    code_size: usize,
+    p_code: *const u32,
+}
+
+#[repr(C)]
+struct VkImageCreateInfo {
+    s_type: i32,
+    p_next: *const c_void,
+    flags: u32,
+    image_type: i32,
+    format: i32,
+    extent: VkExtent3D,
+    mip_levels: u32,
+    array_layers: u32,
+    samples: i32,
+    tiling: i32,
+    usage: u32,
+    sharing_mode: i32,
+    queue_family_index_count: u32,
+    p_queue_family_indices: *const u32,
+    initial_layout: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkComponentMapping {
+    r: i32,
+    g: i32,
+    b: i32,
+    a: i32,
+}
+
+#[repr(C)]
+struct VkImageViewCreateInfo {
+    s_type: i32,
+    p_next: *const c_void,
+    flags: u32,
+    image: VkImage,
+    view_type: i32,
+    format: i32,
+    components: VkComponentMapping,
+    subresource_range: VkImageSubresourceRange,
+}
+
+#[repr(C)]
+struct VkSamplerCreateInfo {
+    s_type: i32,
+    p_next: *const c_void,
+    flags: u32,
+    mag_filter: i32,
+    min_filter: i32,
+    mipmap_mode: i32,
+    address_mode_u: i32,
+    address_mode_v: i32,
+    address_mode_w: i32,
+    mip_lod_bias: f32,
+    anisotropy_enable: u32,
+    max_anisotropy: f32,
+    compare_enable: u32,
+    compare_op: i32,
+    min_lod: f32,
+    max_lod: f32,
+    border_color: i32,
+    unnormalized_coordinates: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkDescriptorPoolSize {
+    descriptor_type: i32,
+    descriptor_count: u32,
+}
+
+#[repr(C)]
+struct VkDescriptorPoolCreateInfo {
+    s_type: i32,
+    p_next: *const c_void,
+    flags: u32,
+    max_sets: u32,
+    pool_size_count: u32,
+    p_pool_sizes: *const VkDescriptorPoolSize,
+}
+
+#[repr(C)]
+struct VkDescriptorSetAllocateInfo {
+    s_type: i32,
+    p_next: *const c_void,
+    descriptor_pool: VkDescriptorPool,
+    descriptor_set_count: u32,
+    p_set_layouts: *const VkDescriptorSetLayout,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkDescriptorImageInfo {
+    sampler: VkSampler,
+    image_view: VkImageView,
+    image_layout: i32,
+}
+
+#[repr(C)]
+struct VkWriteDescriptorSet {
+    s_type: i32,
+    p_next: *const c_void,
+    dst_set: VkDescriptorSet,
+    dst_binding: u32,
+    dst_array_element: u32,
+    descriptor_count: u32,
+    descriptor_type: i32,
+    p_image_info: *const VkDescriptorImageInfo,
+    p_buffer_info: *const c_void,
+    p_texel_buffer_view: *const c_void,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkAttachmentDescription {
+    flags: u32,
+    format: i32,
+    samples: i32,
+    load_op: i32,
+    store_op: i32,
+    stencil_load_op: i32,
+    stencil_store_op: i32,
+    initial_layout: i32,
+    final_layout: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkAttachmentReference {
+    attachment: u32,
+    layout: i32,
+}
+
+#[repr(C)]
+struct VkSubpassDescription {
+    flags: u32,
+    pipeline_bind_point: i32,
+    input_attachment_count: u32,
+    p_input_attachments: *const VkAttachmentReference,
+    color_attachment_count: u32,
+    p_color_attachments: *const VkAttachmentReference,
+    p_resolve_attachments: *const VkAttachmentReference,
+    p_depth_stencil_attachment: *const VkAttachmentReference,
+    preserve_attachment_count: u32,
+    p_preserve_attachments: *const u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkSubpassDependency {
+    src_subpass: u32,
+    dst_subpass: u32,
+    src_stage_mask: u32,
+    dst_stage_mask: u32,
+    src_access_mask: u32,
+    dst_access_mask: u32,
+    dependency_flags: u32,
+}
+
+#[repr(C)]
+struct VkRenderPassCreateInfo {
+    s_type: i32,
+    p_next: *const c_void,
+    flags: u32,
+    attachment_count: u32,
+    p_attachments: *const VkAttachmentDescription,
+    subpass_count: u32,
+    p_subpasses: *const VkSubpassDescription,
+    dependency_count: u32,
+    p_dependencies: *const VkSubpassDependency,
+}
+
+#[repr(C)]
+struct VkFramebufferCreateInfo {
+    s_type: i32,
+    p_next: *const c_void,
+    flags: u32,
+    render_pass: VkRenderPass,
+    attachment_count: u32,
+    p_attachments: *const VkImageView,
+    width: u32,
+    height: u32,
+    layers: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkClearValue {
+    color: [f32; 4],
+}
+
+#[repr(C)]
+struct VkRenderPassBeginInfo {
+    s_type: i32,
+    p_next: *const c_void,
+    render_pass: VkRenderPass,
+    framebuffer: VkFramebuffer,
+    render_area: VkRect2D,
+    clear_value_count: u32,
+    p_clear_values: *const VkClearValue,
+}
+
+#[repr(C)]
+struct VkPipelineShaderStageCreateInfo {
+    s_type: i32,
+    p_next: *const c_void,
+    flags: u32,
+    stage: u32,
+    module: VkShaderModule,
+    p_name: *const c_char,
+    p_specialization_info: *const c_void,
+}
+
+#[repr(C)]
+struct VkPipelineVertexInputStateCreateInfo {
+    s_type: i32,
+    p_next: *const c_void,
+    flags: u32,
+    vertex_binding_description_count: u32,
+    p_vertex_binding_descriptions: *const c_void,
+    vertex_attribute_description_count: u32,
+    p_vertex_attribute_descriptions: *const c_void,
+}
+
+#[repr(C)]
+struct VkPipelineInputAssemblyStateCreateInfo {
+    s_type: i32,
+    p_next: *const c_void,
+    flags: u32,
+    topology: i32,
+    primitive_restart_enable: u32,
+}
+
+#[repr(C)]
+struct VkPipelineViewportStateCreateInfo {
+    s_type: i32,
+    p_next: *const c_void,
+    flags: u32,
+    viewport_count: u32,
+    p_viewports: *const VkViewport,
+    scissor_count: u32,
+    p_scissors: *const VkRect2D,
+}
+
+#[repr(C)]
+struct VkPipelineRasterizationStateCreateInfo {
+    s_type: i32,
+    p_next: *const c_void,
+    flags: u32,
+    depth_clamp_enable: u32,
+    rasterizer_discard_enable: u32,
+    polygon_mode: i32,
+    cull_mode: i32,
+    front_face: i32,
+    depth_bias_enable: u32,
+    depth_bias_constant_factor: f32,
+    depth_bias_clamp: f32,
+    depth_bias_slope_factor: f32,
+    line_width: f32,
+}
+
+#[repr(C)]
+struct VkPipelineMultisampleStateCreateInfo {
+    s_type: i32,
+    p_next: *const c_void,
+    flags: u32,
+    rasterization_samples: i32,
+    sample_shading_enable: u32,
+    min_sample_shading: f32,
+    p_sample_mask: *const u32,
+    alpha_to_coverage_enable: u32,
+    alpha_to_one_enable: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkPipelineColorBlendAttachmentState {
+    blend_enable: u32,
+    src_color_blend_factor: i32,
+    dst_color_blend_factor: i32,
+    color_blend_op: i32,
+    src_alpha_blend_factor: i32,
+    dst_alpha_blend_factor: i32,
+    alpha_blend_op: i32,
+    color_write_mask: u32,
+}
+
+#[repr(C)]
+struct VkPipelineColorBlendStateCreateInfo {
+    s_type: i32,
+    p_next: *const c_void,
+    flags: u32,
+    logic_op_enable: u32,
+    logic_op: i32,
+    attachment_count: u32,
+    p_attachments: *const VkPipelineColorBlendAttachmentState,
+    blend_constants: [f32; 4],
+}
+
+#[repr(C)]
+struct VkPipelineDynamicStateCreateInfo {
+    s_type: i32,
+    p_next: *const c_void,
+    flags: u32,
+    dynamic_state_count: u32,
+    p_dynamic_states: *const i32,
+}
+
+#[repr(C)]
+struct VkGraphicsPipelineCreateInfo {
+    s_type: i32,
+    p_next: *const c_void,
+    flags: u32,
+    stage_count: u32,
+    p_stages: *const VkPipelineShaderStageCreateInfo,
+    p_vertex_input_state: *const VkPipelineVertexInputStateCreateInfo,
+    p_input_assembly_state: *const VkPipelineInputAssemblyStateCreateInfo,
+    p_tessellation_state: *const c_void,
+    p_viewport_state: *const VkPipelineViewportStateCreateInfo,
+    p_rasterization_state: *const VkPipelineRasterizationStateCreateInfo,
+    p_multisample_state: *const VkPipelineMultisampleStateCreateInfo,
+    p_depth_stencil_state: *const c_void,
+    p_color_blend_state: *const VkPipelineColorBlendStateCreateInfo,
+    p_dynamic_state: *const VkPipelineDynamicStateCreateInfo,
+    layout: VkPipelineLayout,
+    render_pass: VkRenderPass,
+    subpass: u32,
+    base_pipeline_handle: VkPipeline,
+    base_pipeline_index: i32,
+}
+
 #[cfg(target_os = "windows")]
 #[repr(C)]
 struct VkWin32SurfaceCreateInfoKhr {
@@ -647,6 +1121,126 @@ type FnCmdCopyBufferToImage = unsafe extern "system" fn(
     u32,
     *const VkBufferImageCopy,
 );
+type FnCreateImage = unsafe extern "system" fn(
+    VkDevice,
+    *const VkImageCreateInfo,
+    *const c_void,
+    *mut VkImage,
+) -> VkResult;
+type FnDestroyImage = unsafe extern "system" fn(VkDevice, VkImage, *const c_void);
+type FnGetImageMemoryRequirements =
+    unsafe extern "system" fn(VkDevice, VkImage, *mut VkMemoryRequirements);
+type FnBindImageMemory =
+    unsafe extern "system" fn(VkDevice, VkImage, VkDeviceMemory, u64) -> VkResult;
+type FnCreateImageView = unsafe extern "system" fn(
+    VkDevice,
+    *const VkImageViewCreateInfo,
+    *const c_void,
+    *mut VkImageView,
+) -> VkResult;
+type FnDestroyImageView = unsafe extern "system" fn(VkDevice, VkImageView, *const c_void);
+type FnCreateSampler = unsafe extern "system" fn(
+    VkDevice,
+    *const VkSamplerCreateInfo,
+    *const c_void,
+    *mut VkSampler,
+) -> VkResult;
+type FnDestroySampler = unsafe extern "system" fn(VkDevice, VkSampler, *const c_void);
+type FnCreateShaderModule = unsafe extern "system" fn(
+    VkDevice,
+    *const VkShaderModuleCreateInfo,
+    *const c_void,
+    *mut VkShaderModule,
+) -> VkResult;
+type FnDestroyShaderModule = unsafe extern "system" fn(VkDevice, VkShaderModule, *const c_void);
+type FnCreateDescriptorSetLayout = unsafe extern "system" fn(
+    VkDevice,
+    *const VkDescriptorSetLayoutCreateInfo,
+    *const c_void,
+    *mut VkDescriptorSetLayout,
+) -> VkResult;
+type FnDestroyDescriptorSetLayout =
+    unsafe extern "system" fn(VkDevice, VkDescriptorSetLayout, *const c_void);
+type FnCreatePipelineLayout = unsafe extern "system" fn(
+    VkDevice,
+    *const VkPipelineLayoutCreateInfo,
+    *const c_void,
+    *mut VkPipelineLayout,
+) -> VkResult;
+type FnDestroyPipelineLayout =
+    unsafe extern "system" fn(VkDevice, VkPipelineLayout, *const c_void);
+type FnCreateRenderPass = unsafe extern "system" fn(
+    VkDevice,
+    *const VkRenderPassCreateInfo,
+    *const c_void,
+    *mut VkRenderPass,
+) -> VkResult;
+type FnDestroyRenderPass = unsafe extern "system" fn(VkDevice, VkRenderPass, *const c_void);
+type FnCreateFramebuffer = unsafe extern "system" fn(
+    VkDevice,
+    *const VkFramebufferCreateInfo,
+    *const c_void,
+    *mut VkFramebuffer,
+) -> VkResult;
+type FnDestroyFramebuffer = unsafe extern "system" fn(VkDevice, VkFramebuffer, *const c_void);
+type FnCreateDescriptorPool = unsafe extern "system" fn(
+    VkDevice,
+    *const VkDescriptorPoolCreateInfo,
+    *const c_void,
+    *mut VkDescriptorPool,
+) -> VkResult;
+type FnDestroyDescriptorPool =
+    unsafe extern "system" fn(VkDevice, VkDescriptorPool, *const c_void);
+type FnAllocateDescriptorSets = unsafe extern "system" fn(
+    VkDevice,
+    *const VkDescriptorSetAllocateInfo,
+    *mut VkDescriptorSet,
+) -> VkResult;
+type FnUpdateDescriptorSets = unsafe extern "system" fn(
+    VkDevice,
+    u32,
+    *const VkWriteDescriptorSet,
+    u32,
+    *const c_void,
+);
+type FnCreateGraphicsPipelines = unsafe extern "system" fn(
+    VkDevice,
+    VkPipeline,
+    u32,
+    *const VkGraphicsPipelineCreateInfo,
+    *const c_void,
+    *mut VkPipeline,
+) -> VkResult;
+type FnDestroyPipeline = unsafe extern "system" fn(VkDevice, VkPipeline, *const c_void);
+type FnCmdBindPipeline = unsafe extern "system" fn(VkCommandBuffer, i32, VkPipeline);
+type FnCmdBindDescriptorSets = unsafe extern "system" fn(
+    VkCommandBuffer,
+    i32,
+    VkPipelineLayout,
+    u32,
+    u32,
+    *const VkDescriptorSet,
+    u32,
+    *const u32,
+);
+type FnCmdSetViewport =
+    unsafe extern "system" fn(VkCommandBuffer, u32, u32, *const VkViewport);
+type FnCmdSetScissor = unsafe extern "system" fn(VkCommandBuffer, u32, u32, *const VkRect2D);
+type FnCmdPushConstants = unsafe extern "system" fn(
+    VkCommandBuffer,
+    VkPipelineLayout,
+    u32,
+    u32,
+    u32,
+    *const c_void,
+);
+type FnCmdDraw = unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32, u32);
+type FnCmdBeginRenderPass = unsafe extern "system" fn(
+    VkCommandBuffer,
+    *const VkRenderPassBeginInfo,
+    i32,
+);
+type FnCmdEndRenderPass = unsafe extern "system" fn(VkCommandBuffer);
 
 struct InstanceFns {
     destroy_instance: FnDestroyInstance,
@@ -695,6 +1289,38 @@ struct DeviceFns {
     flush_mapped_memory_ranges: FnFlushMappedMemoryRanges,
     cmd_pipeline_barrier: FnCmdPipelineBarrier,
     cmd_copy_buffer_to_image: FnCmdCopyBufferToImage,
+    create_image: FnCreateImage,
+    destroy_image: FnDestroyImage,
+    get_image_memory_requirements: FnGetImageMemoryRequirements,
+    bind_image_memory: FnBindImageMemory,
+    create_image_view: FnCreateImageView,
+    destroy_image_view: FnDestroyImageView,
+    create_sampler: FnCreateSampler,
+    destroy_sampler: FnDestroySampler,
+    create_shader_module: FnCreateShaderModule,
+    destroy_shader_module: FnDestroyShaderModule,
+    create_descriptor_set_layout: FnCreateDescriptorSetLayout,
+    destroy_descriptor_set_layout: FnDestroyDescriptorSetLayout,
+    create_pipeline_layout: FnCreatePipelineLayout,
+    destroy_pipeline_layout: FnDestroyPipelineLayout,
+    create_render_pass: FnCreateRenderPass,
+    destroy_render_pass: FnDestroyRenderPass,
+    create_framebuffer: FnCreateFramebuffer,
+    destroy_framebuffer: FnDestroyFramebuffer,
+    create_descriptor_pool: FnCreateDescriptorPool,
+    destroy_descriptor_pool: FnDestroyDescriptorPool,
+    allocate_descriptor_sets: FnAllocateDescriptorSets,
+    update_descriptor_sets: FnUpdateDescriptorSets,
+    create_graphics_pipelines: FnCreateGraphicsPipelines,
+    destroy_pipeline: FnDestroyPipeline,
+    cmd_bind_pipeline: FnCmdBindPipeline,
+    cmd_bind_descriptor_sets: FnCmdBindDescriptorSets,
+    cmd_set_viewport: FnCmdSetViewport,
+    cmd_set_scissor: FnCmdSetScissor,
+    cmd_push_constants: FnCmdPushConstants,
+    cmd_draw: FnCmdDraw,
+    cmd_begin_render_pass: FnCmdBeginRenderPass,
+    cmd_end_render_pass: FnCmdEndRenderPass,
 }
 
 unsafe fn load_instance_fn<T: Copy>(
@@ -825,6 +1451,62 @@ impl DeviceFns {
                 c"vkCmdCopyBufferToImage",
                 FnCmdCopyBufferToImage
             ),
+            create_image: load!(c"vkCreateImage", FnCreateImage),
+            destroy_image: load!(c"vkDestroyImage", FnDestroyImage),
+            get_image_memory_requirements: load!(
+                c"vkGetImageMemoryRequirements",
+                FnGetImageMemoryRequirements
+            ),
+            bind_image_memory: load!(c"vkBindImageMemory", FnBindImageMemory),
+            create_image_view: load!(c"vkCreateImageView", FnCreateImageView),
+            destroy_image_view: load!(c"vkDestroyImageView", FnDestroyImageView),
+            create_sampler: load!(c"vkCreateSampler", FnCreateSampler),
+            destroy_sampler: load!(c"vkDestroySampler", FnDestroySampler),
+            create_shader_module: load!(c"vkCreateShaderModule", FnCreateShaderModule),
+            destroy_shader_module: load!(c"vkDestroyShaderModule", FnDestroyShaderModule),
+            create_descriptor_set_layout: load!(
+                c"vkCreateDescriptorSetLayout",
+                FnCreateDescriptorSetLayout
+            ),
+            destroy_descriptor_set_layout: load!(
+                c"vkDestroyDescriptorSetLayout",
+                FnDestroyDescriptorSetLayout
+            ),
+            create_pipeline_layout: load!(c"vkCreatePipelineLayout", FnCreatePipelineLayout),
+            destroy_pipeline_layout: load!(
+                c"vkDestroyPipelineLayout",
+                FnDestroyPipelineLayout
+            ),
+            create_render_pass: load!(c"vkCreateRenderPass", FnCreateRenderPass),
+            destroy_render_pass: load!(c"vkDestroyRenderPass", FnDestroyRenderPass),
+            create_framebuffer: load!(c"vkCreateFramebuffer", FnCreateFramebuffer),
+            destroy_framebuffer: load!(c"vkDestroyFramebuffer", FnDestroyFramebuffer),
+            create_descriptor_pool: load!(c"vkCreateDescriptorPool", FnCreateDescriptorPool),
+            destroy_descriptor_pool: load!(
+                c"vkDestroyDescriptorPool",
+                FnDestroyDescriptorPool
+            ),
+            allocate_descriptor_sets: load!(
+                c"vkAllocateDescriptorSets",
+                FnAllocateDescriptorSets
+            ),
+            update_descriptor_sets: load!(c"vkUpdateDescriptorSets", FnUpdateDescriptorSets),
+            create_graphics_pipelines: load!(
+                c"vkCreateGraphicsPipelines",
+                FnCreateGraphicsPipelines
+            ),
+            destroy_pipeline: load!(c"vkDestroyPipeline", FnDestroyPipeline),
+            cmd_bind_pipeline: load!(c"vkCmdBindPipeline", FnCmdBindPipeline),
+            cmd_bind_descriptor_sets: load!(
+                c"vkCmdBindDescriptorSets",
+                FnCmdBindDescriptorSets
+            ),
+            cmd_set_viewport: load!(c"vkCmdSetViewport", FnCmdSetViewport),
+            cmd_set_scissor: load!(c"vkCmdSetScissor", FnCmdSetScissor),
+            cmd_push_constants: load!(c"vkCmdPushConstants", FnCmdPushConstants),
+            cmd_draw: load!(c"vkCmdDraw", FnCmdDraw),
+            cmd_begin_render_pass: load!(c"vkCmdBeginRenderPass", FnCmdBeginRenderPass),
+            cmd_end_render_pass: load!(c"vkCmdEndRenderPass", FnCmdEndRenderPass),
         })
     }
 }
@@ -877,10 +1559,33 @@ unsafe fn select_surface_format(
     None
 }
 
+/// Choose a present mode from the surface's supported list.
+/// VSync ON prefers FIFO (blocking vblank, guaranteed by the Vulkan spec);
+/// VSync OFF preserves the legacy non-blocking preference order.
+fn choose_present_mode(modes: &[i32], vsync: bool) -> Option<i32> {
+    let preference: &[i32] = if vsync {
+        &[VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_FIFO_RELAXED_KHR]
+    } else {
+        &[
+            VK_PRESENT_MODE_MAILBOX_KHR,
+            VK_PRESENT_MODE_IMMEDIATE_KHR,
+            VK_PRESENT_MODE_FIFO_RELAXED_KHR,
+            VK_PRESENT_MODE_FIFO_KHR,
+        ]
+    };
+    for &wanted in preference {
+        if modes.contains(&wanted) {
+            return Some(wanted);
+        }
+    }
+    modes.first().copied()
+}
+
 unsafe fn select_present_mode(
     ifns: &InstanceFns,
     physical_device: VkPhysicalDevice,
     surface: VkSurfaceKHR,
+    vsync: bool,
 ) -> Option<i32> {
     let mut count: u32 = 0;
     if (ifns.get_physical_device_surface_present_modes_khr)(
@@ -905,19 +1610,7 @@ unsafe fn select_present_mode(
     }
     let n = (count as usize).min(modes.len());
     modes.truncate(n);
-    // Prefer non-blocking present modes so Vudu's own pacer controls frame
-    // timing; FIFO is last because it blocks on vblank.
-    for wanted in [
-        VK_PRESENT_MODE_MAILBOX_KHR,
-        VK_PRESENT_MODE_IMMEDIATE_KHR,
-        VK_PRESENT_MODE_FIFO_RELAXED_KHR,
-        VK_PRESENT_MODE_FIFO_KHR,
-    ] {
-        if modes.contains(&wanted) {
-            return Some(wanted);
-        }
-    }
-    modes.first().copied()
+    choose_present_mode(&modes, vsync)
 }
 
 unsafe fn pick_physical_device(
@@ -948,7 +1641,7 @@ unsafe fn pick_physical_device(
         {
             continue;
         }
-        if caps.supported_usage_flags & VK_IMAGE_USAGE_TRANSFER_DST_BIT == 0 {
+        if caps.supported_usage_flags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT == 0 {
             continue;
         }
         if caps.max_image_extent.width == 0 || caps.max_image_extent.height == 0 {
@@ -957,7 +1650,7 @@ unsafe fn pick_physical_device(
         if select_surface_format(ifns, physical_device, surface).is_none() {
             continue;
         }
-        if select_present_mode(ifns, physical_device, surface).is_none() {
+        if select_present_mode(ifns, physical_device, surface, false).is_none() {
             continue;
         }
         let mut memory_props: VkPhysicalDeviceMemoryProperties = zeroed();
@@ -1100,6 +1793,8 @@ pub struct VulkanPresenter {
     swapchain_color_space: i32,
     swapchain_extent: VkExtent2D,
     present_mode: i32,
+    /// Desired vsync state; FIFO when true, legacy non-blocking modes when off.
+    vsync: bool,
     images: Vec<VkImage>,
     acquire_semaphore: VkSemaphore,
     render_finished: Vec<VkSemaphore>,
@@ -1115,6 +1810,30 @@ pub struct VulkanPresenter {
     staging_mapped: *mut c_void,
     staging_size: u64,
     staging_coherent: bool,
+
+    // GPU scaling pipeline resources.
+    vertex_shader: VkShaderModule,
+    fragment_shader_nearest: VkShaderModule,
+    fragment_shader_smooth: VkShaderModule,
+    descriptor_set_layout: VkDescriptorSetLayout,
+    pipeline_layout: VkPipelineLayout,
+    descriptor_pool: VkDescriptorPool,
+    descriptor_nearest: VkDescriptorSet,
+    descriptor_smooth: VkDescriptorSet,
+    sampler_nearest: VkSampler,
+    sampler_smooth: VkSampler,
+    render_pass: VkRenderPass,
+    render_pass_format: i32,
+    pipeline_nearest: VkPipeline,
+    pipeline_smooth: VkPipeline,
+    swapchain_views: Vec<VkImageView>,
+    framebuffers: Vec<VkFramebuffer>,
+
+    src_image: VkImage,
+    src_memory: VkDeviceMemory,
+    src_view: VkImageView,
+    src_width: usize,
+    src_height: usize,
 }
 
 impl VulkanPresenter {
@@ -1310,6 +2029,7 @@ impl VulkanPresenter {
                 height: 0,
             },
             present_mode: 0,
+            vsync: false,
             images: Vec::new(),
             acquire_semaphore: 0,
             render_finished: Vec::new(),
@@ -1323,9 +2043,34 @@ impl VulkanPresenter {
             staging_mapped: ptr::null_mut(),
             staging_size: 0,
             staging_coherent: false,
+            vertex_shader: 0,
+            fragment_shader_nearest: 0,
+            fragment_shader_smooth: 0,
+            descriptor_set_layout: 0,
+            pipeline_layout: 0,
+            descriptor_pool: 0,
+            descriptor_nearest: 0,
+            descriptor_smooth: 0,
+            sampler_nearest: 0,
+            sampler_smooth: 0,
+            render_pass: 0,
+            render_pass_format: 0,
+            pipeline_nearest: 0,
+            pipeline_smooth: 0,
+            swapchain_views: Vec::new(),
+            framebuffers: Vec::new(),
+            src_image: 0,
+            src_memory: 0,
+            src_view: 0,
+            src_width: 0,
+            src_height: 0,
         };
         if !presenter.create_command_resources() {
             eprintln!("vudu_platform: Vulkan command resource creation failed");
+            return None;
+        }
+        if !presenter.create_graphics_resources() {
+            eprintln!("vudu_platform: Vulkan graphics pipeline resource creation failed");
             return None;
         }
         match presenter.rebuild_swapchain(width, height) {
@@ -1407,6 +2152,682 @@ impl VulkanPresenter {
         true
     }
 
+    unsafe fn create_shader_module_from_spv(&self, code: &[u32]) -> Option<VkShaderModule> {
+        let info = VkShaderModuleCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            code_size: code.len() * size_of::<u32>(),
+            p_code: code.as_ptr(),
+        };
+        let mut module: VkShaderModule = 0;
+        if (self.device_fns.create_shader_module)(
+            self.device,
+            &info,
+            ptr::null(),
+            &mut module,
+        ) == VK_SUCCESS
+            && module != 0
+        {
+            Some(module)
+        } else {
+            None
+        }
+    }
+
+    unsafe fn create_graphics_resources(&mut self) -> bool {
+        let Some(vs) = self.create_shader_module_from_spv(&VS_FULLSCREEN_SPV) else {
+            return false;
+        };
+        self.vertex_shader = vs;
+        let Some(ps_nearest) = self.create_shader_module_from_spv(&PS_NEAREST_SPV) else {
+            return false;
+        };
+        self.fragment_shader_nearest = ps_nearest;
+        let Some(ps_smooth) = self.create_shader_module_from_spv(&PS_SMOOTH_SPV) else {
+            return false;
+        };
+        self.fragment_shader_smooth = ps_smooth;
+
+        let bindings = [
+            VkDescriptorSetLayoutBinding {
+                binding: 0,
+                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_FRAGMENT_BIT,
+                p_immutable_samplers: ptr::null(),
+            },
+            VkDescriptorSetLayoutBinding {
+                binding: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLER,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_FRAGMENT_BIT,
+                p_immutable_samplers: ptr::null(),
+            },
+        ];
+        let set_layout_info = VkDescriptorSetLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            binding_count: bindings.len() as u32,
+            p_bindings: bindings.as_ptr(),
+        };
+        if (self.device_fns.create_descriptor_set_layout)(
+            self.device,
+            &set_layout_info,
+            ptr::null(),
+            &mut self.descriptor_set_layout,
+        ) != VK_SUCCESS
+            || self.descriptor_set_layout == 0
+        {
+            return false;
+        }
+
+        let set_layouts = [self.descriptor_set_layout];
+        let push_range = VkPushConstantRange {
+            stage_flags: VK_SHADER_STAGE_FRAGMENT_BIT,
+            offset: 0,
+            size: 16,
+        };
+        let pipeline_layout_info = VkPipelineLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            set_layout_count: 1,
+            p_set_layouts: set_layouts.as_ptr(),
+            push_constant_range_count: 1,
+            p_push_constant_ranges: &push_range,
+        };
+        if (self.device_fns.create_pipeline_layout)(
+            self.device,
+            &pipeline_layout_info,
+            ptr::null(),
+            &mut self.pipeline_layout,
+        ) != VK_SUCCESS
+            || self.pipeline_layout == 0
+        {
+            return false;
+        }
+
+        let make_sampler_desc = |filter: i32| VkSamplerCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            mag_filter: filter,
+            min_filter: filter,
+            mipmap_mode: VK_SAMPLER_MIPMAP_MODE_NEAREST,
+            address_mode_u: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            address_mode_v: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            address_mode_w: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            mip_lod_bias: 0.0,
+            anisotropy_enable: 0,
+            max_anisotropy: 1.0,
+            compare_enable: 0,
+            compare_op: VK_COMPARE_OP_NEVER,
+            min_lod: 0.0,
+            max_lod: 0.0,
+            border_color: VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
+            unnormalized_coordinates: 0,
+        };
+        let nearest_desc = make_sampler_desc(VK_FILTER_NEAREST);
+        if (self.device_fns.create_sampler)(
+            self.device,
+            &nearest_desc,
+            ptr::null(),
+            &mut self.sampler_nearest,
+        ) != VK_SUCCESS
+            || self.sampler_nearest == 0
+        {
+            return false;
+        }
+        let linear_desc = make_sampler_desc(VK_FILTER_LINEAR);
+        if (self.device_fns.create_sampler)(
+            self.device,
+            &linear_desc,
+            ptr::null(),
+            &mut self.sampler_smooth,
+        ) != VK_SUCCESS
+            || self.sampler_smooth == 0
+        {
+            return false;
+        }
+
+        let pool_sizes = [
+            VkDescriptorPoolSize {
+                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                descriptor_count: 2,
+            },
+            VkDescriptorPoolSize {
+                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLER,
+                descriptor_count: 2,
+            },
+        ];
+        let pool_info = VkDescriptorPoolCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            max_sets: 2,
+            pool_size_count: pool_sizes.len() as u32,
+            p_pool_sizes: pool_sizes.as_ptr(),
+        };
+        if (self.device_fns.create_descriptor_pool)(
+            self.device,
+            &pool_info,
+            ptr::null(),
+            &mut self.descriptor_pool,
+        ) != VK_SUCCESS
+            || self.descriptor_pool == 0
+        {
+            return false;
+        }
+        let layouts = [self.descriptor_set_layout, self.descriptor_set_layout];
+        let alloc_info = VkDescriptorSetAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            descriptor_pool: self.descriptor_pool,
+            descriptor_set_count: 2,
+            p_set_layouts: layouts.as_ptr(),
+        };
+        let mut sets: [VkDescriptorSet; 2] = [0, 0];
+        if (self.device_fns.allocate_descriptor_sets)(
+            self.device,
+            &alloc_info,
+            sets.as_mut_ptr(),
+        ) != VK_SUCCESS
+            || sets[0] == 0
+            || sets[1] == 0
+        {
+            return false;
+        }
+        self.descriptor_nearest = sets[0];
+        self.descriptor_smooth = sets[1];
+        true
+    }
+
+    unsafe fn create_presentation_pipeline(
+        &self,
+        fragment_module: VkShaderModule,
+    ) -> Option<VkPipeline> {
+        let entry_point = c"main".as_ptr();
+        let stages = [
+            VkPipelineShaderStageCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                p_next: ptr::null(),
+                flags: 0,
+                stage: VK_SHADER_STAGE_VERTEX_BIT,
+                module: self.vertex_shader,
+                p_name: entry_point,
+                p_specialization_info: ptr::null(),
+            },
+            VkPipelineShaderStageCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                p_next: ptr::null(),
+                flags: 0,
+                stage: VK_SHADER_STAGE_FRAGMENT_BIT,
+                module: fragment_module,
+                p_name: entry_point,
+                p_specialization_info: ptr::null(),
+            },
+        ];
+        let vertex_input = VkPipelineVertexInputStateCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            vertex_binding_description_count: 0,
+            p_vertex_binding_descriptions: ptr::null(),
+            vertex_attribute_description_count: 0,
+            p_vertex_attribute_descriptions: ptr::null(),
+        };
+        let input_assembly = VkPipelineInputAssemblyStateCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            topology: VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+            primitive_restart_enable: 0,
+        };
+        let viewport_state = VkPipelineViewportStateCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            viewport_count: 1,
+            p_viewports: ptr::null(),
+            scissor_count: 1,
+            p_scissors: ptr::null(),
+        };
+        let rasterization = VkPipelineRasterizationStateCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            depth_clamp_enable: 0,
+            rasterizer_discard_enable: 0,
+            polygon_mode: VK_POLYGON_MODE_FILL,
+            cull_mode: VK_CULL_MODE_NONE,
+            front_face: VK_FRONT_FACE_COUNTER_CLOCKWISE,
+            depth_bias_enable: 0,
+            depth_bias_constant_factor: 0.0,
+            depth_bias_clamp: 0.0,
+            depth_bias_slope_factor: 0.0,
+            line_width: 1.0,
+        };
+        let multisample = VkPipelineMultisampleStateCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            rasterization_samples: VK_SAMPLE_COUNT_1_BIT,
+            sample_shading_enable: 0,
+            min_sample_shading: 0.0,
+            p_sample_mask: ptr::null(),
+            alpha_to_coverage_enable: 0,
+            alpha_to_one_enable: 0,
+        };
+        let blend_attachment = VkPipelineColorBlendAttachmentState {
+            blend_enable: 0,
+            src_color_blend_factor: VK_BLEND_FACTOR_ONE,
+            dst_color_blend_factor: VK_BLEND_FACTOR_ZERO,
+            color_blend_op: VK_BLEND_OP_ADD,
+            src_alpha_blend_factor: VK_BLEND_FACTOR_ONE,
+            dst_alpha_blend_factor: VK_BLEND_FACTOR_ZERO,
+            alpha_blend_op: VK_BLEND_OP_ADD,
+            color_write_mask: 0xF,
+        };
+        let color_blend = VkPipelineColorBlendStateCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            logic_op_enable: 0,
+            logic_op: 0,
+            attachment_count: 1,
+            p_attachments: &blend_attachment,
+            blend_constants: [0.0; 4],
+        };
+        let dynamic_states = [VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR];
+        let dynamic_state = VkPipelineDynamicStateCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            dynamic_state_count: dynamic_states.len() as u32,
+            p_dynamic_states: dynamic_states.as_ptr(),
+        };
+        let pipeline_info = VkGraphicsPipelineCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            stage_count: stages.len() as u32,
+            p_stages: stages.as_ptr(),
+            p_vertex_input_state: &vertex_input,
+            p_input_assembly_state: &input_assembly,
+            p_tessellation_state: ptr::null(),
+            p_viewport_state: &viewport_state,
+            p_rasterization_state: &rasterization,
+            p_multisample_state: &multisample,
+            p_depth_stencil_state: ptr::null(),
+            p_color_blend_state: &color_blend,
+            p_dynamic_state: &dynamic_state,
+            layout: self.pipeline_layout,
+            render_pass: self.render_pass,
+            subpass: 0,
+            base_pipeline_handle: 0,
+            base_pipeline_index: -1,
+        };
+        let mut pipeline: VkPipeline = 0;
+        if (self.device_fns.create_graphics_pipelines)(
+            self.device,
+            0,
+            1,
+            &pipeline_info,
+            ptr::null(),
+            &mut pipeline,
+        ) == VK_SUCCESS
+            && pipeline != 0
+        {
+            Some(pipeline)
+        } else {
+            None
+        }
+    }
+
+    unsafe fn destroy_render_pass_objects(&mut self) {
+        if !self.device.is_null() {
+            if self.pipeline_nearest != 0 {
+                (self.device_fns.destroy_pipeline)(
+                    self.device,
+                    self.pipeline_nearest,
+                    ptr::null(),
+                );
+            }
+            if self.pipeline_smooth != 0 {
+                (self.device_fns.destroy_pipeline)(
+                    self.device,
+                    self.pipeline_smooth,
+                    ptr::null(),
+                );
+            }
+            if self.render_pass != 0 {
+                (self.device_fns.destroy_render_pass)(
+                    self.device,
+                    self.render_pass,
+                    ptr::null(),
+                );
+            }
+        }
+        self.pipeline_nearest = 0;
+        self.pipeline_smooth = 0;
+        self.render_pass = 0;
+        self.render_pass_format = 0;
+    }
+
+    unsafe fn ensure_render_pass(&mut self, format: i32) -> bool {
+        if self.render_pass != 0 && self.render_pass_format == format {
+            return true;
+        }
+        self.destroy_render_pass_objects();
+        let attachment = VkAttachmentDescription {
+            flags: 0,
+            format,
+            samples: VK_SAMPLE_COUNT_1_BIT,
+            load_op: VK_ATTACHMENT_LOAD_OP_CLEAR,
+            store_op: VK_ATTACHMENT_STORE_OP_STORE,
+            stencil_load_op: VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            stencil_store_op: VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+            final_layout: VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+        };
+        let color_reference = VkAttachmentReference {
+            attachment: 0,
+            layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        };
+        let subpass = VkSubpassDescription {
+            flags: 0,
+            pipeline_bind_point: VK_PIPELINE_BIND_POINT_GRAPHICS,
+            input_attachment_count: 0,
+            p_input_attachments: ptr::null(),
+            color_attachment_count: 1,
+            p_color_attachments: &color_reference,
+            p_resolve_attachments: ptr::null(),
+            p_depth_stencil_attachment: ptr::null(),
+            preserve_attachment_count: 0,
+            p_preserve_attachments: ptr::null(),
+        };
+        let dependency = VkSubpassDependency {
+            src_subpass: VK_SUBPASS_EXTERNAL,
+            dst_subpass: 0,
+            src_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            dst_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            src_access_mask: 0,
+            dst_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            dependency_flags: 0,
+        };
+        let render_pass_info = VkRenderPassCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            attachment_count: 1,
+            p_attachments: &attachment,
+            subpass_count: 1,
+            p_subpasses: &subpass,
+            dependency_count: 1,
+            p_dependencies: &dependency,
+        };
+        let mut render_pass: VkRenderPass = 0;
+        if (self.device_fns.create_render_pass)(
+            self.device,
+            &render_pass_info,
+            ptr::null(),
+            &mut render_pass,
+        ) != VK_SUCCESS
+            || render_pass == 0
+        {
+            return false;
+        }
+        self.render_pass = render_pass;
+        self.render_pass_format = format;
+        let Some(pipeline_nearest) =
+            self.create_presentation_pipeline(self.fragment_shader_nearest)
+        else {
+            self.destroy_render_pass_objects();
+            return false;
+        };
+        self.pipeline_nearest = pipeline_nearest;
+        let Some(pipeline_smooth) = self.create_presentation_pipeline(self.fragment_shader_smooth)
+        else {
+            self.destroy_render_pass_objects();
+            return false;
+        };
+        self.pipeline_smooth = pipeline_smooth;
+        true
+    }
+
+    unsafe fn destroy_source_image(&mut self) {
+        if !self.device.is_null() {
+            if self.src_view != 0 {
+                (self.device_fns.destroy_image_view)(self.device, self.src_view, ptr::null());
+                self.src_view = 0;
+            }
+            if self.src_image != 0 {
+                (self.device_fns.destroy_image)(self.device, self.src_image, ptr::null());
+                self.src_image = 0;
+            }
+            if self.src_memory != 0 {
+                (self.device_fns.free_memory)(self.device, self.src_memory, ptr::null());
+                self.src_memory = 0;
+            }
+        }
+        self.src_width = 0;
+        self.src_height = 0;
+    }
+
+    unsafe fn update_source_descriptors(&self) {
+        let infos = [
+            VkDescriptorImageInfo {
+                sampler: 0,
+                image_view: self.src_view,
+                image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            },
+            VkDescriptorImageInfo {
+                sampler: self.sampler_nearest,
+                image_view: 0,
+                image_layout: 0,
+            },
+            VkDescriptorImageInfo {
+                sampler: 0,
+                image_view: self.src_view,
+                image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            },
+            VkDescriptorImageInfo {
+                sampler: self.sampler_smooth,
+                image_view: 0,
+                image_layout: 0,
+            },
+        ];
+        let writes = [
+            VkWriteDescriptorSet {
+                s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                p_next: ptr::null(),
+                dst_set: self.descriptor_nearest,
+                dst_binding: 0,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                p_image_info: &infos[0],
+                p_buffer_info: ptr::null(),
+                p_texel_buffer_view: ptr::null(),
+            },
+            VkWriteDescriptorSet {
+                s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                p_next: ptr::null(),
+                dst_set: self.descriptor_nearest,
+                dst_binding: 1,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLER,
+                p_image_info: &infos[1],
+                p_buffer_info: ptr::null(),
+                p_texel_buffer_view: ptr::null(),
+            },
+            VkWriteDescriptorSet {
+                s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                p_next: ptr::null(),
+                dst_set: self.descriptor_smooth,
+                dst_binding: 0,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                p_image_info: &infos[2],
+                p_buffer_info: ptr::null(),
+                p_texel_buffer_view: ptr::null(),
+            },
+            VkWriteDescriptorSet {
+                s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                p_next: ptr::null(),
+                dst_set: self.descriptor_smooth,
+                dst_binding: 1,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLER,
+                p_image_info: &infos[3],
+                p_buffer_info: ptr::null(),
+                p_texel_buffer_view: ptr::null(),
+            },
+        ];
+        (self.device_fns.update_descriptor_sets)(self.device, 4, writes.as_ptr(), 0, ptr::null());
+    }
+
+    unsafe fn ensure_source_image(
+        &mut self,
+        width: usize,
+        height: usize,
+    ) -> Result<(), GpuPresentResult> {
+        if self.src_view != 0 && self.src_width == width && self.src_height == height {
+            return Ok(());
+        }
+        let Ok(width_u32) = u32::try_from(width) else {
+            return Err(GpuPresentResult::Fallback);
+        };
+        let Ok(height_u32) = u32::try_from(height) else {
+            return Err(GpuPresentResult::Fallback);
+        };
+        if width_u32 == 0 || height_u32 == 0 || width_u32 > 16384 || height_u32 > 16384 {
+            return Err(GpuPresentResult::Fallback);
+        }
+        self.destroy_source_image();
+        let image_info = VkImageCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            image_type: VK_IMAGE_TYPE_2D,
+            format: VK_FORMAT_B8G8R8A8_UNORM,
+            extent: VkExtent3D {
+                width: width_u32,
+                height: height_u32,
+                depth: 1,
+            },
+            mip_levels: 1,
+            array_layers: 1,
+            samples: VK_SAMPLE_COUNT_1_BIT,
+            tiling: VK_IMAGE_TILING_OPTIMAL,
+            usage: VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+            queue_family_index_count: 0,
+            p_queue_family_indices: ptr::null(),
+            initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+        let mut image: VkImage = 0;
+        if (self.device_fns.create_image)(
+            self.device,
+            &image_info,
+            ptr::null(),
+            &mut image,
+        ) != VK_SUCCESS
+            || image == 0
+        {
+            if image != 0 {
+                (self.device_fns.destroy_image)(self.device, image, ptr::null());
+            }
+            return Err(GpuPresentResult::Failed);
+        }
+        let mut requirements: VkMemoryRequirements = zeroed();
+        (self.device_fns.get_image_memory_requirements)(self.device, image, &mut requirements);
+        let Some((memory_type_index, _)) = find_memory_type(
+            &self.memory_props,
+            requirements.memory_type_bits,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            0,
+        ) else {
+            (self.device_fns.destroy_image)(self.device, image, ptr::null());
+            return Err(GpuPresentResult::Failed);
+        };
+        let alloc_info = VkMemoryAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            allocation_size: requirements.size,
+            memory_type_index,
+        };
+        let mut memory: VkDeviceMemory = 0;
+        if (self.device_fns.allocate_memory)(
+            self.device,
+            &alloc_info,
+            ptr::null(),
+            &mut memory,
+        ) != VK_SUCCESS
+            || memory == 0
+        {
+            if memory != 0 {
+                (self.device_fns.free_memory)(self.device, memory, ptr::null());
+            }
+            (self.device_fns.destroy_image)(self.device, image, ptr::null());
+            return Err(GpuPresentResult::Failed);
+        }
+        if (self.device_fns.bind_image_memory)(self.device, image, memory, 0) != VK_SUCCESS {
+            (self.device_fns.free_memory)(self.device, memory, ptr::null());
+            (self.device_fns.destroy_image)(self.device, image, ptr::null());
+            return Err(GpuPresentResult::Failed);
+        }
+        let view_info = VkImageViewCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            image,
+            view_type: VK_IMAGE_VIEW_TYPE_2D,
+            format: VK_FORMAT_B8G8R8A8_UNORM,
+            components: VkComponentMapping {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 0,
+            },
+            subresource_range: VkImageSubresourceRange {
+                aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+        };
+        let mut view: VkImageView = 0;
+        if (self.device_fns.create_image_view)(
+            self.device,
+            &view_info,
+            ptr::null(),
+            &mut view,
+        ) != VK_SUCCESS
+            || view == 0
+        {
+            if view != 0 {
+                (self.device_fns.destroy_image_view)(self.device, view, ptr::null());
+            }
+            (self.device_fns.free_memory)(self.device, memory, ptr::null());
+            (self.device_fns.destroy_image)(self.device, image, ptr::null());
+            return Err(GpuPresentResult::Failed);
+        }
+        self.src_image = image;
+        self.src_memory = memory;
+        self.src_view = view;
+        self.src_width = width;
+        self.src_height = height;
+        self.update_source_descriptors();
+        Ok(())
+    }
+
     unsafe fn wait_pending_fence(&mut self) -> bool {
         if !self.fence_pending {
             return true;
@@ -1426,6 +2847,20 @@ impl VulkanPresenter {
 
     unsafe fn destroy_swapchain_objects(&mut self) {
         if !self.device.is_null() {
+            for framebuffer in self.framebuffers.drain(..) {
+                if framebuffer != 0 {
+                    (self.device_fns.destroy_framebuffer)(
+                        self.device,
+                        framebuffer,
+                        ptr::null(),
+                    );
+                }
+            }
+            for view in self.swapchain_views.drain(..) {
+                if view != 0 {
+                    (self.device_fns.destroy_image_view)(self.device, view, ptr::null());
+                }
+            }
             if self.swapchain != 0 {
                 (self.device_fns.destroy_swapchain_khr)(
                     self.device,
@@ -1440,6 +2875,8 @@ impl VulkanPresenter {
                 }
             }
         } else {
+            self.framebuffers.clear();
+            self.swapchain_views.clear();
             self.render_finished.clear();
         }
         self.images.clear();
@@ -1473,7 +2910,7 @@ impl VulkanPresenter {
         {
             return Err(GpuPresentResult::Failed);
         }
-        if caps.supported_usage_flags & VK_IMAGE_USAGE_TRANSFER_DST_BIT == 0 {
+        if caps.supported_usage_flags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT == 0 {
             return Err(GpuPresentResult::Failed);
         }
         if caps.max_image_extent.width == 0 || caps.max_image_extent.height == 0 {
@@ -1505,9 +2942,12 @@ impl VulkanPresenter {
         else {
             return Err(GpuPresentResult::Failed);
         };
-        let Some(present_mode) =
-            select_present_mode(&self.instance_fns, self.physical_device, self.surface)
-        else {
+        let Some(present_mode) = select_present_mode(
+            &self.instance_fns,
+            self.physical_device,
+            self.surface,
+            self.vsync,
+        ) else {
             return Err(GpuPresentResult::Failed);
         };
         let min_count = caps.min_image_count.max(1);
@@ -1544,7 +2984,7 @@ impl VulkanPresenter {
             image_color_space: color_space,
             image_extent: extent,
             image_array_layers: 1,
-            image_usage: VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            image_usage: VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
             image_sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
             queue_family_index_count: 0,
             p_queue_family_indices: ptr::null(),
@@ -1595,6 +3035,100 @@ impl VulkanPresenter {
             return Err(GpuPresentResult::Failed);
         }
         self.images = images;
+
+        // The color-attachment render pass and graphics pipelines depend on
+        // the swap-chain format, so create them once the format is known.
+        if !self.ensure_render_pass(format) {
+            self.destroy_swapchain_objects();
+            return Err(GpuPresentResult::Failed);
+        }
+        let view_range = VkImageSubresourceRange {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let mut views = Vec::with_capacity(self.images.len());
+        for &image in &self.images {
+            let view_info = VkImageViewCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                p_next: ptr::null(),
+                flags: 0,
+                image,
+                view_type: VK_IMAGE_VIEW_TYPE_2D,
+                format,
+                components: VkComponentMapping {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 0,
+                },
+                subresource_range: view_range,
+            };
+            let mut view: VkImageView = 0;
+            if (self.device_fns.create_image_view)(
+                self.device,
+                &view_info,
+                ptr::null(),
+                &mut view,
+            ) != VK_SUCCESS
+                || view == 0
+            {
+                if view != 0 {
+                    (self.device_fns.destroy_image_view)(self.device, view, ptr::null());
+                }
+                for created in views {
+                    (self.device_fns.destroy_image_view)(self.device, created, ptr::null());
+                }
+                self.destroy_swapchain_objects();
+                return Err(GpuPresentResult::Failed);
+            }
+            views.push(view);
+        }
+        self.swapchain_views = views;
+        let mut framebuffers = Vec::with_capacity(self.swapchain_views.len());
+        for &view in &self.swapchain_views {
+            let framebuffer_info = VkFramebufferCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+                p_next: ptr::null(),
+                flags: 0,
+                render_pass: self.render_pass,
+                attachment_count: 1,
+                p_attachments: &view,
+                width: extent.width,
+                height: extent.height,
+                layers: 1,
+            };
+            let mut framebuffer: VkFramebuffer = 0;
+            if (self.device_fns.create_framebuffer)(
+                self.device,
+                &framebuffer_info,
+                ptr::null(),
+                &mut framebuffer,
+            ) != VK_SUCCESS
+                || framebuffer == 0
+            {
+                if framebuffer != 0 {
+                    (self.device_fns.destroy_framebuffer)(
+                        self.device,
+                        framebuffer,
+                        ptr::null(),
+                    );
+                }
+                for created in framebuffers {
+                    (self.device_fns.destroy_framebuffer)(
+                        self.device,
+                        created,
+                        ptr::null(),
+                    );
+                }
+                self.destroy_swapchain_objects();
+                return Err(GpuPresentResult::Failed);
+            }
+            framebuffers.push(framebuffer);
+        }
+        self.framebuffers = framebuffers;
 
         let semaphore_info = VkSemaphoreCreateInfo {
             s_type: VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
@@ -1738,14 +3272,32 @@ impl VulkanPresenter {
         Ok(())
     }
 
-    /// Upload the full-target frame and present it. On `Fallback`, the caller
-    /// presents this frame via its software path and keeps this presenter for
-    /// the next frame. On `Failed`, the caller retires it permanently.
+    /// Toggle FIFO/blocking-vblank versus non-blocking present modes at a safe
+    /// next-frame boundary. The swapchain is recreated lazily by `present`
+    /// after waiting for the in-flight fence.
+    pub fn set_vsync(&mut self, enabled: bool) {
+        if self.vsync != enabled {
+            self.vsync = enabled;
+            if self.swapchain != 0 {
+                self.needs_recreate = true;
+            }
+        }
+    }
+
+    /// Upload the raw source frame, scale/blit it into the centered
+    /// destination rectangle on the GPU, and present it. On `Fallback`, the
+    /// caller presents this frame via its software path and keeps this
+    /// presenter for the next frame. On `Failed`, the caller retires it.
+    #[allow(clippy::too_many_arguments)]
     pub fn present(
         &mut self,
         pixels: &[u32],
-        width: usize,
-        height: usize,
+        src_width: usize,
+        src_height: usize,
+        target_width: usize,
+        target_height: usize,
+        fit: PresentFit,
+        filter: ScalingFilter,
     ) -> GpuPresentResult {
         if self.device.is_null()
             || self.queue.is_null()
@@ -1756,15 +3308,20 @@ impl VulkanPresenter {
         {
             return GpuPresentResult::Failed;
         }
-        let Some(required) = width.checked_mul(height) else {
+        let Some(required) = src_width.checked_mul(src_height) else {
             return GpuPresentResult::Fallback;
         };
         if required == 0 || pixels.len() < required {
             return GpuPresentResult::Fallback;
         }
-        if width > 16384 || height > 16384 {
+        if src_width > 16384 || src_height > 16384 {
             return GpuPresentResult::Fallback;
         }
+        let Some(rect) = present_rect(src_width, src_height, target_width, target_height, fit)
+        else {
+            return GpuPresentResult::Fallback;
+        };
+
         unsafe {
             if !self.wait_pending_fence() {
                 return GpuPresentResult::Failed;
@@ -1772,14 +3329,21 @@ impl VulkanPresenter {
             if self.needs_recreate
                 || self.swapchain == 0
                 || self.images.is_empty()
-                || self.swapchain_extent.width as usize != width
-                || self.swapchain_extent.height as usize != height
+                || self.render_pass == 0
+                || self.pipeline_nearest == 0
+                || self.pipeline_smooth == 0
+                || self.framebuffers.len() != self.images.len()
+                || self.swapchain_extent.width as usize != target_width
+                || self.swapchain_extent.height as usize != target_height
             {
-                if let Err(result) = self.rebuild_swapchain(width, height) {
+                if let Err(result) = self.rebuild_swapchain(target_width, target_height) {
                     return result;
                 }
             }
-            if let Err(result) = self.ensure_staging(width, height) {
+            if let Err(result) = self.ensure_staging(src_width, src_height) {
+                return result;
+            }
+            if let Err(result) = self.ensure_source_image(src_width, src_height) {
                 return result;
             }
 
@@ -1812,11 +3376,14 @@ impl VulkanPresenter {
                 self.needs_recreate = true;
             }
             let image_slot = image_index as usize;
-            if image_slot >= self.images.len() || image_slot >= self.render_finished.len() {
+            if image_slot >= self.images.len()
+                || image_slot >= self.render_finished.len()
+                || image_slot >= self.framebuffers.len()
+            {
                 return GpuPresentResult::Failed;
             }
 
-            let byte_len = width * height * 4;
+            let byte_len = required * 4;
             ptr::copy_nonoverlapping(
                 pixels.as_ptr() as *const u8,
                 self.staging_mapped as *mut u8,
@@ -1830,11 +3397,8 @@ impl VulkanPresenter {
                     offset: 0,
                     size: VK_WHOLE_SIZE,
                 };
-                if (self.device_fns.flush_mapped_memory_ranges)(
-                    self.device,
-                    1,
-                    &range,
-                ) != VK_SUCCESS
+                if (self.device_fns.flush_mapped_memory_ranges)(self.device, 1, &range)
+                    != VK_SUCCESS
                 {
                     return GpuPresentResult::Failed;
                 }
@@ -1854,7 +3418,6 @@ impl VulkanPresenter {
             {
                 return GpuPresentResult::Failed;
             }
-            let image = self.images[image_slot];
             let subresource_range = VkImageSubresourceRange {
                 aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
                 base_mip_level: 0,
@@ -1871,7 +3434,7 @@ impl VulkanPresenter {
                 new_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
                 dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                image,
+                image: self.src_image,
                 subresource_range,
             };
             (self.device_fns.cmd_pipeline_barrier)(
@@ -1898,49 +3461,126 @@ impl VulkanPresenter {
                 },
                 image_offset: VkOffset3D { x: 0, y: 0, z: 0 },
                 image_extent: VkExtent3D {
-                    width: width as u32,
-                    height: height as u32,
+                    width: src_width as u32,
+                    height: src_height as u32,
                     depth: 1,
                 },
             };
             (self.device_fns.cmd_copy_buffer_to_image)(
                 self.command_buffer,
                 self.staging_buffer,
-                image,
+                self.src_image,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 1,
                 &copy_region,
             );
-            let to_present = VkImageMemoryBarrier {
+            let to_sampled = VkImageMemoryBarrier {
                 s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                 p_next: ptr::null(),
                 src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
-                dst_access_mask: 0,
+                dst_access_mask: VK_ACCESS_SHADER_READ_BIT,
                 old_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                new_layout: VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                new_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
                 dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                image,
+                image: self.src_image,
                 subresource_range,
             };
             (self.device_fns.cmd_pipeline_barrier)(
                 self.command_buffer,
                 VK_PIPELINE_STAGE_TRANSFER_BIT,
-                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                 0,
                 0,
                 ptr::null(),
                 0,
                 ptr::null(),
                 1,
-                &to_present,
+                &to_sampled,
             );
+
+            let clear_value = VkClearValue {
+                color: [0.0, 0.0, 0.0, 1.0],
+            };
+            let render_area = VkRect2D {
+                offset: VkOffset2D { x: 0, y: 0 },
+                extent: self.swapchain_extent,
+            };
+            let render_pass_begin = VkRenderPassBeginInfo {
+                s_type: VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                p_next: ptr::null(),
+                render_pass: self.render_pass,
+                framebuffer: self.framebuffers[image_slot],
+                render_area,
+                clear_value_count: 1,
+                p_clear_values: &clear_value,
+            };
+            (self.device_fns.cmd_begin_render_pass)(
+                self.command_buffer,
+                &render_pass_begin,
+                VK_SUBPASS_CONTENTS_INLINE,
+            );
+            let (pipeline, descriptor_set) = match filter {
+                ScalingFilter::Nearest => (self.pipeline_nearest, self.descriptor_nearest),
+                ScalingFilter::Smooth => (self.pipeline_smooth, self.descriptor_smooth),
+            };
+            (self.device_fns.cmd_bind_pipeline)(
+                self.command_buffer,
+                VK_PIPELINE_BIND_POINT_GRAPHICS,
+                pipeline,
+            );
+            (self.device_fns.cmd_bind_descriptor_sets)(
+                self.command_buffer,
+                VK_PIPELINE_BIND_POINT_GRAPHICS,
+                self.pipeline_layout,
+                0,
+                1,
+                &descriptor_set,
+                0,
+                ptr::null(),
+            );
+            let viewport = VkViewport {
+                x: rect.x as f32,
+                y: rect.y as f32,
+                width: rect.width as f32,
+                height: rect.height as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            };
+            (self.device_fns.cmd_set_viewport)(self.command_buffer, 0, 1, &viewport);
+            let scissor = VkRect2D {
+                offset: VkOffset2D {
+                    x: rect.x as i32,
+                    y: rect.y as i32,
+                },
+                extent: VkExtent2D {
+                    width: rect.width as u32,
+                    height: rect.height as u32,
+                },
+            };
+            (self.device_fns.cmd_set_scissor)(self.command_buffer, 0, 1, &scissor);
+            let params: [f32; 4] = [
+                src_width as f32,
+                src_height as f32,
+                1.0 / rect.width as f32,
+                1.0 / rect.height as f32,
+            ];
+            (self.device_fns.cmd_push_constants)(
+                self.command_buffer,
+                self.pipeline_layout,
+                VK_SHADER_STAGE_FRAGMENT_BIT,
+                0,
+                16,
+                params.as_ptr() as *const c_void,
+            );
+            (self.device_fns.cmd_draw)(self.command_buffer, 3, 1, 0, 0);
+            (self.device_fns.cmd_end_render_pass)(self.command_buffer);
             if (self.device_fns.end_command_buffer)(self.command_buffer) != VK_SUCCESS {
                 return GpuPresentResult::Failed;
             }
 
             let wait_semaphores = [self.acquire_semaphore];
-            let wait_stages = [VK_PIPELINE_STAGE_TRANSFER_BIT];
+            let wait_stages = [VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT];
             let signal_semaphores = [self.render_finished[image_slot]];
             let command_buffers = [self.command_buffer];
             let submit_info = VkSubmitInfo {
@@ -2010,6 +3650,72 @@ impl Drop for VulkanPresenter {
                 }
                 let _ = (self.device_fns.device_wait_idle)(self.device);
                 self.destroy_swapchain_objects();
+                self.destroy_source_image();
+                self.destroy_render_pass_objects();
+                if self.descriptor_pool != 0 {
+                    (self.device_fns.destroy_descriptor_pool)(
+                        self.device,
+                        self.descriptor_pool,
+                        ptr::null(),
+                    );
+                    self.descriptor_pool = 0;
+                }
+                if self.pipeline_layout != 0 {
+                    (self.device_fns.destroy_pipeline_layout)(
+                        self.device,
+                        self.pipeline_layout,
+                        ptr::null(),
+                    );
+                    self.pipeline_layout = 0;
+                }
+                if self.descriptor_set_layout != 0 {
+                    (self.device_fns.destroy_descriptor_set_layout)(
+                        self.device,
+                        self.descriptor_set_layout,
+                        ptr::null(),
+                    );
+                    self.descriptor_set_layout = 0;
+                }
+                if self.vertex_shader != 0 {
+                    (self.device_fns.destroy_shader_module)(
+                        self.device,
+                        self.vertex_shader,
+                        ptr::null(),
+                    );
+                    self.vertex_shader = 0;
+                }
+                if self.fragment_shader_nearest != 0 {
+                    (self.device_fns.destroy_shader_module)(
+                        self.device,
+                        self.fragment_shader_nearest,
+                        ptr::null(),
+                    );
+                    self.fragment_shader_nearest = 0;
+                }
+                if self.fragment_shader_smooth != 0 {
+                    (self.device_fns.destroy_shader_module)(
+                        self.device,
+                        self.fragment_shader_smooth,
+                        ptr::null(),
+                    );
+                    self.fragment_shader_smooth = 0;
+                }
+                if self.sampler_nearest != 0 {
+                    (self.device_fns.destroy_sampler)(
+                        self.device,
+                        self.sampler_nearest,
+                        ptr::null(),
+                    );
+                    self.sampler_nearest = 0;
+                }
+                if self.sampler_smooth != 0 {
+                    (self.device_fns.destroy_sampler)(
+                        self.device,
+                        self.sampler_smooth,
+                        ptr::null(),
+                    );
+                    self.sampler_smooth = 0;
+                }
                 self.destroy_staging();
                 if self.command_pool != 0 {
                     (self.device_fns.destroy_command_pool)(

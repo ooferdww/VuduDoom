@@ -44,14 +44,15 @@ pub fn is_deh_or_bex_path(path: &str) -> bool {
 }
 
 /// Map compat selection to parser behavior. Boom/cl9 accepts Boom's 32-bit
-/// mobj flag bits while keeping the default DEH key comparison and `Bits`
-/// delimiter behavior; the optional forced Boom-parser mode is not enabled
-/// by the compatibility level alone.
+/// mobj flag bits and DSDA extended `Thing`/`Frame` records while keeping the
+/// default DEH key comparison and `Bits` delimiter behavior; the optional
+/// forced Boom-parser mode is not enabled by the compatibility level alone.
 pub fn parser_options(compat_level: CompatLevel, apply_cheats: bool) -> DehParserOptions {
     let mut options = DehParserOptions::vanilla();
     options.apply_cheats = apply_cheats;
     if compat_level == CompatLevel::Boom {
         options.boom_mobj_flags = true;
+        options.extended_tables = true;
     }
     options
 }
@@ -194,6 +195,7 @@ mod tests {
         assert!(!boom.key_case_sensitive);
         assert!(!boom.boom_bit_delimiters);
         assert!(boom.boom_mobj_flags);
+        assert!(boom.extended_tables);
         assert!(boom.apply_cheats);
 
         for level in [
@@ -208,6 +210,7 @@ mod tests {
             assert!(!options.key_case_sensitive);
             assert!(!options.boom_bit_delimiters);
             assert!(!options.boom_mobj_flags);
+            assert!(!options.extended_tables);
             assert!(!options.apply_cheats);
         }
     }

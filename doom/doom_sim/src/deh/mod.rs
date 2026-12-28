@@ -3,8 +3,8 @@
 //! This module never touches the filesystem or platform layer: callers supply
 //! the patch bytes (WAD lump or `-deh` file contents) and, for file sources,
 //! an [`DehIncludeResolver`] callback. The parser mirrors DSDA-Doom's
-//! `prboom2/src/d_deh.c` line/block quirks while rejecting out-of-range
-//! indices safely instead of expanding engine tables.
+//! `prboom2/src/d_deh.c` line/block quirks while bounds-checking all indices;
+//! extended `Thing`/`Frame` records can be kept in side tables for DSDA/cl9.
 //!
 //! Parser state is persistent across sources (`DehState`), while gameplay
 //! table mutations live in [`GameTables`]. With no source applied, neither is
@@ -104,6 +104,9 @@ pub struct DehParserOptions {
     /// Accept Boom's 32-bit mobj flag bit (`MF_TRANSLUCENT`, bit 31) in
     /// `Thing Bits` lines. Kept off for vanilla DeH parsing.
     pub boom_mobj_flags: bool,
+    /// Accept DSDA extended `Thing`/`Frame` records beyond the fixed
+    /// `NUMMOBJTYPES`/`NUMSTATES` tables and store them as side metadata.
+    pub extended_tables: bool,
     /// Apply `Cheat 0` plaintext replacements unless `false` (`-nocheats`).
     pub apply_cheats: bool,
     /// Permit `INCLUDE` from `DehSourceKind::File` sources when a resolver is
@@ -119,6 +122,7 @@ impl Default for DehParserOptions {
             key_case_sensitive: false,
             boom_bit_delimiters: false,
             boom_mobj_flags: false,
+            extended_tables: false,
             apply_cheats: true,
             include_files: true,
             max_include_depth: 16,

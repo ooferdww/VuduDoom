@@ -16,7 +16,7 @@ use doom_wad::map::{
 };
 use doom_wad::stack::WadStack;
 
-use crate::config::SkyProjection;
+use crate::config::{LightingMode, SkyProjection};
 use crate::render::interp::{f64_to_fixed, rad_to_bam, RenderFrameState};
 use crate::render::textures::{normalize_name, wrap_texture_v, TextureAtlas, WallTexture};
 use crate::render::{
@@ -71,6 +71,44 @@ fn sky_texture_row(y: usize, centery: f64, vscale: f64, texture_mid: f64) -> i32
     sky_row_at_delta(delta, texture_mid, 1.0)
 }
 
+/// Nugget `R_StretchSky` (`nuggetdoom/src/r_sky.c:210`) in f64 virtual-row
+/// units. Returns `(mid, scaley)`; `skymid > 0` uses C signed `%` semantics.
+/// When disabled, returns the original values unchanged.
+pub(crate) fn stretch_short_sky(
+    texture_height: f64,
+    orig_mid: f64,
+    orig_scaley: f64,
+    enabled: bool,
+) -> (f64, f64) {
+    if !enabled || orig_scaley <= 0.0 {
+        return (orig_mid, orig_scaley);
+    }
+    let skyheight = texture_height / orig_scaley;
+    if skyheight < 100.0 {
+        // Assume the sky is supposed to loop visibly.
+        return (orig_mid, orig_scaley);
+    }
+    let mut skymid = orig_mid;
+    if skymid > 0.0 {
+        // Rust `%` on f64 matches C signed remainder (sign of dividend).
+        skymid = (skymid - skyheight) % skyheight;
+    }
+    let skytop = skyheight + skymid;
+    if skytop < 100.0 {
+        return (orig_mid, orig_scaley);
+    }
+    let skytop_target = 200.0_f64;
+    if skytop < skytop_target {
+        let skyheight_target = skytop_target - skymid;
+        if skyheight_target > 0.0 {
+            let mid = skymid * skyheight / skyheight_target;
+            let scaley = orig_scaley * skyheight / skyheight_target;
+            return (mid, scaley);
+        }
+    }
+    (orig_mid, orig_scaley)
+}
+
 /// Angular step per rendered sky column in radians. Matching the horizontal
 /// step to one vertical sky texel per virtual row keeps sky texels square on
 /// screen instead of slightly wide.
@@ -98,6 +136,70 @@ fn ceil_to_i32(value: f64) -> i32 {
     truncated + (value > truncated as f64) as i32
 }
 
+/// Selected brightmap draw state for one texture/flat/sprite draw call.
+/// `mask` indexes the source texture palette index; `row`/`index_row` are the
+/// active colormap's unshaded row 0 (`ShadeRow::Fixed(0)`).
+#[derive(Clone, Copy)]
+struct BrightLookup<'t, 'm> {
+    mask: &'m [u8; 256],
+    row: &'t [u32; 256],
+    index_row: &'t [u8; 256],
+    raw_row: Option<&'t [u8]>,
+}
+
+#[inline]
+fn make_bright_lookup<'t, 'm>(
+    tables: &'t ColorTables,
+    view_colormap: usize,
+    fixed_colormap: Option<usize>,
+    track_indices: bool,
+    mask: Option<&'m [u8; 256]>,
+) -> Option<BrightLookup<'t, 'm>> {
+    // Fixed colormaps (invulnerability/infrared) use the same row for both
+    // normal and bright samples, so brightmaps have no visible effect.
+    if fixed_colormap.is_some() {
+        return None;
+    }
+    let mask = mask?;
+    let shade = ShadeRow::Fixed(0);
+    Some(BrightLookup {
+        mask,
+        row: tables.row_for_colormap(view_colormap, shade),
+        index_row: if track_indices {
+            tables.index_row_for_colormap(view_colormap, shade)
+        } else {
+            &ZERO_INDEX_ROW
+        },
+        raw_row: tables.raw_colormap_row(view_colormap, shade),
+    })
+}
+
+#[inline(always)]
+fn shade_pixel(
+    mask_src: usize,
+    row: &[u32; 256],
+    bright: Option<BrightLookup<'_, '_>>,
+) -> u32 {
+    match bright {
+        Some(b) if b.mask[mask_src] != 0 => b.row[mask_src],
+        _ => row[mask_src],
+    }
+}
+
+#[inline(always)]
+fn shade_pixel_index(
+    mask_src: usize,
+    out_src: usize,
+    row: &[u32; 256],
+    index_row: &[u8; 256],
+    bright: Option<BrightLookup<'_, '_>>,
+) -> (u32, u8) {
+    match bright {
+        Some(b) if b.mask[mask_src] != 0 => (b.row[out_src], b.index_row[out_src]),
+        _ => (row[out_src], index_row[out_src]),
+    }
+}
+
 /// Sample one column pixel for a power-of-two-height wall texture.
 /// Returns the shaded RGB and the corresponding base-palette index.
 #[inline(always)]
@@ -108,6 +210,7 @@ fn sample_wall_pow2(
     height_mask: usize,
     row: &[u32; 256],
     index_row: &[u8; 256],
+    bright: Option<BrightLookup<'_, '_>>,
 ) -> (u32, u8) {
     let v = floor_to_i32(v_anchor - world_z);
     let ty = ((v as u32) as usize) & height_mask;
@@ -115,7 +218,7 @@ fn sample_wall_pow2(
     // `src` is a u8 so it is always within the fixed 256-entry rows.
     unsafe {
         let src = *col.get_unchecked(ty) as usize;
-        (*row.get_unchecked(src), *index_row.get_unchecked(src))
+        shade_pixel_index(src, src, row, index_row, bright)
     }
 }
 
@@ -129,6 +232,7 @@ fn sample_wall_wrapped(
     height: usize,
     row: &[u32; 256],
     index_row: &[u8; 256],
+    bright: Option<BrightLookup<'_, '_>>,
 ) -> (u32, u8) {
     let v = floor_to_i32(v_anchor - world_z);
     let ty = wrap_texture_v(v, height);
@@ -136,7 +240,7 @@ fn sample_wall_wrapped(
     // and `src` is a u8 within the fixed 256-entry colormap rows.
     unsafe {
         let src = *col.get_unchecked(ty) as usize;
-        (*row.get_unchecked(src), *index_row.get_unchecked(src))
+        shade_pixel_index(src, src, row, index_row, bright)
     }
 }
 
@@ -239,6 +343,7 @@ fn sample_wall_cmd_into_scratch<const TRACK_INDICES: bool>(
                     height_mask,
                     row,
                     index_row,
+                    None,
                 );
                 let off = (y as usize) * 4 + slot;
                 scratch.px[off] = px;
@@ -258,6 +363,7 @@ fn sample_wall_cmd_into_scratch<const TRACK_INDICES: bool>(
                     height,
                     row,
                     index_row,
+                    None,
                 );
                 let off = (y as usize) * 4 + slot;
                 scratch.px[off] = px;
@@ -402,6 +508,7 @@ fn sample_flat_pixel(
     flat: &[u8; 4096],
     row: &[u32; 256],
     index_row: &[u8; 256],
+    bright: Option<BrightLookup<'_, '_>>,
     vx: f64,
     neg_vy: f64,
     dx: f64,
@@ -413,7 +520,7 @@ fn sample_flat_pixel(
     let tx = ((wx as u32) as usize) & 63;
     let ty = ((wy as u32) as usize) & 63;
     let src = flat[(ty << 6) | tx] as usize;
-    (row[src], index_row[src])
+    shade_pixel_index(src, src, row, index_row, bright)
 }
 
 /// One 64x64 flat plus a box-filtered mip pyramid (64, 32, 16, 8, 4, 2, 1
@@ -536,6 +643,7 @@ fn sample_flat_taps<const N: usize>(
     row_shift: u32,
     mask: u32,
     row: &[u32; 256],
+    bright: Option<BrightLookup<'_, '_>>,
     vx: f64,
     neg_vy: f64,
     dx: f64,
@@ -554,7 +662,7 @@ fn sample_flat_taps<const N: usize>(
         let tx = ((floor_to_i32(wx) as u32) >> coord_shift) & mask;
         let ty = ((floor_to_i32(wy) as u32) >> coord_shift) & mask;
         let idx = (((ty << row_shift) | tx) as usize) & 4095;
-        let color = row[tex[idx] as usize];
+        let color = shade_pixel(tex[idx] as usize, row, bright);
         sr += (color >> 16) & 0xFF;
         sg += (color >> 8) & 0xFF;
         sb += color & 0xFF;
@@ -580,6 +688,7 @@ fn sample_flat_bilinear(
     row_shift: u32,
     mask: u32,
     row: &[u32; 256],
+    bright: Option<BrightLookup<'_, '_>>,
     fx: f64,
     fy: f64,
 ) -> u32 {
@@ -601,10 +710,10 @@ fn sample_flat_bilinear(
     let ty1 = (ty0 + 1) & mask;
     let row0 = (ty0 << row_shift) as usize;
     let row1 = (ty1 << row_shift) as usize;
-    let c00 = row[tex[row0 | tx0 as usize] as usize];
-    let c01 = row[tex[row0 | tx1 as usize] as usize];
-    let c10 = row[tex[row1 | tx0 as usize] as usize];
-    let c11 = row[tex[row1 | tx1 as usize] as usize];
+    let c00 = shade_pixel(tex[row0 | tx0 as usize] as usize, row, bright);
+    let c01 = shade_pixel(tex[row0 | tx1 as usize] as usize, row, bright);
+    let c10 = shade_pixel(tex[row1 | tx0 as usize] as usize, row, bright);
+    let c11 = shade_pixel(tex[row1 | tx1 as usize] as usize, row, bright);
 
     // Blend packed R/B pairs and G separately. Each weighted sum stays below
     // 65536 per channel (weights sum to 256), so packed channels never carry.
@@ -637,6 +746,7 @@ fn sample_flat_pixel_filtered(
     row_shift: u32,
     mask: u32,
     row: &[u32; 256],
+    bright: Option<BrightLookup<'_, '_>>,
     vx: f64,
     neg_vy: f64,
     dx: f64,
@@ -646,7 +756,7 @@ fn sample_flat_pixel_filtered(
     if filter.taps == 1 {
         let fx = vx + dx * filter.first_dist;
         let fy = neg_vy - dy * filter.first_dist;
-        return sample_flat_bilinear(tex, coord_shift, row_shift, mask, row, fx, fy);
+        return sample_flat_bilinear(tex, coord_shift, row_shift, mask, row, bright, fx, fy);
     }
     macro_rules! sample {
         ($n:literal) => {
@@ -656,6 +766,7 @@ fn sample_flat_pixel_filtered(
                 row_shift,
                 mask,
                 row,
+                bright,
                 vx,
                 neg_vy,
                 dx,
@@ -693,9 +804,18 @@ struct ViewProjection {
 }
 
 fn view_projection(layout: &FrameLayout, view: ViewRect, detail_shift: usize) -> ViewProjection {
-    let target_w = layout.target_width.max(1) as f64;
+    // The gameplay stage spans the full target width only for Hor+ widescreen;
+    // otherwise it is confined to the centered 4:3-safe content width. Scaling
+    // the focal length by `view.width / stage.width` preserves Vanilla framing
+    // when the stage is 4:3 (Widescreen OFF / 5:4 letterboxed) and extends the
+    // horizontal FOV only for true Hor+ widescreen.
+    let stage_w = if layout.hor_plus() {
+        layout.target_width.max(1)
+    } else {
+        layout.content.width.max(1)
+    } as f64;
     let content_w = layout.content.width as f64;
-    let focal_x_native = (content_w * 0.5) * (view.width as f64 / target_w);
+    let focal_x_native = (content_w * 0.5) * (view.width as f64 / stage_w);
     let render_width = view.width >> detail_shift;
     let half_w = render_width as f64 * 0.5;
     let focal_x_render = focal_x_native / (1usize << detail_shift) as f64;
@@ -790,19 +910,129 @@ fn smooth_shade_row(row_f: f64) -> ShadeRow {
     ShadeRow::Smooth(level)
 }
 
+/// Nugget quantized light-table parameters for a lighting mode. `Interpolated`
+/// keeps Vudu's existing continuous 256-step derivation and returns `None`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QuantizedLightParams {
+    seg_shift: u32,
+    scale_shift: u32,
+    z_shift: u32,
+    levels: i32,
+    bright: i32,
+    max_scale: i32,
+    max_z: i32,
+    rows: i32,
+}
+
+impl QuantizedLightParams {
+    #[inline]
+    fn for_mode(mode: LightingMode) -> Option<Self> {
+        match mode {
+            LightingMode::Vanilla => Some(Self {
+                seg_shift: 4,
+                scale_shift: 12,
+                z_shift: 20,
+                levels: 16,
+                bright: 1,
+                max_scale: 48,
+                max_z: 128,
+                rows: 32,
+            }),
+            LightingMode::Smooth => Some(Self {
+                seg_shift: 3,
+                scale_shift: 12,
+                z_shift: 17,
+                levels: 32,
+                bright: 2,
+                max_scale: 48,
+                max_z: 1024,
+                rows: 32,
+            }),
+            LightingMode::TrueColor => Some(Self {
+                seg_shift: 0,
+                scale_shift: 9,
+                z_shift: 14,
+                levels: 256,
+                bright: 16,
+                max_scale: 384,
+                max_z: 8192,
+                rows: 256,
+            }),
+            LightingMode::Interpolated => None,
+        }
+    }
+
+    /// Nugget `R_InitLightTables`: `startmap = ((levels - bright - lightnum) *
+    /// 2) * rows / levels`.
+    #[inline]
+    fn startmap(self, lightnum: i32) -> i32 {
+        ((self.levels - self.bright - lightnum) * 2) * self.rows / self.levels
+    }
+
+    /// Decode a quantized colormap row into a `ShadeRow`. Vanilla/Smooth use
+    /// exact COLORMAP rows; True-Color uses the 256-row True-Color ramp.
+    #[inline]
+    fn row_shade(self, level: i32) -> ShadeRow {
+        let level = level.clamp(0, self.rows - 1);
+        if self.rows == 32 {
+            ShadeRow::Fixed(level as u8)
+        } else {
+            ShadeRow::Smooth(level as u8)
+        }
+    }
+
+    #[inline]
+    fn wall_index(self, dist: f64) -> i32 {
+        // `R_GetLightIndex`: raw = scale * (160 << FRACBITS) /
+        // lightfocallength, then `>> LIGHTSCALESHIFT`. With a 320-wide
+        // reference this normalizes to `(160 / dist) << 16`.
+        let divisor = (1u32 << self.scale_shift) as f64;
+        let raw = (160.0 * 65536.0) / (dist.max(1e-6) * divisor);
+        raw.clamp(0.0, (self.max_scale - 1) as f64) as i32
+    }
+
+    #[inline]
+    fn z_light_level(self, startmap: i32, dist: f64) -> i32 {
+        // zlight index = `(distance_fixed >> LIGHTZSHIFT)`, clamped to
+        // `MAXLIGHTZ - 1`. `scale = FixedDiv(160 << FRACBITS, (j+1) <<
+        // LIGHTZSHIFT)`, then `level = startmap - (scale >> LIGHTSCALESHIFT) / 2`.
+        let z_divisor = (1u64 << self.z_shift) as f64;
+        let z_f = (dist.max(0.0) * 65536.0) / z_divisor;
+        let j = z_f.clamp(0.0, (self.max_z - 1) as f64) as i32;
+        let scale = (160u64 << (32 - self.z_shift - self.scale_shift)) / (j + 1) as u64;
+        startmap - (scale / 2) as i32
+    }
+}
+
+#[inline]
+fn scale_light_lightnum(
+    params: QuantizedLightParams,
+    extralight: i32,
+    sector_light: i16,
+    contrast: i32,
+) -> i32 {
+    let base = (sector_light.clamp(0, 255) as i32) >> params.seg_shift;
+    (base + extralight * params.bright + contrast * params.bright)
+        .clamp(0, params.levels - 1)
+}
+
 /// Segment/sprite-invariant part of `scalelight_shade`: fixed-colormap
-/// bypass or the exact clamped `startmap_f` computed from sector light,
-/// extralight, and fake contrast. Only the distance-dependent `j_f`/`row_f`
-/// work remains per column.
+/// bypass, continuous Interpolated start map, or quantized Nugget start map.
+/// Only the distance-dependent index/row work remains per column.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum PreparedScaleLight {
     Fixed(ShadeRow),
     Smooth { startmap_f: f64 },
+    Quantized {
+        params: QuantizedLightParams,
+        startmap: i32,
+    },
 }
 
 impl PreparedScaleLight {
     #[inline]
     fn new(
+        mode: LightingMode,
         fixed_colormap: Option<usize>,
         extralight: i32,
         sector_light: i16,
@@ -810,6 +1040,13 @@ impl PreparedScaleLight {
     ) -> Self {
         if let Some(cm) = fixed_colormap {
             return Self::Fixed(ShadeRow::exact_row(cm));
+        }
+        if let Some(params) = QuantizedLightParams::for_mode(mode) {
+            let lightnum = scale_light_lightnum(params, extralight, sector_light, contrast);
+            return Self::Quantized {
+                params,
+                startmap: params.startmap(lightnum),
+            };
         }
         let lightnum_f = (sector_light.clamp(0, 255) as f64 / 16.0
             + extralight as f64
@@ -835,6 +1072,10 @@ impl PreparedScaleLight {
                 let row_f = (startmap_f - j_f * 0.5).clamp(0.0, 31.0);
                 smooth_shade_row(row_f)
             }
+            Self::Quantized { params, startmap } => {
+                let scale_index = params.wall_index(dist);
+                params.row_shade(startmap - scale_index / 2)
+            }
         }
     }
 }
@@ -851,23 +1092,58 @@ fn scalelight_shade(
     dist: f64,
     contrast: i32,
 ) -> ShadeRow {
-    PreparedScaleLight::new(fixed_colormap, extralight, sector_light, contrast).shade(dist)
+    scalelight_shade_mode(
+        LightingMode::Interpolated,
+        fixed_colormap,
+        extralight,
+        sector_light,
+        dist,
+        contrast,
+    )
 }
 
-/// Visplane-invariant part of `zlight_shade`: fixed-colormap bypass or the
-/// exact clamped `startmap_f` derived from sector light and extralight.
-/// Only the screen-row distance term remains per row.
+#[inline]
+fn scalelight_shade_mode(
+    mode: LightingMode,
+    fixed_colormap: Option<usize>,
+    extralight: i32,
+    sector_light: i16,
+    dist: f64,
+    contrast: i32,
+) -> ShadeRow {
+    PreparedScaleLight::new(mode, fixed_colormap, extralight, sector_light, contrast).shade(dist)
+}
+
+/// Visplane-invariant part of `zlight_shade`: fixed-colormap bypass,
+/// continuous Interpolated start map, or quantized Nugget start map.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum PreparedZLight {
     Fixed(ShadeRow),
     Smooth { startmap_f: f64 },
+    Quantized {
+        params: QuantizedLightParams,
+        startmap: i32,
+    },
 }
 
 impl PreparedZLight {
     #[inline]
-    fn new(fixed_colormap: Option<usize>, extralight: i32, sector_light: i16) -> Self {
+    fn new(
+        mode: LightingMode,
+        fixed_colormap: Option<usize>,
+        extralight: i32,
+        sector_light: i16,
+    ) -> Self {
         if let Some(cm) = fixed_colormap {
             return Self::Fixed(ShadeRow::exact_row(cm));
+        }
+        if let Some(params) = QuantizedLightParams::for_mode(mode) {
+            let base = (sector_light.clamp(0, 255) as i32) >> params.seg_shift;
+            let lightnum = (base + extralight * params.bright).clamp(0, params.levels - 1);
+            return Self::Quantized {
+                params,
+                startmap: params.startmap(lightnum),
+            };
         }
         let lightnum_f =
             (sector_light.clamp(0, 255) as f64 / 16.0 + extralight as f64).clamp(0.0, 15.0);
@@ -886,6 +1162,9 @@ impl PreparedZLight {
                 let row_f = (startmap_f - scale_f * 0.5).clamp(0.0, 31.0);
                 smooth_shade_row(row_f)
             }
+            Self::Quantized { params, startmap } => {
+                params.row_shade(params.z_light_level(startmap, dist))
+            }
         }
     }
 }
@@ -899,15 +1178,54 @@ fn zlight_shade(
     sector_light: i16,
     dist: f64,
 ) -> ShadeRow {
-    PreparedZLight::new(fixed_colormap, extralight, sector_light).shade(dist)
+    zlight_shade_mode(
+        LightingMode::Interpolated,
+        fixed_colormap,
+        extralight,
+        sector_light,
+        dist,
+    )
+}
+
+#[inline]
+fn zlight_shade_mode(
+    mode: LightingMode,
+    fixed_colormap: Option<usize>,
+    extralight: i32,
+    sector_light: i16,
+    dist: f64,
+) -> ShadeRow {
+    PreparedZLight::new(mode, fixed_colormap, extralight, sector_light).shade(dist)
 }
 
 /// Continuous 256-step psprites/weapon lighting. Matches the wall formula at
 /// `j_f = MAXLIGHTSCALE - 1` (47.0), independent of native resolution.
 #[inline]
+#[allow(dead_code)] // Reference formula retained for lighting parity tests.
 fn weapon_shade(fixed_colormap: Option<usize>, extralight: i32, sector_light: i16) -> ShadeRow {
+    weapon_shade_mode(
+        LightingMode::Interpolated,
+        fixed_colormap,
+        extralight,
+        sector_light,
+    )
+}
+
+#[inline]
+fn weapon_shade_mode(
+    mode: LightingMode,
+    fixed_colormap: Option<usize>,
+    extralight: i32,
+    sector_light: i16,
+) -> ShadeRow {
     if let Some(cm) = fixed_colormap {
         return ShadeRow::exact_row(cm);
+    }
+    if let Some(params) = QuantizedLightParams::for_mode(mode) {
+        let base = (sector_light.clamp(0, 255) as i32) >> params.seg_shift;
+        let lightnum = (base + extralight * params.bright).clamp(0, params.levels - 1);
+        let startmap = params.startmap(lightnum);
+        return params.row_shade(startmap - (params.max_scale - 1) / 2);
     }
     let lightnum_f =
         (sector_light.clamp(0, 255) as f64 / 16.0 + extralight as f64).clamp(0.0, 15.0);
@@ -1491,6 +1809,9 @@ impl ViewBorder {
             return;
         };
         let layout = fb.layout();
+        if !layout.hor_plus() {
+            return;
+        }
         let content = layout.content;
         let sb_top = layout.statusbar_top().min(fb.height);
         let sb_bottom = layout.statusbar_bottom().min(fb.height);
@@ -2588,6 +2909,9 @@ struct RenderCtx<'a> {
     flat_mips: &'a mut HashMap<[u8; 8], FlatMips>,
     wall_batch: &'a mut WallBatchScratch,
     aniso_flats: bool,
+    /// Active brightmap set (only populated when the user toggle is on).
+    brightmaps: Option<&'a crate::render::brightmaps::BrightmapSet>,
+    stretch_sky: bool,
     stats: Option<&'a mut ViewportStats>,
 }
 
@@ -2786,6 +3110,7 @@ impl<'a> RenderCtx<'a> {
     #[inline]
     fn prepare_scalelight(&self, sector_light: i16, contrast: i32) -> PreparedScaleLight {
         PreparedScaleLight::new(
+            self.tables.mode,
             self.fixed_colormap,
             self.extralight,
             sector_light,
@@ -3187,6 +3512,8 @@ impl<'a> RenderCtx<'a> {
         let view_colormap = self.view_colormap;
         let is_boom = self.is_boom;
         let aniso_flats = self.aniso_flats;
+        let brightmaps = self.brightmaps;
+        let stretch_sky = self.stretch_sky;
         let tables = self.tables;
         let atlas = self.atlas;
         let rmap = self.rmap;
@@ -3265,6 +3592,15 @@ impl<'a> RenderCtx<'a> {
                         Some((normalize_name(&pic), base))
                     })
             };
+            let flat_mask = flat_entry
+                .and_then(|(key, _)| brightmaps.and_then(|bm| bm.flat_mask(&key)));
+            let bright = make_bright_lookup(
+                tables,
+                view_colormap,
+                fixed_colormap,
+                TRACK_INDICES,
+                flat_mask,
+            );
             let flat = flat_entry.map(|(_, f)| f);
             let plane_dz = if is_ceil {
                 height_f - vz
@@ -3356,6 +3692,11 @@ impl<'a> RenderCtx<'a> {
                     None => (default_sky_tex, angle_rad, 100.0, None),
                 };
                 let sky = sky_tex.filter(|t| t.width > 0 && t.height > 0);
+                let (sky_mid, sky_scaley) = match sky {
+                    Some(t) => stretch_short_sky(t.height as f64, sky_mid, 1.0, stretch_sky),
+                    None => (sky_mid, 1.0),
+                };
+                let sky_vscale = sky_vscale * sky_scaley;
                 if let Some(t) = sky {
                     ps.prepare_sky_cols(
                         render_width,
@@ -3530,7 +3871,7 @@ impl<'a> RenderCtx<'a> {
                 } else {
                     1.0
                 };
-                let zlight = PreparedZLight::new(fixed_colormap, extralight, light_level);
+                let zlight = PreparedZLight::new(tables.mode, fixed_colormap, extralight, light_level);
                 let plane_scale = plane_dz * focal_y;
                 for y in y_lo..y_hi {
                     apply_plane_row_events(&mut ps, y as usize);
@@ -3595,20 +3936,20 @@ impl<'a> RenderCtx<'a> {
                                     .zip(&mut dy_chunks)
                                 {
                                     let p0 = sample_flat_pixel_filtered(
-                                        tex, coord_shift, row_shift, mask, row_run, vx_run,
-                                        neg_vy, dx4[0], dy4[0], filter,
+                                        tex, coord_shift, row_shift, mask, row_run, bright,
+                                        vx_run, neg_vy, dx4[0], dy4[0], filter,
                                     );
                                     let p1 = sample_flat_pixel_filtered(
-                                        tex, coord_shift, row_shift, mask, row_run, vx_run,
-                                        neg_vy, dx4[1], dy4[1], filter,
+                                        tex, coord_shift, row_shift, mask, row_run, bright,
+                                        vx_run, neg_vy, dx4[1], dy4[1], filter,
                                     );
                                     let p2 = sample_flat_pixel_filtered(
-                                        tex, coord_shift, row_shift, mask, row_run, vx_run,
-                                        neg_vy, dx4[2], dy4[2], filter,
+                                        tex, coord_shift, row_shift, mask, row_run, bright,
+                                        vx_run, neg_vy, dx4[2], dy4[2], filter,
                                     );
                                     let p3 = sample_flat_pixel_filtered(
-                                        tex, coord_shift, row_shift, mask, row_run, vx_run,
-                                        neg_vy, dx4[3], dy4[3], filter,
+                                        tex, coord_shift, row_shift, mask, row_run, bright,
+                                        vx_run, neg_vy, dx4[3], dy4[3], filter,
                                     );
                                     dst4[0] = p0;
                                     dst4[1] = p1;
@@ -3632,8 +3973,8 @@ impl<'a> RenderCtx<'a> {
                                     .zip(dy_tail)
                                 {
                                     let px = sample_flat_pixel_filtered(
-                                        tex, coord_shift, row_shift, mask, row_run, vx_run,
-                                        neg_vy, dx, dy, filter,
+                                        tex, coord_shift, row_shift, mask, row_run, bright,
+                                        vx_run, neg_vy, dx, dy, filter,
                                     );
                                     *dst_px = px;
                                     if TRACK_INDICES {
@@ -3647,8 +3988,8 @@ impl<'a> RenderCtx<'a> {
                                         break;
                                     }
                                     let px = sample_flat_pixel_filtered(
-                                        tex, coord_shift, row_shift, mask, row_ref, plane_vx,
-                                        plane_neg_vy, dir_x[x], dir_y[x], filter,
+                                        tex, coord_shift, row_shift, mask, row_ref, bright,
+                                        plane_vx, plane_neg_vy, dir_x[x], dir_y[x], filter,
                                     );
                                     let out_idx = if TRACK_INDICES {
                                         tables.palette_index_fast(px)
@@ -3697,19 +4038,19 @@ impl<'a> RenderCtx<'a> {
                                     .zip(&mut dy_chunks)
                                 {
                                     let (p0, i0) = sample_flat_pixel(
-                                        f, row_run, index_run, vx_run, neg_vy, dx4[0],
+                                        f, row_run, index_run, bright, vx_run, neg_vy, dx4[0],
                                         dy4[0], dist_run,
                                     );
                                     let (p1, i1) = sample_flat_pixel(
-                                        f, row_run, index_run, vx_run, neg_vy, dx4[1],
+                                        f, row_run, index_run, bright, vx_run, neg_vy, dx4[1],
                                         dy4[1], dist_run,
                                     );
                                     let (p2, i2) = sample_flat_pixel(
-                                        f, row_run, index_run, vx_run, neg_vy, dx4[2],
+                                        f, row_run, index_run, bright, vx_run, neg_vy, dx4[2],
                                         dy4[2], dist_run,
                                     );
                                     let (p3, i3) = sample_flat_pixel(
-                                        f, row_run, index_run, vx_run, neg_vy, dx4[3],
+                                        f, row_run, index_run, bright, vx_run, neg_vy, dx4[3],
                                         dy4[3], dist_run,
                                     );
                                     dst4[0] = p0;
@@ -3734,7 +4075,7 @@ impl<'a> RenderCtx<'a> {
                                     .zip(dy_tail)
                                 {
                                     let (px, out_idx) = sample_flat_pixel(
-                                        f, row_run, index_run, vx_run, neg_vy, dx, dy,
+                                        f, row_run, index_run, bright, vx_run, neg_vy, dx, dy,
                                         dist_run,
                                     );
                                     *dst_px = px;
@@ -3753,8 +4094,13 @@ impl<'a> RenderCtx<'a> {
                                     let tx = (wx & 63) as usize;
                                     let ty = (wy & 63) as usize;
                                     let color = f[(ty << 6) | tx];
-                                    let px = row_ref[color as usize];
-                                    let out_idx = index_row[color as usize];
+                                    let (px, out_idx) = shade_pixel_index(
+                                        color as usize,
+                                        color as usize,
+                                        row_ref,
+                                        index_row,
+                                        bright,
+                                    );
                                     row[dst_x] = px;
                                     if TRACK_INDICES {
                                         row_idx[dst_x] = out_idx;
@@ -4083,9 +4429,20 @@ impl<'a> RenderCtx<'a> {
             (seg.top_tex, seg.mid_tex, seg.bot_tex)
         };
         let lt = self.level.level_time;
-        let top_tex = self.atlas.get_texture_animated(&top_name, lt);
-        let mid_tex = self.atlas.get_texture_animated(&mid_name, lt);
-        let bot_tex = self.atlas.get_texture_animated(&bot_name, lt);
+        let atlas = self.atlas;
+        let brightmaps = self.brightmaps;
+        let resolve_tex = |name: &[u8; 8]| {
+            match atlas.get_texture_animated_resolved(name, lt) {
+                Some((resolved, tex)) => (
+                    Some(tex),
+                    brightmaps.and_then(|bm| bm.texture_mask(&resolved)),
+                ),
+                None => (None, None),
+            }
+        };
+        let (top_tex, top_bmask) = resolve_tex(&top_name);
+        let (mid_tex, mid_bmask) = resolve_tex(&mid_name);
+        let (bot_tex, bot_bmask) = resolve_tex(&bot_name);
         let tier_texs = [mid_tex, top_tex, bot_tex];
         // Direct per-column writes benchmark faster than the 4-column batch
         // scratch path on large scenes (no scratch/mask round trip).
@@ -4523,6 +4880,7 @@ impl<'a> RenderCtx<'a> {
                             inv_focal,
                             shade,
                             mid_tex,
+                            mid_bmask,
                         );
                         wall_mid_tiers += 1;
                     }
@@ -4561,6 +4919,7 @@ impl<'a> RenderCtx<'a> {
                                 inv_focal,
                                 shade,
                                 top_tex,
+                                top_bmask,
                             );
                             wall_top_tiers += 1;
                         }
@@ -4584,6 +4943,7 @@ impl<'a> RenderCtx<'a> {
                                 inv_focal,
                                 shade,
                                 bot_tex,
+                                bot_bmask,
                             );
                             wall_bot_tiers += 1;
                         }
@@ -4735,6 +5095,7 @@ impl<'a> RenderCtx<'a> {
         inv_focal: f64,
         shade: ShadeRow,
         tex: Option<&WallTexture>,
+        bright_mask: Option<&[u8; 256]>,
     ) {
         if use_batch {
             let reported = y1.min(self.view.height as i32) - y0.max(0);
@@ -4760,7 +5121,25 @@ impl<'a> RenderCtx<'a> {
             } else {
                 &ZERO_INDEX_ROW
             };
-            self.draw_tex_col(x, y0, y1, u, v_anchor, inv_focal, tex, row, index_row);
+            let bright = make_bright_lookup(
+                tables,
+                self.view_colormap,
+                self.fixed_colormap,
+                self.track_palette_indices,
+                bright_mask,
+            );
+            self.draw_tex_col(
+                x,
+                y0,
+                y1,
+                u,
+                v_anchor,
+                inv_focal,
+                tex,
+                row,
+                index_row,
+                bright,
+            );
         }
     }
 
@@ -4777,6 +5156,7 @@ impl<'a> RenderCtx<'a> {
         tex: Option<&WallTexture>,
         row: &[u32; 256],
         index_row: &[u8; 256],
+        bright: Option<BrightLookup<'_, '_>>,
     ) {
         let view = self.view;
         let half_h = (view.height as f64) * 0.5;
@@ -4839,6 +5219,7 @@ impl<'a> RenderCtx<'a> {
                                 height_mask,
                                 row,
                                 index_row,
+                                bright,
                             );
                             let (p1, i1) = sample_wall_pow2(
                                 v_anchor,
@@ -4847,6 +5228,7 @@ impl<'a> RenderCtx<'a> {
                                 height_mask,
                                 row,
                                 index_row,
+                                bright,
                             );
                             let (p2, i2) = sample_wall_pow2(
                                 v_anchor,
@@ -4855,6 +5237,7 @@ impl<'a> RenderCtx<'a> {
                                 height_mask,
                                 row,
                                 index_row,
+                                bright,
                             );
                             let (p3, i3) = sample_wall_pow2(
                                 v_anchor,
@@ -4863,6 +5246,7 @@ impl<'a> RenderCtx<'a> {
                                 height_mask,
                                 row,
                                 index_row,
+                                bright,
                             );
                             // SAFETY: can_write plus y1_write <= fb_rows proves these
                             // four strided column indices are in bounds.
@@ -4892,6 +5276,7 @@ impl<'a> RenderCtx<'a> {
                                 height_mask,
                                 row,
                                 index_row,
+                                bright,
                             );
                             // SAFETY: can_write plus y1_write <= fb_rows proves ptr in bounds.
                             unsafe {
@@ -4918,6 +5303,7 @@ impl<'a> RenderCtx<'a> {
                                 height,
                                 row,
                                 index_row,
+                                bright,
                             );
                             let (p1, i1) = sample_wall_wrapped(
                                 v_anchor,
@@ -4926,6 +5312,7 @@ impl<'a> RenderCtx<'a> {
                                 height,
                                 row,
                                 index_row,
+                                bright,
                             );
                             let (p2, i2) = sample_wall_wrapped(
                                 v_anchor,
@@ -4934,6 +5321,7 @@ impl<'a> RenderCtx<'a> {
                                 height,
                                 row,
                                 index_row,
+                                bright,
                             );
                             let (p3, i3) = sample_wall_wrapped(
                                 v_anchor,
@@ -4942,6 +5330,7 @@ impl<'a> RenderCtx<'a> {
                                 height,
                                 row,
                                 index_row,
+                                bright,
                             );
                             // SAFETY: can_write plus y1_write <= fb_rows proves these
                             // four strided column indices are in bounds.
@@ -4971,6 +5360,7 @@ impl<'a> RenderCtx<'a> {
                                 height,
                                 row,
                                 index_row,
+                                bright,
                             );
                             // SAFETY: can_write plus y1_write <= fb_rows proves ptr in bounds.
                             unsafe {
@@ -4996,8 +5386,7 @@ impl<'a> RenderCtx<'a> {
                             let v = floor_to_i32(v_anchor - world_z);
                             let ty = ((v as u32) as usize) & height_mask;
                             let src = col[ty] as usize;
-                            let px = row[src];
-                            let out_idx = index_row[src];
+                            let (px, out_idx) = shade_pixel_index(src, src, row, index_row, bright);
                             // SAFETY: can_write proves ptr in bounds; write_second guards ptr + 1.
                             unsafe {
                                 *ptr = px;
@@ -5021,8 +5410,7 @@ impl<'a> RenderCtx<'a> {
                             let v = floor_to_i32(v_anchor - world_z);
                             let ty = wrap_texture_v(v, height);
                             let src = col[ty] as usize;
-                            let px = row[src];
-                            let out_idx = index_row[src];
+                            let (px, out_idx) = shade_pixel_index(src, src, row, index_row, bright);
                             // SAFETY: can_write proves ptr in bounds; write_second guards ptr + 1.
                             unsafe {
                                 *ptr = px;
@@ -5046,8 +5434,8 @@ impl<'a> RenderCtx<'a> {
                 // Missing texture uses palette idx 84; zero-sized textures
                 // behave like `sample()` returning 0.
                 let src = if tex.is_some() { 0 } else { 84 };
-                let constant = row[src];
-                let constant_idx = index_row[src];
+                let (constant, constant_idx) =
+                    shade_pixel_index(src, src, row, index_row, bright);
                 if detail_shift == 0 {
                     let mut idx = first_idx;
                     for _ in y0..y1_write {
@@ -5124,10 +5512,13 @@ impl<'a> RenderCtx<'a> {
             seg.mid_tex
         };
         let atlas = self.atlas;
+        let brightmaps = self.brightmaps;
         let level_time = self.level.level_time;
-        let Some(tex) = atlas.get_texture_animated(&mid_name, level_time) else {
+        let Some((tex_name, tex)) = atlas.get_texture_animated_resolved(&mid_name, level_time)
+        else {
             return;
         };
+        let mid_mask = brightmaps.and_then(|bm| bm.texture_mask(&tex_name));
         let view = self.view;
         let half_h = (view.height as f64) * 0.5;
         let focal_y = self.focal_y;
@@ -5140,6 +5531,13 @@ impl<'a> RenderCtx<'a> {
         let rx1 = x1.max(ds_x1);
         let rx2 = x2.min(ds_x2);
         let track_indices = self.track_palette_indices;
+        let bright = make_bright_lookup(
+            tables,
+            view_colormap,
+            self.fixed_colormap,
+            track_indices,
+            mid_mask,
+        );
         // Boom `R_RenderMaskedSegRange`: translucent 2s mid-textures when
         // `line.tranlump >= 0 && general_translucency`.
         let tranmap = if track_indices
@@ -5241,7 +5639,7 @@ impl<'a> RenderCtx<'a> {
                             // SAFETY: `bounds_ok` verified the view fits the fb.
                             unsafe {
                                 debug_assert!(dst < fb_len);
-                                *pixels.get_unchecked_mut(dst) = *row.get_unchecked(src);
+                                *pixels.get_unchecked_mut(dst) = shade_pixel(src, row, bright);
                             }
                             dst += fb_width;
                             zc += 1.0;
@@ -5326,6 +5724,12 @@ impl<'a> RenderCtx<'a> {
                                 let src_idx = col[v as usize];
                                 // SAFETY: span bounds came from the exact bound
                                 // search and `bounds_ok` verified the view fits.
+                                let rr = match bright {
+                                    Some(b) if b.mask[src_idx as usize] != 0 => {
+                                        b.raw_row.unwrap_or(rr)
+                                    }
+                                    _ => rr,
+                                };
                                 let (px, out_idx) = unsafe {
                                     boom_blend_translucent(
                                         tables,
@@ -5387,10 +5791,11 @@ impl<'a> RenderCtx<'a> {
                                 debug_assert!(v >= v0 && v < v1);
                                 // SAFETY: `v` is within the opaque span.
                                 let src = unsafe { *col.get_unchecked(v as usize) } as usize;
-                                let out_idx = index_row[src];
+                                let (px, out_idx) =
+                                    shade_pixel_index(src, src, row, index_row, bright);
                                 unsafe {
                                     debug_assert!(dst < fb_len && dst < idx_len);
-                                    *pixels.get_unchecked_mut(dst) = *row.get_unchecked(src);
+                                    *pixels.get_unchecked_mut(dst) = px;
                                     *pixel_indices.get_unchecked_mut(dst) = out_idx;
                                 }
                                 dst += fb_width;
@@ -5475,10 +5880,11 @@ impl<'a> RenderCtx<'a> {
                             debug_assert!(v >= v0 && v < v1);
                             // SAFETY: `v` is within the opaque span.
                             let src = unsafe { *col.get_unchecked(v as usize) } as usize;
-                            let out_idx = index_row[src];
+                            let (px, out_idx) =
+                                shade_pixel_index(src, src, row, index_row, bright);
                             unsafe {
                                 debug_assert!(dst < fb_len && dst < idx_len);
-                                *pixels.get_unchecked_mut(dst) = *row.get_unchecked(src);
+                                *pixels.get_unchecked_mut(dst) = px;
                                 *pixel_indices.get_unchecked_mut(dst) = out_idx;
                             }
                             dst += fb_width;
@@ -5536,6 +5942,14 @@ impl<'a> RenderCtx<'a> {
                                         let src_idx = col[vi];
                                         let (px, out_idx) = match (tranmap, raw_row) {
                                             (Some(tm), Some(rr)) => {
+                                                let rr = match bright {
+                                                    Some(b)
+                                                        if b.mask[src_idx as usize] != 0 =>
+                                                    {
+                                                        b.raw_row.unwrap_or(rr)
+                                                    }
+                                                    _ => rr,
+                                                };
                                                 boom_blend_translucent(
                                                     tables,
                                                     tm,
@@ -5546,7 +5960,9 @@ impl<'a> RenderCtx<'a> {
                                             }
                                             _ => {
                                                 let src = src_idx as usize;
-                                                (row[src], index_row[src])
+                                                shade_pixel_index(
+                                                    src, src, row, index_row, bright,
+                                                )
                                             }
                                         };
                                         pixels[idx] = px;
@@ -5572,6 +5988,14 @@ impl<'a> RenderCtx<'a> {
                                         let (px, out_idx) =
                                             match (tranmap, raw_row) {
                                                 (Some(tm), Some(rr)) => {
+                                                    let rr = match bright {
+                                                        Some(b)
+                                                            if b.mask[src_idx as usize] != 0 =>
+                                                        {
+                                                            b.raw_row.unwrap_or(rr)
+                                                        }
+                                                        _ => rr,
+                                                    };
                                                     boom_blend_translucent(
                                                         tables,
                                                         tm,
@@ -5582,7 +6006,9 @@ impl<'a> RenderCtx<'a> {
                                                 }
                                                 _ => {
                                                     let src = src_idx as usize;
-                                                    (row[src], index_row[src])
+                                                    shade_pixel_index(
+                                                        src, src, row, index_row, bright,
+                                                    )
                                                 }
                                             };
                                         pixels[idx] = px;
@@ -5634,13 +6060,23 @@ impl<'a> RenderCtx<'a> {
                                                         (0, fallback_dest_idx)
                                                     };
                                                 let _ = dest_rgb;
+                                                let rr = match bright {
+                                                    Some(b)
+                                                        if b.mask[src_idx as usize] != 0 =>
+                                                    {
+                                                        b.raw_row.unwrap_or(rr)
+                                                    }
+                                                    _ => rr,
+                                                };
                                                 boom_blend_translucent(
                                                     tables, tm, rr, dest_idx, src_idx,
                                                 )
                                             }
                                             _ => {
                                                 let src = src_idx as usize;
-                                                (row[src], index_row[src])
+                                                shade_pixel_index(
+                                                    src, src, row, index_row, bright,
+                                                )
                                             }
                                         };
                                     self.put_pixel(xu, y as usize, px, out_idx);
@@ -5681,6 +6117,8 @@ impl<'a> RenderCtx<'a> {
         let is_boom = self.is_boom;
         let general_translucency = self.level.boom.general_translucency;
         let track_indices = self.track_palette_indices;
+        let brightmaps = self.brightmaps;
+        let fixed_colormap = self.fixed_colormap;
         let mut active_things = 0u64;
 
         // Reusable per-frame scratch lists/columns (capacity retained across frames).
@@ -5801,7 +6239,8 @@ impl<'a> RenderCtx<'a> {
         }
 
         for &(src, tz, tx, wx, wy, wz) in vis.iter() {
-            let (radius, fullbright, fuzzy, trans_id, translucent, patch_opt) = match src {
+            let (radius, fullbright, fuzzy, trans_id, translucent, patch_opt, bright_mask) =
+                match src {
                 SpriteSrc::Thing(ti) => {
                     let th = self.level.things[ti];
                     let thing_angle = self
@@ -5822,7 +6261,17 @@ impl<'a> RenderCtx<'a> {
                         && general_translucency
                         && (th.flags & doom_sim::info::MF_TRANSLUCENT) != 0;
                     let patch_opt = self.atlas.get_sprite_decoded(th.sprite, frame, rot);
-                    (th.radius, fb, is_fuzzy, trans, is_translucent, patch_opt)
+                    let bright_mask = brightmaps
+                        .and_then(|bm| bm.state_or_sprite_mask(th.state as usize, th.sprite));
+                    (
+                        th.radius,
+                        fb,
+                        is_fuzzy,
+                        trans,
+                        is_translucent,
+                        patch_opt,
+                        bright_mask,
+                    )
                 }
                 SpriteSrc::Missile(mi) => {
                     let m = self.level.missiles[mi];
@@ -5856,7 +6305,19 @@ impl<'a> RenderCtx<'a> {
                             .get_fx_sprite_decoded(spr, frame)
                             .map(|(raw, decoded)| (raw, decoded, false))
                     };
-                    (m.radius, fb, false, 0, is_translucent, patch_opt)
+                    let bright_mask = brightmaps.and_then(|bm| match rot_spr {
+                        Some(spr_num) => bm.sprite_mask(spr_num),
+                        None => bm.fx_sprite_mask(&spr),
+                    });
+                    (
+                        m.radius,
+                        fb,
+                        false,
+                        0,
+                        is_translucent,
+                        patch_opt,
+                        bright_mask,
+                    )
                 }
                 SpriteSrc::Puff(pi) => {
                     let p = self.level.puffs[pi];
@@ -5871,6 +6332,7 @@ impl<'a> RenderCtx<'a> {
                         self.atlas
                             .get_fx_sprite_decoded(*b"PUFF", p.frame)
                             .map(|(raw, decoded)| (raw, decoded, false)),
+                        brightmaps.and_then(|bm| bm.fx_sprite_mask(b"PUFF")),
                     )
                 }
                 SpriteSrc::TeleportFog(fi) => {
@@ -5889,6 +6351,7 @@ impl<'a> RenderCtx<'a> {
                         self.atlas
                             .get_fx_sprite_decoded(*b"TFOG", frame)
                             .map(|(raw, decoded)| (raw, decoded, false)),
+                        brightmaps.and_then(|bm| bm.fx_sprite_mask(b"TFOG")),
                     )
                 }
             };
@@ -6006,7 +6469,7 @@ impl<'a> RenderCtx<'a> {
                 };
                 sec_idx
             };
-            let shade = if fullbright && self.fixed_colormap.is_none() {
+            let shade = if fullbright && fixed_colormap.is_none() {
                 ShadeRow::Fixed(0)
             } else {
                 self.scalelight(self.level.sectors[sec_idx].light_level, tz, 0)
@@ -6017,6 +6480,17 @@ impl<'a> RenderCtx<'a> {
                 tables.index_row_for_colormap(view_colormap, shade)
             } else {
                 &ZERO_INDEX_ROW
+            };
+            let bright = if fullbright && fixed_colormap.is_none() {
+                None
+            } else {
+                make_bright_lookup(
+                    tables,
+                    view_colormap,
+                    fixed_colormap,
+                    track_indices,
+                    bright_mask,
+                )
             };
             let use_translucent = translucent && trans_id == 0 && track_indices;
             let sprite_tranmap = if use_translucent {
@@ -6354,7 +6828,8 @@ impl<'a> RenderCtx<'a> {
                                     // view.y + cb <= fb_height; cy1 <= cb, so every
                                     // strided store stays inside fb.pixels.
                                     unsafe {
-                                        *pixels.add(dst) = shade_row[raw_px as usize];
+                                        *pixels.add(dst) =
+                                            shade_pixel(raw_px as usize, shade_row, bright);
                                     }
                                     sprite_writes += 1;
                                 }
@@ -6378,19 +6853,32 @@ impl<'a> RenderCtx<'a> {
                             } else {
                                 raw_px
                             };
-                            let shaded = shade_row[pal_px as usize];
-                            let shaded_idx = shade_index_row[pal_px as usize];
+                            let (shaded, shaded_idx) = shade_pixel_index(
+                                raw_px as usize,
+                                pal_px as usize,
+                                shade_row,
+                                shade_index_row,
+                                bright,
+                            );
                             if fast_write {
                                 let dst_idx =
                                     (view.y + sy as usize) * fb_width + dst_x;
                                 let (px, out_idx) = match (sprite_tranmap, sprite_raw_row) {
-                                    (Some(tm), Some(rr)) => boom_blend_translucent(
-                                        tables,
-                                        tm,
-                                        rr,
-                                        self.fb.palette_indices[dst_idx],
-                                        pal_px,
-                                    ),
+                                    (Some(tm), Some(rr)) => {
+                                        let rr = match bright {
+                                            Some(b) if b.mask[raw_px as usize] != 0 => {
+                                                b.raw_row.unwrap_or(rr)
+                                            }
+                                            _ => rr,
+                                        };
+                                        boom_blend_translucent(
+                                            tables,
+                                            tm,
+                                            rr,
+                                            self.fb.palette_indices[dst_idx],
+                                            pal_px,
+                                        )
+                                    }
                                     _ => (shaded, shaded_idx),
                                 };
                                 self.fb.pixels[dst_idx] = px;
@@ -6420,6 +6908,12 @@ impl<'a> RenderCtx<'a> {
                                                 [dst_y * self.fb.width + dst_x_px]
                                         } else {
                                             fallback_dest_idx
+                                        };
+                                        let rr = match bright {
+                                            Some(b) if b.mask[raw_px as usize] != 0 => {
+                                                b.raw_row.unwrap_or(rr)
+                                            }
+                                            _ => rr,
                                         };
                                         boom_blend_translucent(
                                             tables, tm, rr, dest_idx, pal_px,
@@ -6474,6 +6968,7 @@ fn draw_psprite(
     weapon_shade: ShadeRow,
     fixed_colormap: Option<usize>,
     view_colormap: usize,
+    bright_mask: Option<&[u8; 256]>,
     fuzzy: bool,
     fuzzpos: &mut usize,
     fuzz_colheight: &mut i32,
@@ -6529,6 +7024,11 @@ fn draw_psprite(
         weapon_shade
     };
     let shade_row = tables.row_for_colormap(view_colormap, shade);
+    let bright = if frame.fullbright {
+        None
+    } else {
+        make_bright_lookup(tables, view_colormap, fixed_colormap, false, bright_mask)
+    };
 
     let fuzz_cell_h = fuzz_cell_size(layout.content.height);
     let fuzz_cell_w = fuzz_cell_h.max(1usize << detail_shift);
@@ -6647,7 +7147,7 @@ fn draw_psprite(
                     }
                     let dst_idx = dst_y * fb.width + screen_x;
                     let raw = patch[post.data_start + (row as usize)];
-                    let px = shade_row[raw as usize];
+                    let px = shade_pixel(raw as usize, shade_row, bright);
                     fb.pixels[dst_idx] = px;
                     if detail_shift != 0 && screen_x + 1 < fb.width {
                         fb.pixels[dst_idx + 1] = px;
@@ -6672,6 +7172,7 @@ fn draw_player_sprites(
     detail_shift: usize,
     fixed_colormap: Option<usize>,
     view_colormap: usize,
+    brightmaps: Option<&crate::render::brightmaps::BrightmapSet>,
     fuzzpos: &mut usize,
     fuzz_colheight: &mut i32,
 ) {
@@ -6685,13 +7186,18 @@ fn draw_player_sprites(
     // the native view width. PrBoom normalizes the scalelight index to the
     // 320-wide reference table, so the weapon shade does not change with
     // resolution. The continuous 256-step derivation keeps fractional rows.
-    let weapon_shade = weapon_shade(fixed_colormap, body.extralight, sector_light);
+    let weapon_shade =
+        weapon_shade_mode(tables.mode, fixed_colormap, body.extralight, sector_light);
 
     let fuzzy = body.invisibility_tics > 4 * 32
         || (body.invisibility_tics & 8) != 0;
 
     let ps_sx = frame.ps_sx;
     let ps_sy = frame.ps_sy;
+    let weapon_bright_mask =
+        brightmaps.and_then(|bm| bm.state_mask(body.weapons.ps_state as usize));
+    let flash_bright_mask =
+        brightmaps.and_then(|bm| bm.state_mask(body.weapons.flash_state as usize));
 
     if let Some(frame) = body.weapons.weapon_frame(&level.tables, level.level_time) {
         draw_psprite(
@@ -6707,6 +7213,7 @@ fn draw_player_sprites(
             weapon_shade,
             fixed_colormap,
             view_colormap,
+            weapon_bright_mask,
             fuzzy,
             fuzzpos,
             fuzz_colheight,
@@ -6726,6 +7233,7 @@ fn draw_player_sprites(
             weapon_shade,
             fixed_colormap,
             view_colormap,
+            flash_bright_mask,
             fuzzy,
             fuzzpos,
             fuzz_colheight,
@@ -6851,6 +7359,8 @@ pub fn render_viewport(
     detail_level: u8,
     aniso_flats: bool,
     sky_projection: SkyProjection,
+    brightmaps: Option<&crate::render::brightmaps::BrightmapSet>,
+    stretch_sky: bool,
     mut stats: Option<&mut ViewportStats>,
 ) {
     let layout = fb.layout();
@@ -7043,6 +7553,8 @@ pub fn render_viewport(
         flat_mips: &mut renderer.flat_mips,
         wall_batch: &mut renderer.wall_batch,
         aniso_flats,
+        brightmaps,
+        stretch_sky,
         stats,
     };
 
@@ -7067,6 +7579,7 @@ pub fn render_viewport(
     let masked_ns = elapsed_ns(masked_start);
 
     let psprites_start = profiling.then(Instant::now);
+    let ctx_brightmaps = ctx.brightmaps;
     draw_player_sprites(
         ctx.fb,
         tables,
@@ -7079,6 +7592,7 @@ pub fn render_viewport(
         detail_shift,
         fixed_colormap,
         view_colormap,
+        ctx_brightmaps,
         ctx.fuzzpos,
         ctx.fuzz_colheight,
     );
@@ -7451,6 +7965,117 @@ mod tests {
     }
 
     #[test]
+    fn quantized_lighting_modes_match_nugget_tables() {
+        // Wall/sprite lighting: sector 128 -> Vanilla/Smooth startmap 28,
+        // True-Color startmap 224. At 100 map units the quantized scale index
+        // is 25 (shift 12) or 204 (shift 9), then `level = startmap - index/2`.
+        assert_eq!(
+            scalelight_shade_mode(LightingMode::Vanilla, None, 0, 128, 100.0, 0),
+            ShadeRow::Fixed(16)
+        );
+        assert_eq!(
+            scalelight_shade_mode(LightingMode::Smooth, None, 0, 128, 100.0, 0),
+            ShadeRow::Fixed(16)
+        );
+        assert_eq!(
+            scalelight_shade_mode(LightingMode::TrueColor, None, 0, 128, 100.0, 0),
+            ShadeRow::Smooth(122)
+        );
+        // Vanilla (shift 4) vs Smooth (shift 3) lightnum quantization.
+        assert_eq!(
+            scalelight_shade_mode(LightingMode::Vanilla, None, 0, 135, 100.0, 0),
+            ShadeRow::Fixed(16)
+        );
+        // 135 >> 3 = 16 -> same as 128 in Smooth; use 133 (>>3=16, >>4=8)
+        // vs a boundary where they differ: 127 >> 4 = 7 (startmap 32,
+        // level 20), 127 >> 3 = 15 (startmap 30, level 18).
+        assert_eq!(
+            scalelight_shade_mode(LightingMode::Vanilla, None, 0, 127, 100.0, 0),
+            ShadeRow::Fixed(20)
+        );
+        assert_eq!(
+            scalelight_shade_mode(LightingMode::Smooth, None, 0, 127, 100.0, 0),
+            ShadeRow::Fixed(18)
+        );
+        // Extralight and fake contrast are scaled by LIGHTBRIGHT in the raw
+        // light index: Vanilla 112>>4=7, +2 extra, +1 contrast -> 10,
+        // startmap 20, index 12 at dist 200 -> level 14.
+        assert_eq!(
+            scalelight_shade_mode(LightingMode::Vanilla, None, 2, 112, 200.0, 1),
+            ShadeRow::Fixed(14)
+        );
+        // True-Color: 112 + 2*16 + 1*16 = 160, startmap 160, index 102 at
+        // dist 200 -> level 109.
+        assert_eq!(
+            scalelight_shade_mode(LightingMode::TrueColor, None, 2, 112, 200.0, 1),
+            ShadeRow::Smooth(109)
+        );
+
+        // Plane z-light: Vanilla j = 240/16 = 15, scale 160/16 = 10 -> 5;
+        // startmap 28 -> exact row 23.
+        assert_eq!(
+            zlight_shade_mode(LightingMode::Vanilla, None, 0, 128, 240.0),
+            ShadeRow::Fixed(23)
+        );
+        assert_eq!(
+            zlight_shade_mode(LightingMode::Smooth, None, 0, 128, 240.0),
+            ShadeRow::Fixed(23)
+        );
+        assert_eq!(
+            zlight_shade_mode(LightingMode::TrueColor, None, 0, 128, 240.0),
+            ShadeRow::Smooth(182)
+        );
+        // Distant planes clamp: Vanilla j=127, scale>>12=1, /2=0 -> row 28.
+        assert_eq!(
+            zlight_shade_mode(LightingMode::Vanilla, None, 0, 128, 4096.0),
+            ShadeRow::Fixed(28)
+        );
+        assert_eq!(
+            zlight_shade_mode(LightingMode::Vanilla, None, 0, 128, 0.0),
+            ShadeRow::Fixed(0)
+        );
+
+        // Psprites use scale index MAXLIGHTSCALE-1.
+        assert_eq!(
+            weapon_shade_mode(LightingMode::Vanilla, None, 0, 128),
+            ShadeRow::Fixed(5)
+        );
+        assert_eq!(
+            weapon_shade_mode(LightingMode::Smooth, None, 0, 128),
+            ShadeRow::Fixed(5)
+        );
+        assert_eq!(
+            weapon_shade_mode(LightingMode::TrueColor, None, 0, 128),
+            ShadeRow::Smooth(33)
+        );
+
+        // Fixed colormaps bypass every mode.
+        for mode in [
+            LightingMode::Vanilla,
+            LightingMode::Smooth,
+            LightingMode::Interpolated,
+            LightingMode::TrueColor,
+        ] {
+            assert_eq!(
+                scalelight_shade_mode(mode, Some(32), 4, 0, 1.0, 3),
+                ShadeRow::Invulnerable
+            );
+            assert_eq!(
+                scalelight_shade_mode(mode, Some(1), 4, 0, 1.0, 3),
+                ShadeRow::Fixed(1)
+            );
+            assert_eq!(
+                zlight_shade_mode(mode, Some(1), 0, 0, 0.0),
+                ShadeRow::Fixed(1)
+            );
+            assert_eq!(
+                weapon_shade_mode(mode, Some(32), 0, 128),
+                ShadeRow::Invulnerable
+            );
+        }
+    }
+
+    #[test]
     fn fuzz_cells_scale_and_reset_phase_by_drawn_height() {
         assert_eq!(fuzz_cell_size(200), 1);
         assert_eq!(fuzz_cell_size(201), 1);
@@ -7634,6 +8259,47 @@ mod tests {
     }
 
     #[test]
+    fn stretch_short_sky_matches_nugget_formula() {
+        // Disabled is an exact identity.
+        assert_eq!(stretch_short_sky(128.0, 100.0, 1.0, false), (100.0, 1.0));
+
+        // 128-row default sky: mid 100 -> (100-128)%128 = -28; top = 100;
+        // target 200 gives height_target = 228.
+        let (mid, scaley) = stretch_short_sky(128.0, 100.0, 1.0, true);
+        assert!((mid - (-28.0 * 128.0 / 228.0)).abs() < 1e-12);
+        assert!((scaley - 128.0 / 228.0).abs() < 1e-12);
+        let height_target = 200.0 + 28.0;
+        assert!((mid - (-28.0 * 128.0 / height_target)).abs() < 1e-12);
+
+        // Transfer sky orig_mid = -28 (plus row offset encoded by caller):
+        // no normalization for non-positive mid; top = 128 - 28 = 100.
+        let (tmid, tscaley) = stretch_short_sky(128.0, -28.0, 1.0, true);
+        assert!((tmid - (-28.0 * 128.0 / 228.0)).abs() < 1e-12);
+        assert!((tscaley - 128.0 / 228.0).abs() < 1e-12);
+
+        // A 200-row sky maps mid 100 -> (100-200)%200 = -100; top = 100;
+        // height_target = 300.
+        let (mid200, scaley200) = stretch_short_sky(200.0, 100.0, 1.0, true);
+        assert!((mid200 - (-100.0 * 200.0 / 300.0)).abs() < 1e-12);
+        assert!((scaley200 - 200.0 / 300.0).abs() < 1e-12);
+
+        // Skies shorter than 100 rows or whose top is below 100 are left
+        // alone (assumed to loop visibly).
+        assert_eq!(stretch_short_sky(64.0, 100.0, 1.0, true), (100.0, 1.0));
+        assert_eq!(stretch_short_sky(128.0, -40.0, 1.0, true), (-40.0, 1.0));
+
+        // Existing original vscale is multiplied, not replaced. A 256-row
+        // texture at orig_scaley 2 has an unscaled height of 128 rows.
+        let (_, scaled) = stretch_short_sky(256.0, 100.0, 2.0, true);
+        assert!((scaled - 2.0 * 128.0 / 228.0).abs() < 1e-12);
+
+        // Stretched rows move through the same sky row math (the +0.5 sample
+        // offset is multiplied by the effective vscale).
+        let row = sky_texture_row(50, 50.0, scaley, mid);
+        assert_eq!(row, floor_to_i32(mid + 0.5 * scaley));
+    }
+
+    #[test]
     fn sky_cylindrical_projection_matches_tangent_and_edge_stretch() {
         let tau = std::f64::consts::TAU;
         let mut ps = PlaneScratch::default();
@@ -7790,6 +8456,7 @@ mod tests {
             ShadeRow::Fixed(0),
             None,
             0,
+            None,
             false,
             &mut fuzzpos,
             &mut fuzz_colheight,
@@ -7831,6 +8498,7 @@ mod tests {
             ShadeRow::Fixed(0),
             None,
             0,
+            None,
             false,
             &mut fuzzpos,
             &mut fuzz_colheight,
@@ -7882,6 +8550,7 @@ mod tests {
             ShadeRow::Fixed(0),
             None,
             0,
+            None,
             false,
             &mut fuzzpos,
             &mut fuzz_colheight,
@@ -8352,7 +9021,7 @@ mod tests {
     fn prepared_lighting_matches_reference_f64_formulas() {
         let fixed = ShadeRow::exact_row(32);
         assert_eq!(
-            PreparedZLight::new(Some(32), 3, 100).shade(999.0),
+            PreparedZLight::new(LightingMode::Interpolated, Some(32), 3, 100).shade(999.0),
             fixed
         );
         let light = 112i16;
@@ -8367,7 +9036,10 @@ mod tests {
             let scale = 160.0 / (j + 1.0);
             let row_f = (startmap - scale * 0.5).clamp(0.0, 31.0);
             let expected = smooth_shade_row(row_f);
-            assert_eq!(PreparedZLight::new(None, extra, sector).shade(dist), expected);
+            assert_eq!(
+                PreparedZLight::new(LightingMode::Interpolated, None, extra, sector).shade(dist),
+                expected
+            );
 
             let lightnum = (light.clamp(0, 255) as f64 / 16.0
                 + extra as f64
@@ -8379,7 +9051,14 @@ mod tests {
             let row_f = (startmap - j * 0.5).clamp(0.0, 31.0);
             let expected = smooth_shade_row(row_f);
             assert_eq!(
-                PreparedScaleLight::new(None, extra, light, contrast).shade(dist),
+                PreparedScaleLight::new(
+                    LightingMode::Interpolated,
+                    None,
+                    extra,
+                    light,
+                    contrast
+                )
+                .shade(dist),
                 expected
             );
         }
@@ -8417,7 +9096,10 @@ mod tests {
         for (i, entry) in row.iter_mut().enumerate() {
             *entry = i as u32;
         }
-        assert_eq!(sample_flat_bilinear(&tex, 1, 5, 31, &row, 4.0, 4.0), 2);
+        assert_eq!(
+            sample_flat_bilinear(&tex, 1, 5, 31, &row, None, 4.0, 4.0),
+            2
+        );
     }
 
     #[test]

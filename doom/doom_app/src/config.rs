@@ -38,45 +38,116 @@ pub const KEY_F10: i32 = 0x80 + 0x44;
 pub const KEY_F11: i32 = 0x80 + 0x57;
 pub const KEY_F12: i32 = 0x80 + 0x58;
 
-/// Display aspect-ratio setting (new Options-menu setting; not a Vanilla
-/// `default.cfg` entry). Selects the windowed presentation target/playfield
-/// shape; non-gameplay 4:3 screens and UI remain centered in `content`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum AspectRatio {
-    /// Classical 4:3 presentation target (no widescreen Hor+ extension or
-    /// statusbar wings).
-    #[default]
-    Ratio4x3,
-    /// 16:9 presentation target with Hor+ gameplay and centered 4:3 UI.
-    Ratio16x9,
-    /// Use the system-native available target; Resolution is disabled.
-    SystemNative,
+/// Internal render-resolution scale preset (percent of the presentation target).
+/// The UI cycles these fixed presets; values loaded from config normalize to the
+/// nearest preset. Dynamic resolution adjusts runtime scale independently and
+/// never persists its temporary scale.
+pub const RESOLUTION_SCALE_PRESETS: [i32; 6] = [100, 75, 50, 40, 33, 25];
+
+pub fn normalize_resolution_scale(value: i32) -> i32 {
+    if RESOLUTION_SCALE_PRESETS.contains(&value) {
+        return value;
+    }
+    let mut best = RESOLUTION_SCALE_PRESETS[0];
+    let mut best_dist = (value - best).abs();
+    for &preset in RESOLUTION_SCALE_PRESETS.iter().skip(1) {
+        let dist = (value - preset).abs();
+        // Ties prefer the larger scale so odd values do not needlessly drop
+        // resolution detail.
+        if dist < best_dist || (dist == best_dist && preset > best) {
+            best = preset;
+            best_dist = dist;
+        }
+    }
+    best
 }
 
-impl AspectRatio {
+/// Presentation filter used when the internal render size differs from the
+/// window/presentation target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PixelScaling {
+    #[default]
+    Nearest,
+    /// Smooth pixel-art upscaling (`SDL_SCALEMODE_PIXELART`).
+    Smooth,
+}
+
+impl PixelScaling {
     pub const fn as_i32(self) -> i32 {
         match self {
-            Self::Ratio4x3 => 0,
-            Self::Ratio16x9 => 1,
-            Self::SystemNative => 2,
+            Self::Nearest => 0,
+            Self::Smooth => 1,
         }
     }
 
     pub const fn from_i32(value: i32) -> Self {
         match value {
-            1 => Self::Ratio16x9,
-            2 => Self::SystemNative,
-            _ => Self::Ratio4x3,
+            1 => Self::Smooth,
+            _ => Self::Nearest,
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Ratio4x3 => "4:3",
-            Self::Ratio16x9 => "16:9",
-            Self::SystemNative => "System Native",
+            Self::Nearest => "NEAREST",
+            Self::Smooth => "SMOOTH",
         }
     }
+}
+
+/// Selectable sector/distance lighting ramp.
+///
+/// Vanilla and Smooth use exact COLORMAP rows with different light-table
+/// quantization; Interpolated preserves Vudu's existing 256-row ramp between
+/// all adjacent exact rows; True-Color fades directly from row 0 to row 31.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LightingMode {
+    Vanilla,
+    Smooth,
+    Interpolated,
+    #[default]
+    TrueColor,
+}
+
+impl LightingMode {
+    pub const fn as_i32(self) -> i32 {
+        match self {
+            Self::Vanilla => 0,
+            Self::Smooth => 1,
+            Self::Interpolated => 2,
+            Self::TrueColor => 3,
+        }
+    }
+
+    pub const fn from_i32(value: i32) -> Self {
+        match value {
+            0 => Self::Vanilla,
+            1 => Self::Smooth,
+            2 => Self::Interpolated,
+            _ => Self::TrueColor,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Vanilla => "VANILLA",
+            Self::Smooth => "SMOOTH",
+            Self::Interpolated => "INTERPOLATED",
+            Self::TrueColor => "TRUE-COLOR",
+        }
+    }
+
+    /// True when shading uses an interpolated 256-row RGB ramp.
+    pub const fn uses_interpolated_rows(self) -> bool {
+        matches!(self, Self::Interpolated | Self::TrueColor)
+    }
+}
+
+/// Auto VSync default: ON only for common fixed 60/75 Hz panels, OFF for other
+/// refresh rates (including high-refresh and variable-refresh displays). An
+/// explicit user choice always overrides this.
+pub fn default_vsync_for_refresh(refresh_hz: Option<u32>) -> bool {
+    matches!(refresh_hz, Some(60) | Some(75))
 }
 
 /// Sky horizontal/vertical projection mode in the Display menu.
@@ -119,10 +190,12 @@ impl SkyProjection {
 }
 
 /// Complete Vanilla Doom 1.10 `defaults[]` configuration table (all 41 entries)
-/// plus Vudu-only display/gameplay extensions (`window_mode`, `aspect_ratio`,
-/// `resolution_width`, `resolution_height`, `uncapped_fps`, `fps_limit`,
-/// `show_fps`, `always_run`, `aniso_flats`, `sky_projection`) persisted to the
-/// same `default.cfg`.
+/// plus Vudu-only display/gameplay extensions (`window_mode`, `widescreen`,
+/// `resolution_width`, `resolution_height`, `resolution_scale`,
+/// `pixel_scaling`, `vsync`, `uncapped_fps`, `fps_limit`, `show_fps`,
+/// `always_run`, `aniso_flats`, `sky_projection`, `lighting_mode`,
+/// `brightmaps`, `stretch_sky`, `dynamic_resolution`) persisted to the same
+/// `default.cfg`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DoomConfig {
     pub mouse_sensitivity: i32,
@@ -174,12 +247,26 @@ pub struct DoomConfig {
     /// Fullscreen always covers the current monitor's native bounds; Aspect
     /// Ratio/Resolution configure the remembered windowed target. Default Windowed.
     pub window_mode: WindowMode,
-    pub aspect_ratio: AspectRatio,
-    /// Selected windowed presentation-target width (also framebuffer width);
-    /// `0` means Auto (largest fit for the aspect).
+    /// Single Widescreen ON/OFF toggle (default ON). ON auto-detects the active
+    /// display aspect and renders Hor+ when wider than 4:3; 5:4 and narrower
+    /// targets preserve 4:3 framing with black bars. OFF always renders 4:3.
+    /// Legacy `aspect_ratio` values migrate: 0 -> OFF, 1/2 -> ON.
+    pub widescreen: bool,
+    /// Selected windowed presentation-target width;
+    /// `0` means Auto (largest fit for the detected display aspect).
     pub resolution_width: i32,
     /// Selected windowed presentation-target height; `0` means Auto.
     pub resolution_height: i32,
+    /// Internal render-resolution scale preset (percent, default 100).
+    pub resolution_scale: i32,
+    /// Presentation filter for scaled internal frames (default NEAREST).
+    pub pixel_scaling: PixelScaling,
+    /// Requested presentation VSync. Effective default is auto-derived from the
+    /// detected refresh rate unless `vsync_manual` records an explicit choice.
+    pub vsync: bool,
+    /// True when the user/config explicitly chose VSync; untouched configs keep
+    /// the automatic 60/75 Hz default and omit the key from disk.
+    pub vsync_manual: bool,
     /// Uncapped render interpolation / presentation cadence (default on).
     pub uncapped_fps: bool,
     /// Writable uncapped presentation FPS limit (clamped to 35..=720; default 120).
@@ -193,6 +280,15 @@ pub struct DoomConfig {
     pub aniso_flats: bool,
     /// Sky projection mode; omitted from the config when default (`Cylindrical`).
     pub sky_projection: SkyProjection,
+    /// Lighting ramp mode (default True-Color).
+    pub lighting_mode: LightingMode,
+    /// Apply `BRGHTMPS` brightmaps (default off; user toggle is always honored).
+    pub brightmaps: bool,
+    /// Stretch short skies to fill the 200-row sky window (default off).
+    pub stretch_sky: bool,
+    /// Runtime dynamic resolution controller (default off; never persisted while
+    /// dynamic; the user toggle itself is persisted when enabled).
+    pub dynamic_resolution: bool,
 
     // Boom v2.02 config defaults (`boom202/M_MISC.C:193-244`). Stored in the
     // same config file, parsed always, applied to gameplay only for cl9, and
@@ -272,15 +368,23 @@ impl Default for DoomConfig {
             ],
 
             window_mode: WindowMode::Windowed,
-            aspect_ratio: AspectRatio::Ratio4x3,
+            widescreen: true,
             resolution_width: 0,
             resolution_height: 0,
+            resolution_scale: 100,
+            pixel_scaling: PixelScaling::Nearest,
+            vsync: false,
+            vsync_manual: false,
             uncapped_fps: true,
             fps_limit: crate::timing::FPS_LIMIT_DEFAULT,
             show_fps: false,
             always_run: true,
             aniso_flats: false,
             sky_projection: SkyProjection::Cylindrical,
+            lighting_mode: LightingMode::TrueColor,
+            brightmaps: false,
+            stretch_sky: false,
+            dynamic_resolution: false,
 
             orig_doom_compatibility: false,
             default_skill: 3,
@@ -376,6 +480,7 @@ impl DoomConfig {
     }
 
     pub fn parse_str(&mut self, contents: &str) {
+        let mut saw_widescreen = false;
         for raw_line in contents.lines() {
             let line = raw_line.trim();
             if line.is_empty() {
@@ -389,7 +494,18 @@ impl DoomConfig {
                 let s = val[1..val.len() - 1].to_string();
                 self.apply_string(key, s);
             } else if let Some(n) = parse_vanilla_int(val) {
-                self.apply_int(key, n);
+                // Widescreen is the authoritative key; `aspect_ratio` is parsed
+                // only as a legacy migration fallback and never overrides it.
+                if key == "widescreen" {
+                    self.widescreen = n != 0;
+                    saw_widescreen = true;
+                } else if key == "aspect_ratio" {
+                    if !saw_widescreen {
+                        self.widescreen = n != 0;
+                    }
+                } else {
+                    self.apply_int(key, n);
+                }
             }
         }
     }
@@ -432,9 +548,14 @@ impl DoomConfig {
                     WindowMode::Windowed
                 }
             }
-            "aspect_ratio" => self.aspect_ratio = AspectRatio::from_i32(v),
             "resolution_width" => self.resolution_width = v.max(0),
             "resolution_height" => self.resolution_height = v.max(0),
+            "resolution_scale" => self.resolution_scale = normalize_resolution_scale(v),
+            "pixel_scaling" => self.pixel_scaling = PixelScaling::from_i32(v),
+            "vsync" => {
+                self.vsync = v != 0;
+                self.vsync_manual = true;
+            }
             "uncapped_fps" => self.uncapped_fps = v != 0,
             // Writable custom limit: valid supported range is 35..=720 fps.
             // Values outside it clamp deterministically; missing/non-numeric
@@ -444,6 +565,10 @@ impl DoomConfig {
             "always_run" => self.always_run = v != 0,
             "aniso_flats" => self.aniso_flats = v != 0,
             "sky_projection" => self.sky_projection = SkyProjection::from_i32(v),
+            "lighting_mode" => self.lighting_mode = LightingMode::from_i32(v),
+            "brightmaps" => self.brightmaps = v != 0,
+            "stretch_sky" => self.stretch_sky = v != 0,
+            "dynamic_resolution" => self.dynamic_resolution = v != 0,
             // Boom values use `M_LoadDefaults` range checks: an out-of-range
             // value is ignored and leaves the current/default value intact.
             "orig_doom_compatibility" => {
@@ -582,12 +707,25 @@ impl DoomConfig {
         if self.window_mode != WindowMode::Windowed {
             wi!("window_mode", 1);
         }
-        if self.aspect_ratio != AspectRatio::Ratio4x3 {
-            wi!("aspect_ratio", self.aspect_ratio.as_i32());
+        // Widescreen defaults ON; emit only when disabled so untouched configs
+        // remain Vanilla-compatible. Legacy `aspect_ratio` is never written.
+        if !self.widescreen {
+            wi!("widescreen", 0);
         }
         if self.resolution_width != 0 || self.resolution_height != 0 {
             wi!("resolution_width", self.resolution_width);
             wi!("resolution_height", self.resolution_height);
+        }
+        if self.resolution_scale != 100 {
+            wi!("resolution_scale", normalize_resolution_scale(self.resolution_scale));
+        }
+        if self.pixel_scaling != PixelScaling::Nearest {
+            wi!("pixel_scaling", self.pixel_scaling.as_i32());
+        }
+        // VSync is auto-derived on untouched configs; only an explicit manual
+        // choice is persisted (even when it disables the auto default).
+        if self.vsync_manual {
+            wi!("vsync", i32::from(self.vsync));
         }
         // Presentation extensions omit default values (Uncapped On / 120)
         // so untouched configs remain Vanilla-compatible.
@@ -612,6 +750,19 @@ impl DoomConfig {
         }
         if self.sky_projection != SkyProjection::Cylindrical {
             wi!("sky_projection", self.sky_projection.as_i32());
+        }
+        // Lighting defaults to True-Color; omit only that default.
+        if self.lighting_mode != LightingMode::TrueColor {
+            wi!("lighting_mode", self.lighting_mode.as_i32());
+        }
+        if self.brightmaps {
+            wi!("brightmaps", 1);
+        }
+        if self.stretch_sky {
+            wi!("stretch_sky", 1);
+        }
+        if self.dynamic_resolution {
+            wi!("dynamic_resolution", 1);
         }
 
         // Boom v2.02 gameplay/config defaults: omitted when default so an
@@ -892,14 +1043,22 @@ mod tests {
         assert_eq!(cfg.joyb_use, 3);
         // Display defaults.
         assert_eq!(cfg.window_mode, WindowMode::Windowed);
-        assert_eq!(cfg.aspect_ratio, AspectRatio::Ratio4x3);
+        assert!(cfg.widescreen);
         assert_eq!(cfg.resolution_width, 0);
         assert_eq!(cfg.resolution_height, 0);
+        assert_eq!(cfg.resolution_scale, 100);
+        assert_eq!(cfg.pixel_scaling, PixelScaling::Nearest);
+        assert!(!cfg.vsync);
+        assert!(!cfg.vsync_manual);
         assert_eq!(cfg.usegamma, 0);
         assert_eq!(cfg.show_messages, 1);
         assert!(!cfg.show_fps);
         assert!(!cfg.aniso_flats);
         assert_eq!(cfg.sky_projection, SkyProjection::Cylindrical);
+        assert_eq!(cfg.lighting_mode, LightingMode::TrueColor);
+        assert!(!cfg.brightmaps);
+        assert!(!cfg.stretch_sky);
+        assert!(!cfg.dynamic_resolution);
         assert!(cfg.always_run);
     }
 
@@ -908,25 +1067,116 @@ mod tests {
         let mut cfg = DoomConfig::default();
         assert_eq!(cfg.to_vanilla_string().lines().count(), 42);
 
-        cfg.aspect_ratio = AspectRatio::Ratio16x9;
+        cfg.widescreen = false;
         cfg.resolution_width = 1280;
         cfg.resolution_height = 720;
         let text = cfg.to_vanilla_string();
         assert_eq!(text.lines().count(), 45);
+        assert!(text.contains("widescreen\t\t0\n"));
+        assert!(!text.contains("aspect_ratio"));
         let mut loaded = DoomConfig::default();
         loaded.parse_str(&text);
         assert_eq!(loaded, cfg);
 
-        cfg.resolution_width = 0;
-        cfg.resolution_height = 0;
-        cfg.aspect_ratio = AspectRatio::SystemNative;
+        let mut default_widescreen = DoomConfig::default();
+        assert_eq!(default_widescreen.to_vanilla_string().lines().count(), 42);
+        // Legacy migration: aspect_ratio 0 -> OFF, 1/2 -> ON; an explicit
+        // widescreen key always wins regardless of ordering.
+        default_widescreen.parse_str("aspect_ratio\t\t0\n");
+        assert!(!default_widescreen.widescreen);
+        let mut migrated = DoomConfig::default();
+        migrated.parse_str("aspect_ratio\t\t1\n");
+        assert!(migrated.widescreen);
+        let mut migrated_native = DoomConfig::default();
+        migrated_native.parse_str("aspect_ratio\t\t2\n");
+        assert!(migrated_native.widescreen);
+        let mut authoritative = DoomConfig::default();
+        authoritative.parse_str("widescreen\t\t0\naspect_ratio\t\t2\n");
+        assert!(!authoritative.widescreen);
+        let mut authoritative_on = DoomConfig::default();
+        authoritative_on.parse_str("widescreen\t\t1\naspect_ratio\t\t0\n");
+        assert!(authoritative_on.widescreen);
+    }
+
+    #[test]
+    fn resolution_scaling_pixel_filter_and_vsync_roundtrip() {
+        for preset in RESOLUTION_SCALE_PRESETS {
+            assert_eq!(normalize_resolution_scale(preset), preset);
+        }
+        assert_eq!(normalize_resolution_scale(0), 25);
+        assert_eq!(normalize_resolution_scale(33), 33);
+        assert_eq!(normalize_resolution_scale(34), 33);
+        assert_eq!(normalize_resolution_scale(99), 100);
+        assert_eq!(normalize_resolution_scale(999), 100);
+
+        let mut cfg = DoomConfig::default();
+        cfg.resolution_scale = 50;
+        cfg.pixel_scaling = PixelScaling::Smooth;
+        cfg.vsync = true;
+        cfg.vsync_manual = true;
         let text = cfg.to_vanilla_string();
-        assert_eq!(text.lines().count(), 43);
+        assert!(text.contains("resolution_scale\t\t50\n"));
+        assert!(text.contains("pixel_scaling\t\t1\n"));
+        assert!(text.contains("vsync\t\t1\n"));
         let mut loaded = DoomConfig::default();
         loaded.parse_str(&text);
-        assert_eq!(loaded.aspect_ratio, AspectRatio::SystemNative);
-        assert_eq!(loaded.resolution_width, 0);
-        assert_eq!(loaded.resolution_height, 0);
+        assert_eq!(loaded, cfg);
+
+        // Untouched configs auto-select VSync by refresh rate and omit the
+        // key; a saved `vsync` key marks an explicit manual override.
+        let mut auto = DoomConfig::default();
+        auto.parse_str("vsync\t\t0\n");
+        assert!(auto.vsync_manual);
+        assert!(!auto.vsync);
+        assert_eq!(default_vsync_for_refresh(Some(60)), true);
+        assert_eq!(default_vsync_for_refresh(Some(75)), true);
+        assert_eq!(default_vsync_for_refresh(Some(144)), false);
+        assert_eq!(default_vsync_for_refresh(None), false);
+
+        let mut invalid = DoomConfig::default();
+        invalid.parse_str("resolution_scale\t\t73\npixel_scaling\t\t99\n");
+        assert_eq!(invalid.resolution_scale, 75);
+        assert_eq!(invalid.pixel_scaling, PixelScaling::Nearest);
+    }
+
+    #[test]
+    fn lighting_and_renderer_feature_defaults_roundtrip() {
+        let default_text = DoomConfig::default().to_vanilla_string();
+        assert_eq!(default_text.lines().count(), 42);
+        for key in [
+            "lighting_mode",
+            "brightmaps",
+            "stretch_sky",
+            "dynamic_resolution",
+        ] {
+            assert!(!default_text.contains(key), "default config emitted {key}");
+        }
+
+        let mut cfg = DoomConfig::default();
+        cfg.lighting_mode = LightingMode::Vanilla;
+        cfg.brightmaps = true;
+        cfg.stretch_sky = true;
+        cfg.dynamic_resolution = true;
+        let text = cfg.to_vanilla_string();
+        assert_eq!(text.lines().count(), 46);
+        assert!(text.contains("lighting_mode\t\t0\n"));
+        assert!(text.contains("brightmaps\t\t1\n"));
+        assert!(text.contains("stretch_sky\t\t1\n"));
+        assert!(text.contains("dynamic_resolution\t\t1\n"));
+        let mut loaded = DoomConfig::default();
+        loaded.parse_str(&text);
+        assert_eq!(loaded, cfg);
+
+        for (value, mode) in [
+            (0, LightingMode::Vanilla),
+            (1, LightingMode::Smooth),
+            (2, LightingMode::Interpolated),
+            (3, LightingMode::TrueColor),
+        ] {
+            assert_eq!(LightingMode::from_i32(value), mode);
+            assert_eq!(mode.as_i32(), value);
+        }
+        assert_eq!(LightingMode::from_i32(99), LightingMode::TrueColor);
     }
 
     #[test]
@@ -1140,19 +1390,6 @@ mod tests {
         assert_eq!(joystick_button_name(-1), "OFF");
         assert_eq!(joystick_button_name(0), "JOY1");
         assert_eq!(joystick_button_name(15), "JOY16");
-    }
-
-    #[test]
-    fn aspect_ratio_numeric_mapping() {
-        for (value, aspect) in [
-            (0, AspectRatio::Ratio4x3),
-            (1, AspectRatio::Ratio16x9),
-            (2, AspectRatio::SystemNative),
-        ] {
-            assert_eq!(AspectRatio::from_i32(value), aspect);
-            assert_eq!(aspect.as_i32(), value);
-        }
-        assert_eq!(AspectRatio::from_i32(99), AspectRatio::Ratio4x3);
     }
 
     #[test]

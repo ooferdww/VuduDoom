@@ -235,6 +235,9 @@ pub struct TextureAtlas {
     texture_ids: FastNameMap,
     /// Normalized texture name -> first TEXTURE record index (animation base).
     texture_index: FastNameMap,
+    /// Resolved name per TEXTURE record index (`pic`), used by animated
+    /// texture lookups (brightmap selection keys on the active frame name).
+    texture_names: Vec<[u8; 8]>,
     /// TEXTURE record index -> dense texture id (preserves duplicate-name
     /// `or_insert` semantics of the old `textures` map).
     texture_rec_to_id: Vec<u32>,
@@ -1064,6 +1067,7 @@ impl TextureAtlas {
         Self {
             textures,
             texture_ids,
+            texture_names,
             texture_index,
             texture_rec_to_id,
             texture_anim,
@@ -1190,6 +1194,18 @@ impl TextureAtlas {
     /// Vanilla `texturetranslation[pic]` (`P_UpdateSpecials` in `doom_og/p_spec.c:1100-1110`).
     #[inline]
     pub fn get_texture_animated(&self, raw_name: &[u8; 8], level_time: i32) -> Option<&WallTexture> {
+        self.get_texture_animated_resolved(raw_name, level_time)
+            .map(|(_, tex)| tex)
+    }
+
+    /// Like [`Self::get_texture_animated`], also returning the resolved
+    /// (normalized) frame name so brightmaps follow animated textures.
+    #[inline]
+    pub fn get_texture_animated_resolved(
+        &self,
+        raw_name: &[u8; 8],
+        level_time: i32,
+    ) -> Option<([u8; 8], &WallTexture)> {
         if raw_name[0] == 0 || raw_name[0] == b'-' {
             return None;
         }
@@ -1201,12 +1217,16 @@ impl TextureAtlas {
                 let step = (level_time.max(0) as usize) / anim.speed;
                 let pic = anim.basepic + ((step + idx) % anim.numpics);
                 if let Some(&id) = self.texture_rec_to_id.get(pic) {
-                    return self.textures.get(id as usize);
+                    if let Some(tex) = self.textures.get(id as usize) {
+                        if let Some(&resolved) = self.texture_names.get(pic) {
+                            return Some((resolved, tex));
+                        }
+                    }
                 }
             }
         }
         let id = self.texture_ids.get(&key)? as usize;
-        self.textures.get(id)
+        self.textures.get(id).map(|tex| (key, tex))
     }
 
     /// Vanilla `flattranslation[pic]` (`P_UpdateSpecials` in `doom_og/p_spec.c:1100-1110`).
@@ -1278,6 +1298,7 @@ impl TextureAtlas {
         Self {
             textures: Vec::new(),
             texture_ids: FastNameMap::new(),
+            texture_names: Vec::new(),
             texture_index: FastNameMap::new(),
             texture_rec_to_id: Vec::new(),
             texture_anim: Vec::new(),

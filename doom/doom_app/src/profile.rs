@@ -323,6 +323,7 @@ pub enum Counter {
     PresentPathIdentity,
     PresentPathCompose,
     PresentPathSkipped,
+    PresentPathGpuScale,
     Count,
 }
 
@@ -362,6 +363,7 @@ const COUNTER_NAMES: [&str; COUNTER_COUNT] = [
     "present_path_identity",
     "present_path_compose",
     "present_path_skipped",
+    "present_path_gpu_scale",
 ];
 
 #[derive(Clone)]
@@ -571,6 +573,7 @@ impl Profiler {
             PresentPath::Identity => Counter::PresentPathIdentity,
             PresentPath::Compose => Counter::PresentPathCompose,
             PresentPath::Skipped => Counter::PresentPathSkipped,
+            PresentPath::GpuScale => Counter::PresentPathGpuScale,
         };
         self.frame.counters[c as usize] += 1;
     }

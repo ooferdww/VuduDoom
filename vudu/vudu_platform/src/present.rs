@@ -16,6 +16,8 @@ pub enum PresentPath {
     Identity,
     /// Scaled/composed staging buffer path.
     Compose,
+    /// Source uploaded to the GPU and scaled/blitted directly to the target.
+    GpuScale,
 }
 
 /// Profiling-only timings captured inside the platform backend for the most
@@ -28,6 +30,16 @@ pub struct PresentProfile {
     pub compose_ns: u64,
     pub blit_ns: u64,
     pub path: PresentPath,
+}
+
+/// Filter used when presenting a source framebuffer at a different size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScalingFilter {
+    #[default]
+    Nearest,
+    /// Smooth pixel-art upscaling (`SDL_SCALEMODE_PIXELART`): hard source
+    /// pixels with bilinear easing across fractional seams.
+    Smooth,
 }
 
 /// How a source framebuffer is fitted into the current window client area.
@@ -186,12 +198,116 @@ pub fn stretch_nearest_argb_into(
     true
 }
 
+/// Per-axis sample for the SDL pixel-art upscale shader:
+/// `(floor(tx), texel_blend_weight)` where the weight is 16-bit fixed point.
+fn pixel_art_axis(dst_len: usize, src_len: usize) -> Vec<(isize, u32)> {
+    let src_f = src_len as f32;
+    let dst_f = dst_len as f32;
+    let box_size = (src_f / dst_f).clamp(1e-5, 1.0);
+    let edge0 = 1.0 - box_size;
+    let mut samples = Vec::with_capacity(dst_len);
+    for d in 0..dst_len {
+        let uv = (d as f32 + 0.5) / dst_f;
+        let tx = uv * src_f - 0.5 * box_size;
+        let base = tx.floor();
+        let frac = tx - base;
+        let t = ((frac - edge0) / box_size).clamp(0.0, 1.0);
+        let offset = t * t * (3.0 - 2.0 * t);
+        let weight = (offset * 65536.0).round().clamp(0.0, 65536.0) as u32;
+        samples.push((base as isize, weight));
+    }
+    samples
+}
+
+#[inline]
+fn blend_channel_16(a: u32, b: u32, w: u32) -> u32 {
+    (a * (65536 - w) + b * w + 32768) >> 16
+}
+
+/// Smooth pixel-art stretch into a sub-rectangle of a strided destination
+/// buffer, matching SDL's `SDL_SCALEMODE_PIXELART` shader:
+/// `box = clamp(fwidth(uv) * src_size, 1e-5, 1.0)`,
+/// `tx = uv * src_size - 0.5 * box`,
+/// `offset = smoothstep(1 - box, 1, fract(tx))`,
+/// then a clamped linear sample at `floor(tx) + 0.5 + offset`. At integer
+/// scales every sample lands on a texel center (crisp pixels); fractional
+/// seams get a narrow eased transition instead of full-frame blur.
+#[allow(clippy::too_many_arguments)]
+pub fn stretch_smooth_argb_into(
+    src: &[u32],
+    src_width: usize,
+    src_height: usize,
+    dst: &mut [u32],
+    dst_stride: usize,
+    dst_x: usize,
+    dst_y: usize,
+    dst_width: usize,
+    dst_height: usize,
+) -> bool {
+    if src_width == 0 || src_height == 0 || dst_width == 0 || dst_height == 0 || dst_stride == 0 {
+        return false;
+    }
+    let Some(src_len) = src_width.checked_mul(src_height) else {
+        return false;
+    };
+    if src_len > (u32::MAX as usize) / 2 || src.len() < src_len {
+        return false;
+    }
+    let Some(dst_right) = dst_x.checked_add(dst_width) else {
+        return false;
+    };
+    let Some(dst_bottom) = dst_y.checked_add(dst_height) else {
+        return false;
+    };
+    if dst_right > dst_stride {
+        return false;
+    }
+    let Some(dst_needed) = dst_bottom.checked_mul(dst_stride) else {
+        return false;
+    };
+    if dst.len() < dst_needed {
+        return false;
+    }
+    let x_samples = pixel_art_axis(dst_width, src_width);
+    let y_samples = pixel_art_axis(dst_height, src_height);
+    let max_x = (src_width - 1) as isize;
+    let max_y = (src_height - 1) as isize;
+    for (dy, &(row_base, wy)) in y_samples.iter().enumerate() {
+        let sy0 = row_base.clamp(0, max_y) as usize;
+        let sy1 = (row_base + 1).clamp(0, max_y) as usize;
+        let row0 = &src[sy0 * src_width..(sy0 + 1) * src_width];
+        let row1 = &src[sy1 * src_width..(sy1 + 1) * src_width];
+        let row_start = (dst_y + dy) * dst_stride + dst_x;
+        let dst_row = &mut dst[row_start..row_start + dst_width];
+        for (dx, out) in dst_row.iter_mut().enumerate() {
+            let (col_base, wx) = x_samples[dx];
+            let sx0 = col_base.clamp(0, max_x) as usize;
+            let sx1 = (col_base + 1).clamp(0, max_x) as usize;
+            let p00 = row0[sx0];
+            let p10 = row0[sx1];
+            let p01 = row1[sx0];
+            let p11 = row1[sx1];
+            let blend = |shift: u32| -> u32 {
+                let c00 = ((p00 >> shift) & 0xFF) as u32;
+                let c10 = ((p10 >> shift) & 0xFF) as u32;
+                let c01 = ((p01 >> shift) & 0xFF) as u32;
+                let c11 = ((p11 >> shift) & 0xFF) as u32;
+                let top = blend_channel_16(c00, c10, wx);
+                let bot = blend_channel_16(c01, c11, wx);
+                blend_channel_16(top, bot, wy).min(255)
+            };
+            *out = (blend(16) << 16) | (blend(8) << 8) | blend(0);
+        }
+    }
+    true
+}
+
 /// Compose a source framebuffer into the content rectangle of a target buffer
-/// using `fit` (`Fill` stretches across the full target; `Contain` centers
-/// preserving aspect ratio). Only content pixels are written; the caller must
-/// clear the target buffer to [`BLACK_PIXEL`] when the target/layout changes so
-/// bars remain black. The centered 1:1 case uses a direct row copy.
-pub fn compose_present_argb(
+/// using `fit` and the requested scaling filter. Only content pixels are
+/// written; the caller must clear the target buffer to [`BLACK_PIXEL`] when the
+/// target/layout changes so bars remain black. The centered 1:1 case uses a
+/// direct row copy.
+pub fn compose_present_argb_filtered(
     src: &[u32],
     src_width: usize,
     src_height: usize,
@@ -199,6 +315,7 @@ pub fn compose_present_argb(
     dst_width: usize,
     dst_height: usize,
     fit: PresentFit,
+    filter: ScalingFilter,
 ) -> bool {
     let Some(rect) = present_rect(src_width, src_height, dst_width, dst_height, fit) else {
         return false;
@@ -221,16 +338,52 @@ pub fn compose_present_argb(
         }
         return true;
     }
-    stretch_nearest_argb_into(
+    match filter {
+        ScalingFilter::Nearest => stretch_nearest_argb_into(
+            src,
+            src_width,
+            src_height,
+            dst,
+            dst_width,
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
+        ),
+        ScalingFilter::Smooth => stretch_smooth_argb_into(
+            src,
+            src_width,
+            src_height,
+            dst,
+            dst_width,
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
+        ),
+    }
+}
+
+/// Compose a source framebuffer into the content rectangle of a target buffer
+/// using `fit` and the legacy nearest-neighbor filter.
+pub fn compose_present_argb(
+    src: &[u32],
+    src_width: usize,
+    src_height: usize,
+    dst: &mut [u32],
+    dst_width: usize,
+    dst_height: usize,
+    fit: PresentFit,
+) -> bool {
+    compose_present_argb_filtered(
         src,
         src_width,
         src_height,
         dst,
         dst_width,
-        rect.x,
-        rect.y,
-        rect.width,
-        rect.height,
+        dst_height,
+        fit,
+        ScalingFilter::Nearest,
     )
 }
 
@@ -453,6 +606,44 @@ mod tests {
             PresentFit::Fill
         ));
         assert!(filled.iter().all(|&px| px != 0));
+    }
+
+    #[test]
+    fn smooth_stretch_matches_pixel_art_axis_behavior() {
+        // 2 -> 5 (2.5x): fractional seam at d=2 blends half-way (smoothstep
+        // midpoint) between black and white; all other samples stay on texel
+        // centers.
+        let src = [0u32, 0x00FF_FFFF];
+        let mut dst = [0u32; 5];
+        assert!(stretch_smooth_argb_into(
+            &src, 2, 1, &mut dst, 5, 0, 0, 5, 1
+        ));
+        assert_eq!(dst, [0, 0, 0x0080_8080, 0x00FF_FFFF, 0x00FF_FFFF]);
+
+        // Integer scale (2x) stays crisp: each source pixel becomes a 2x2
+        // block with no blended seams.
+        let src = [0x0011_2233, 0x0044_5566, 0x0077_8899, 0x00AA_BBCC];
+        let mut dst = [0u32; 16];
+        assert!(stretch_smooth_argb_into(
+            &src, 2, 2, &mut dst, 4, 0, 0, 4, 4
+        ));
+        for y in 0..4 {
+            for x in 0..4 {
+                let sx = x / 2;
+                let sy = y / 2;
+                assert_eq!(dst[y * 4 + x], src[sy * 2 + sx]);
+            }
+        }
+
+        assert!(!stretch_smooth_argb_into(
+            &src, 2, 2, &mut dst, 0, 0, 0, 4, 4
+        ));
+        assert!(!stretch_smooth_argb_into(
+            &src[..3], 2, 2, &mut dst, 4, 0, 0, 4, 4
+        ));
+        assert!(!stretch_smooth_argb_into(
+            &src, 2, 2, &mut dst[..15], 4, 0, 0, 4, 4
+        ));
     }
 
     #[test]

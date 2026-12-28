@@ -783,6 +783,34 @@ impl Level {
         }
     }
 
+    /// DSDA `P_SpawnMapThing`/`P_SpawnMobj` RNG draws for extended DeH mobj
+    /// types. The fixed enum tables cannot simulate these entities, so only
+    /// their setup draws (`lastlook`, and `spawnthing` for positive spawn
+    /// tics) are reproduced here.
+    fn consume_extended_map_thing(
+        &mut self,
+        thing_type: i16,
+        nomonsters: bool,
+        fast_monsters: bool,
+        rng: &mut DoomRng,
+    ) {
+        let Some(ext_idx) = self.tables.extended_mobj_by_doomednum(thing_type) else {
+            return;
+        };
+        let flags = self.tables.extended_mobjinfo[ext_idx].flags;
+        if self.deathmatch != 0 && (flags & crate::things::MF_NOTDMATCH) != 0 {
+            return;
+        }
+        if nomonsters && (flags & MF_COUNTKILL) != 0 {
+            return;
+        }
+        let _ = self.p_random(rng, PrClass::PrLastlook);
+        let spawnstate = self.tables.extended_mobjinfo[ext_idx].spawnstate;
+        if self.tables.extended_spawn_tics(spawnstate, fast_monsters) > 0 {
+            let _ = self.p_random(rng, PrClass::PrSpawnthing);
+        }
+    }
+
     /// Parse `TEXTURE1` and optional `TEXTURE2` heights for Vanilla `raiseToTexture` (`r_data.c`).
     pub fn apply_overrun_config(&mut self, cfg: crate::demo::DemoOverrunConfig) {
         if self.compat.contains(CompatFlags::BOOM_BASE) {
@@ -1679,6 +1707,14 @@ impl Level {
             }
 
             let Some(mobj_type) = level.tables.mobj_type_by_doomednum(mt.thing_type) else {
+                if level.compat.contains(CompatFlags::DSDA) {
+                    level.consume_extended_map_thing(
+                        mt.thing_type,
+                        nomonsters,
+                        fast_monsters,
+                        rng,
+                    );
+                }
                 continue;
             };
             // Boom's MT_PUSH/MT_PULL tail entries are visible to the shared
@@ -3416,6 +3452,95 @@ mod tests {
             NetGameConfig::default(),
             BOOM_LEVEL_BASE,
             GameTables::vanilla(),
+            BoomState::new(BoomOptions::default()),
+            &mut rng,
+        )
+        .expect("boom level");
+        assert_eq!(level.boom.rng.rnd_index(), 0);
+        assert!(level.things.is_empty());
+    }
+
+    #[test]
+    fn extended_deh_mapthings_match_dsda_setup_rng() {
+        use crate::boom::BoomOptions;
+        use crate::compat::BOOM_LEVEL_BASE;
+        use crate::deh::{DehParserOptions, DehSource, DehState};
+        use crate::player::NetGameConfig;
+        use doom_wad::map::{MapSector, MapSubsector, MapThing};
+
+        let mut raw = Vec::new();
+        for value in [2i16, -3, 2, 1, 6, -1, 0, 5, -1] {
+            raw.extend_from_slice(&value.to_le_bytes());
+        }
+        let make_lumps = || MapLumps {
+            things: vec![
+                MapThing { x: 3, y: -3, angle: 0, thing_type: 150, options: 7 },
+                MapThing { x: 3, y: -3, angle: 0, thing_type: 150, options: 7 },
+                MapThing { x: 3, y: -3, angle: 0, thing_type: 151, options: 7 },
+                MapThing { x: 3, y: -3, angle: 0, thing_type: 0, options: 7 },
+            ],
+            linedefs: vec![],
+            sidedefs: vec![],
+            vertexes: vec![],
+            blockmap_vertexes: vec![],
+            segs: vec![],
+            subsectors: vec![MapSubsector { num_segs: 0, first_seg: 0 }],
+            nodes: vec![],
+            sectors: vec![MapSector {
+                floor_height: 0,
+                ceiling_height: 128,
+                floor_pic: [0; 8],
+                ceiling_pic: [0; 8],
+                light_level: 160,
+                special: 0,
+                tag: 0,
+            }],
+            reject: vec![],
+            blockmap: raw.clone(),
+        };
+
+        let mut deh = DehState::new();
+        let mut tables = GameTables::vanilla();
+        let mut options = DehParserOptions::vanilla();
+        options.extended_tables = true;
+        let data = b"Thing 151\nID # = 150\nInitial frame = 1100\n\nFrame 1100\nSprite number = 146\nNext frame = 0\n\nThing 152\nID # = 151\nInitial frame = 1101\n\nFrame 1101\nDuration = 4\nSprite number = 147\nNext frame = 0\n\nThing 153\nInitial frame = 0\n";
+        let report = deh.apply_source(
+            &mut tables,
+            DehSource::lump("ext.deh", data),
+            None,
+            &options,
+        );
+        assert!(
+            report.new_diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            report.new_diagnostics
+        );
+
+        let mut rng = DoomRng::new();
+        let level = Level::from_map_lumps_with_netgame_tables_boom(
+            &make_lumps(),
+            3,
+            false,
+            NetGameConfig::default(),
+            BOOM_LEVEL_BASE.union(CompatFlags::DSDA),
+            tables.clone(),
+            BoomState::new(BoomOptions::default()),
+            &mut rng,
+        )
+        .expect("dsda boom level");
+        // Two inert extended things consume one `lastlook` each; the thing
+        // with spawn tics > 0 also consumes `spawnthing`; type 0 matches none.
+        assert_eq!(level.boom.rng.rnd_index(), 4);
+        assert!(level.things.is_empty());
+
+        let mut rng = DoomRng::new();
+        let level = Level::from_map_lumps_with_netgame_tables_boom(
+            &make_lumps(),
+            3,
+            false,
+            NetGameConfig::default(),
+            BOOM_LEVEL_BASE,
+            tables,
             BoomState::new(BoomOptions::default()),
             &mut rng,
         )

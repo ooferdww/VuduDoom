@@ -2,6 +2,8 @@
 pub mod d3d11;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub mod vulkan;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+mod vulkan_shaders;
 #[cfg(target_os = "linux")]
 pub mod x11;
 #[cfg(target_os = "linux")]
@@ -11,7 +13,7 @@ pub mod win32;
 
 use crate::{
     Key, KeyState, MonitorBounds, MouseButton, PlatformError, PresentFit, PresentProfile,
-    WindowConfig, WindowMode,
+    ScalingFilter, WindowConfig, WindowMode,
 };
 
 /// Result of one hardware-present attempt, shared by D3D11 and Vulkan.
@@ -354,6 +356,39 @@ impl NativeWindow {
             Self::Wayland(w) => w.set_window_mode(mode),
             #[cfg(target_os = "windows")]
             Self::Win32(w) => w.set_window_mode(mode),
+        }
+    }
+
+    pub fn set_vsync(&mut self, enabled: bool) {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::X11(w) => w.set_vsync(enabled),
+            #[cfg(target_os = "linux")]
+            Self::Wayland(w) => w.set_vsync(enabled),
+            #[cfg(target_os = "windows")]
+            Self::Win32(w) => w.set_vsync(enabled),
+        }
+    }
+
+    pub fn set_pixel_scaling(&mut self, filter: ScalingFilter) {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::X11(w) => w.set_pixel_scaling(filter),
+            #[cfg(target_os = "linux")]
+            Self::Wayland(w) => w.set_pixel_scaling(filter),
+            #[cfg(target_os = "windows")]
+            Self::Win32(w) => w.set_pixel_scaling(filter),
+        }
+    }
+
+    pub fn current_display_refresh_hz(&self) -> Option<u32> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::X11(w) => w.current_display_refresh_hz(),
+            #[cfg(target_os = "linux")]
+            Self::Wayland(w) => w.current_display_refresh_hz(),
+            #[cfg(target_os = "windows")]
+            Self::Win32(w) => w.current_display_refresh_hz(),
         }
     }
 

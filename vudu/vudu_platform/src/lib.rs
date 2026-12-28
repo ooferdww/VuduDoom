@@ -10,7 +10,7 @@ pub mod scaler;
 
 pub use audio::music::MusicPlayer;
 pub use audio::{AudioCallback, AudioDevice, AudioSpec, SampleFormat};
-pub use present::{PresentFit, PresentPath, PresentProfile, PresentRect};
+pub use present::{PresentFit, PresentPath, PresentProfile, PresentRect, ScalingFilter};
 pub use scaler::AspectMode;
 
 use std::fmt;
@@ -303,6 +303,24 @@ impl DisplayWindow {
     /// query `client_size()` / `window_mode()` after events are polled.
     pub fn set_window_mode(&mut self, mode: WindowMode) -> Result<(), PlatformError> {
         self.inner.set_window_mode(mode)
+    }
+
+    /// Request display-synchronized presentation where the active backend
+    /// supports it (D3D11 sync interval / Vulkan FIFO). Software GDI/X11 blits
+    /// have no sync primitive and treat this as best-effort/no-op.
+    pub fn set_vsync(&mut self, enabled: bool) {
+        self.inner.set_vsync(enabled);
+    }
+
+    /// Select the nearest/linear filter used when the presented source size
+    /// differs from the client target.
+    pub fn set_pixel_scaling(&mut self, filter: ScalingFilter) {
+        self.inner.set_pixel_scaling(filter);
+    }
+
+    /// Current display refresh rate in whole Hz, when the platform can query it.
+    pub fn current_display_refresh_hz(&self) -> Option<u32> {
+        self.inner.current_display_refresh_hz()
     }
 
     /// Present a 32-bit `0x00RRGGBB` framebuffer of size `width * height` to the window.

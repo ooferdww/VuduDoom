@@ -1,4 +1,6 @@
 pub mod am_map;
+pub mod brightmaps;
+pub mod dynamic_res;
 pub mod finale;
 pub mod hud;
 pub mod interp;
@@ -14,7 +16,7 @@ use std::sync::OnceLock;
 use doom_sim::intermission::GameMode;
 use doom_wad::stack::WadStack;
 
-use crate::config::AspectRatio;
+use crate::config::LightingMode;
 use textures::{clip_patch_post_length, next_patch_post_top};
 
 /// Virtual 2D layout canvas (`320x200`) used by menus, HUD, intermission and finale.
@@ -79,19 +81,29 @@ impl ContentRect {
 
 /// Full-target framebuffer layout: the target `W x H` plus the centered exact
 /// 4:3 rectangle used by the virtual 320x200 UI and non-gameplay screens.
+/// `widescreen` selects the gameplay stage policy: when ON and the target is
+/// wider than 4:3, 3D/automap extend across the full target width (Hor+);
+/// otherwise they stay inside the 4:3-safe content rectangle with black bars.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameLayout {
     pub target_width: usize,
     pub target_height: usize,
     pub content: ContentRect,
+    pub widescreen: bool,
 }
 
 impl FrameLayout {
-    /// Derive the layout for a presentation target (`W x H`). The target
-    /// framebuffer is kept 1:1 with the window/monitor target; the 4:3 content
-    /// rectangle is centered inside it (pillarbox or letterbox depending on the
-    /// target shape).
+    /// Derive the layout for a presentation target (`W x H`) with the default
+    /// Widescreen ON policy. The target framebuffer is kept 1:1 with the
+    /// window/monitor target; the 4:3 content rectangle is centered inside it
+    /// (pillarbox or letterbox depending on the target shape).
     pub fn new(target_width: usize, target_height: usize) -> Self {
+        Self::with_widescreen(target_width, target_height, true)
+    }
+
+    /// Derive the layout for a presentation target and explicit widescreen
+    /// policy.
+    pub fn with_widescreen(target_width: usize, target_height: usize, widescreen: bool) -> Self {
         let (cw, ch) = fit_4x3_framebuffer(target_width, target_height);
         let cx = target_width.saturating_sub(cw) / 2;
         let cy = target_height.saturating_sub(ch) / 2;
@@ -104,7 +116,17 @@ impl FrameLayout {
                 width: cw,
                 height: ch,
             },
+            widescreen,
         }
+    }
+
+    /// `true` when Widescreen is enabled and the target is wider than 4:3:
+    /// the gameplay stage/automap use the full target width (Hor+) and the
+    /// statusbar wings fill the centered content's extra side columns.
+    #[inline]
+    pub fn hor_plus(&self) -> bool {
+        self.widescreen
+            && (self.target_width as u64) * 3 > (self.target_height as u64) * 4
     }
 
     /// `true` when the centered 4:3 content covers the entire target (4:3
@@ -136,7 +158,9 @@ impl FrameLayout {
     }
 
     /// Native 3D gameplay stage for `screenblocks`:
-    /// - full target width (full-width gameplay on widescreen targets);
+    /// - full target width when `hor_plus()` (Widescreen ON on a wider-than-4:3
+    ///   target);
+    /// - otherwise the centered 4:3-safe `content` width (pillarbox/letterbox);
     /// - vertically above the status bar band for screenblocks 3..=10;
     /// - the full 4:3 content height for screenblocks 11 (no status bar).
     /// On taller-than-4:3 targets the stage stays centered inside `content`
@@ -148,19 +172,26 @@ impl FrameLayout {
         } else {
             self.statusbar_top().saturating_sub(self.content.y)
         };
-        ContentRect {
-            x: 0,
-            y: self.content.y,
-            width: self.target_width,
-            height,
+        if self.hor_plus() {
+            ContentRect {
+                x: 0,
+                y: self.content.y,
+                width: self.target_width,
+                height,
+            }
+        } else {
+            ContentRect {
+                x: self.content.x,
+                y: self.content.y,
+                width: self.content.width,
+                height,
+            }
         }
     }
 
-    /// Full-width automap viewport above the status-bar band. The vertical
-    /// extent matches the gameplay stage (centered 4:3 content height above the
-    /// status bar), but the map spans the full presentation target width so it
-    /// is never pillarboxed to 4:3. Targets taller than 4:3 keep their top and
-    /// bottom letterbox bars outside `content`.
+    /// Automap viewport above the status-bar band. Follows the same policy as
+    /// `gameplay_stage`: full target width on Hor+ widescreen, otherwise the
+    /// 4:3-safe content rectangle (with bars outside `content` left black).
     #[inline]
     pub fn automap_rect(&self) -> ContentRect {
         let y = self.content.y.min(self.target_height);
@@ -169,11 +200,20 @@ impl FrameLayout {
             .statusbar_top()
             .saturating_sub(y)
             .min(available_h);
-        ContentRect {
-            x: 0,
-            y,
-            width: self.target_width,
-            height,
+        if self.hor_plus() {
+            ContentRect {
+                x: 0,
+                y,
+                width: self.target_width,
+                height,
+            }
+        } else {
+            ContentRect {
+                x: self.content.x,
+                y,
+                width: self.content.width,
+                height,
+            }
         }
     }
 
@@ -228,84 +268,151 @@ pub fn fit_16x9_framebuffer(avail_width: usize, avail_height: usize) -> (usize, 
     }
 }
 
-/// Largest presentation target for the selected aspect-ratio option.
+/// `true` when the available display/target area is wider than 4:3.
+pub fn target_is_wider_than_4x3(width: usize, height: usize) -> bool {
+    width > 0 && height > 0 && (width as u64) * 3 > (height as u64) * 4
+}
+
+/// Fit an arbitrary display aspect `(aspect_w, aspect_h)` inside `avail`.
+fn fit_aspect_ratio(
+    avail_width: usize,
+    avail_height: usize,
+    aspect_w: usize,
+    aspect_h: usize,
+) -> (usize, usize) {
+    if avail_width == 0 || avail_height == 0 || aspect_w == 0 || aspect_h == 0 {
+        return (0, 0);
+    }
+    // If the available area already matches the aspect within the same 1%
+    // tolerance used for resolution validation, keep every available pixel
+    // instead of shrinking by a rounding pixel (e.g. 1366x768 on 16:9).
+    if ratio_close((avail_width, avail_height), (aspect_w, aspect_h)) {
+        return (avail_width, avail_height);
+    }
+    let max_h = avail_height.min(avail_width.saturating_mul(aspect_h) / aspect_w);
+    if max_h == 0 {
+        return (0, 0);
+    }
+    let mut w = (max_h.saturating_mul(aspect_w) + aspect_h / 2) / aspect_h;
+    let mut h = max_h;
+    if w > avail_width {
+        w = avail_width;
+        h = (w.saturating_mul(aspect_h) + aspect_w / 2) / aspect_w;
+    }
+    (w.max(1), h.max(1))
+}
+
+/// Largest auto presentation target for the active Widescreen toggle inside
+/// the available client area for the detected display aspect. Widescreen OFF
+/// always picks a 4:3 target; Widescreen ON uses the detected display aspect
+/// when wider than 4:3 (falling back to 4:3 on 4:3/5:4/taller displays so 5:4
+/// letterboxes).
 pub fn fit_aspect_framebuffer(
     avail_width: usize,
     avail_height: usize,
-    aspect: AspectRatio,
+    widescreen: bool,
+    display_width: usize,
+    display_height: usize,
 ) -> (usize, usize) {
-    match aspect {
-        AspectRatio::Ratio4x3 => fit_4x3_framebuffer(avail_width, avail_height),
-        AspectRatio::Ratio16x9 => fit_16x9_framebuffer(avail_width, avail_height),
-        AspectRatio::SystemNative => {
-            if avail_width == 0 || avail_height == 0 {
-                (MIN_4X3_WIDTH, MIN_4X3_HEIGHT)
-            } else {
-                (avail_width, avail_height)
-            }
-        }
+    if avail_width == 0 || avail_height == 0 {
+        (MIN_4X3_WIDTH, MIN_4X3_HEIGHT)
+    } else if widescreen && target_is_wider_than_4x3(display_width, display_height) {
+        let (w, h) = fit_aspect_ratio(avail_width, avail_height, display_width, display_height);
+        (w.max(MIN_4X3_WIDTH), h.max(MIN_4X3_HEIGHT))
+    } else {
+        fit_4x3_framebuffer(avail_width, avail_height)
     }
 }
 
-/// True when `(width, height)` has the exact aspect ratio (for 4:3 / 16:9).
-pub fn resolution_matches_aspect(width: usize, height: usize, aspect: AspectRatio) -> bool {
+/// True when `(width, height)` matches the presentation aspect selected by
+/// `widescreen` and the detected `display` size. Widescreen OFF requires exact
+/// 4:3; Widescreen ON on a lighter-than-4:3 display requires 4:3-safe framing
+/// and otherwise matches the detected display aspect within 1%.
+pub fn resolution_matches_aspect(
+    width: usize,
+    height: usize,
+    widescreen: bool,
+    display_width: usize,
+    display_height: usize,
+) -> bool {
     if width == 0 || height == 0 {
         return false;
     }
-    match aspect {
-        AspectRatio::Ratio4x3 => width * 3 == height * 4,
-        AspectRatio::Ratio16x9 => width * 9 == height * 16,
-        AspectRatio::SystemNative => true,
+    if widescreen && target_is_wider_than_4x3(display_width, display_height) {
+        let w_ratio = width as f64 / height as f64;
+        let d_ratio = display_width as f64 / display_height as f64;
+        (w_ratio - d_ratio).abs() <= d_ratio * 0.01
+    } else {
+        width * 3 == height * 4
     }
 }
 
 /// Resolve the windowed presentation target/client size from the persisted
-/// aspect and resolution settings. The selected size is the full presentation
-/// target (and therefore the framebuffer size); 4:3 screens/content are
-/// centered inside it by `FrameLayout`. `resolution_width == 0` (or an invalid
-/// sized entry) selects the largest fit for the aspect inside the available
-/// client area.
+/// Widescreen and resolution settings. The selected size is the full
+/// presentation target; 4:3 screens/content are centered inside it by
+/// `FrameLayout`. `resolution_width == 0` (or an invalid entry) selects the
+/// largest fit for the active detected aspect inside the available area.
 pub fn resolve_window_size(
-    aspect: AspectRatio,
+    widescreen: bool,
     resolution_width: i32,
     resolution_height: i32,
     avail_width: usize,
     avail_height: usize,
+    display_width: usize,
+    display_height: usize,
 ) -> (usize, usize) {
-    match aspect {
-        AspectRatio::SystemNative => {
-            fit_aspect_framebuffer(avail_width, avail_height, AspectRatio::SystemNative)
-        }
-        _ => {
-            if resolution_width > 0 && resolution_height > 0 {
-                let w = resolution_width as usize;
-                let h = resolution_height as usize;
-                if resolution_matches_aspect(w, h, aspect)
-                    && w <= avail_width
-                    && h <= avail_height
-                {
-                    return (w, h);
-                }
-            }
-            fit_aspect_framebuffer(avail_width, avail_height, aspect)
+    if resolution_width > 0 && resolution_height > 0 {
+        let w = resolution_width as usize;
+        let h = resolution_height as usize;
+        if resolution_matches_aspect(w, h, widescreen, display_width, display_height)
+            && w <= avail_width
+            && h <= avail_height
+        {
+            return (w, h);
         }
     }
+    fit_aspect_framebuffer(
+        avail_width,
+        avail_height,
+        widescreen,
+        display_width,
+        display_height,
+    )
 }
 
-/// Standard resolution list for an aspect ratio, filtered to the largest
-/// presentation target that fits the available client area. Returns actual
-/// `(w, h)` entries (the menu prepends its Auto choice); empty for System Native.
+fn ratio_close(a: (usize, usize), b: (usize, usize)) -> bool {
+    if b.0 == 0 || b.1 == 0 {
+        return false;
+    }
+    let lhs = a.0 as f64 * b.1 as f64;
+    let rhs = a.1 as f64 * b.0 as f64;
+    (lhs - rhs).abs() <= rhs.abs() * 0.01
+}
+
+/// Standard resolution list for the active Widescreen toggle/display aspect,
+/// filtered to the largest presentation target that fits the available client
+/// area. Returns actual `(w, h)` entries (the menu prepends its Auto choice).
 pub fn resolution_choices(
-    aspect: AspectRatio,
+    widescreen: bool,
     avail_width: usize,
     avail_height: usize,
+    display_width: usize,
+    display_height: usize,
 ) -> Vec<(usize, usize)> {
-    if aspect == AspectRatio::SystemNative {
+    let max = fit_aspect_framebuffer(
+        avail_width,
+        avail_height,
+        widescreen,
+        display_width,
+        display_height,
+    );
+    if max.0 == 0 || max.1 == 0 {
         return Vec::new();
     }
-    let max = fit_aspect_framebuffer(avail_width, avail_height, aspect);
-    let presets: &[(usize, usize)] = match aspect {
-        AspectRatio::Ratio4x3 => &[
+    let mut presets: Vec<(usize, usize)> = Vec::new();
+    let wide = widescreen && target_is_wider_than_4x3(display_width, display_height);
+    if !wide {
+        presets.extend_from_slice(&[
             (320, 240),
             (640, 480),
             (800, 600),
@@ -317,26 +424,43 @@ pub fn resolution_choices(
             (1920, 1440),
             (2560, 1920),
             (3840, 2880),
-        ],
-        AspectRatio::Ratio16x9 => &[
-            (640, 360),
-            (960, 540),
-            (1280, 720),
-            (1600, 900),
-            (1920, 1080),
-            (2560, 1440),
-            (3840, 2160),
-        ],
-        AspectRatio::SystemNative => return Vec::new(),
-    };
+        ]);
+    } else {
+        // Common widescreen families use their exact integer ratios; any other
+        // detected display aspect is sampled at common heights and validated
+        // against the detected ratio below.
+        let aspect = (display_width, display_height);
+        let families: &[(&(usize, usize), &[(usize, usize)])] = &[
+            (&(16, 9), &[(640, 360), (960, 540), (1280, 720), (1600, 900), (1920, 1080), (2560, 1440), (3840, 2160)]),
+            (&(16, 10), &[(1280, 800), (1440, 900), (1680, 1050), (1920, 1200), (2560, 1600), (3840, 2400)]),
+            (&(21, 9), &[(1280, 540), (1920, 800), (2560, 1080), (3440, 1440), (5120, 2160)]),
+        ];
+        let mut matched = false;
+        for &(family_ratio, list) in families {
+            if ratio_close(aspect, *family_ratio) {
+                presets.extend_from_slice(list);
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            let ratio = display_width as f64 / display_height as f64;
+            for &h in &[240usize, 360, 480, 540, 600, 720, 768, 900, 1080, 1200, 1440] {
+                let w = (h as f64 * ratio).round() as usize;
+                if w > 0 && ratio_close((w, h), aspect) {
+                    presets.push((w, h));
+                }
+            }
+        }
+    }
     let mut out = Vec::new();
-    if max.0 > 0 && max.1 > 0 && !presets.contains(&max) {
+    if !presets.contains(&max) {
         out.push(max);
     }
-    for &(w, h) in presets {
+    for (w, h) in presets {
         if w <= max.0
             && h <= max.1
-            && resolution_matches_aspect(w, h, aspect)
+            && resolution_matches_aspect(w, h, widescreen, display_width, display_height)
             && !out.contains(&(w, h))
         {
             out.push((w, h));
@@ -344,6 +468,45 @@ pub fn resolution_choices(
     }
     out.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
     out
+}
+
+/// Minimum internal render framebuffer dimensions. Keeps the centered 4:3
+/// content rectangle and 2D coordinate maps valid at every scale.
+pub const MIN_RENDER_WIDTH: usize = 320;
+pub const MIN_RENDER_HEIGHT: usize = 240;
+
+/// Derived internal render framebuffer size for a presentation target and
+/// scale percentage. Preserves the presentation target aspect within 1px
+/// rounding while enforcing the minimum dimensions and valid scale bounds.
+pub fn render_size_for_target(
+    target_width: usize,
+    target_height: usize,
+    scale_percent: i32,
+) -> (usize, usize) {
+    let tw = target_width.max(1);
+    let th = target_height.max(1);
+    let requested = scale_percent.clamp(1, 100) as usize;
+    let min_pct_w = (MIN_RENDER_WIDTH * 100 + tw - 1) / tw;
+    let min_pct_h = (MIN_RENDER_HEIGHT * 100 + th - 1) / th;
+    let pct = requested.max(min_pct_w).max(min_pct_h);
+    let w = ((tw * pct + 50) / 100).max(MIN_RENDER_WIDTH);
+    let h = ((th * pct + 50) / 100).max(MIN_RENDER_HEIGHT);
+    (w, h)
+}
+
+/// Derive an internal render framebuffer size for an exact target pixel
+/// height (used by dynamic resolution, whose controller operates in pixels),
+/// preserving the presentation target aspect and minimum dimensions.
+pub fn render_size_for_target_height(
+    target_width: usize,
+    target_height: usize,
+    render_height: usize,
+) -> (usize, usize) {
+    let tw = target_width.max(1);
+    let th = target_height.max(1);
+    let h = render_height.max(MIN_RENDER_HEIGHT);
+    let w = ((tw * h + th / 2) / th).max(MIN_RENDER_WIDTH);
+    (w, h)
 }
 
 pub const NUM_PALETTES: usize = 14;
@@ -506,7 +669,13 @@ impl ShadeRow {
 /// Gamma-baked lighting tables for one Boom custom colormap.
 struct BoomColorTables {
     source_rows: [[u32; 256]; 32],
+    /// Existing Vudu/interpolated 256-row ramp (interpolates through every
+    /// adjacent exact COLORMAP row).
     smooth_rows: Box<[[u32; 256]; 256]>,
+    /// True-Color 256-row ramp (interpolates directly from exact row 0 to
+    /// exact row 31; rows 248..=255 duplicate row 31). Built only for the
+    /// True-Color lighting mode.
+    truecolor_rows: Option<Box<[[u32; 256]; 256]>>,
     invuln_row: [u32; 256],
     fuzz_row: [u32; 256],
     /// Base palette index for each exact colormap row entry (rows 0..=31).
@@ -519,7 +688,7 @@ struct BoomColorTables {
 }
 
 impl BoomColorTables {
-    fn build(pal_u32: &[u32; 256], colormap: &[u8]) -> Self {
+    fn build(pal_u32: &[u32; 256], colormap: &[u8], mode: LightingMode) -> Self {
         let exact_row = |row: usize| -> [u32; 256] {
             let mut out = [0u32; 256];
             let base = row.saturating_mul(256);
@@ -565,9 +734,34 @@ impl BoomColorTables {
             .into_boxed_slice()
             .try_into()
             .expect("smooth lighting table must have 256 rows");
+        let truecolor_rows = if mode == LightingMode::TrueColor {
+            // Nugget True-Color table: rows 0..247 fade directly from exact
+            // colormap row 0 to exact row 31 (`factor = k / (31 * 8)`), and
+            // rows 248..255 duplicate row 31.
+            let mut tc = vec![[0u32; 256]; 256];
+            for (k, out_row) in tc.iter_mut().enumerate() {
+                if k >= 248 {
+                    *out_row = source_rows[31];
+                } else {
+                    let factor = k as f64 / 248.0;
+                    let w = ((factor * 256.0).round() as u32).min(256);
+                    for c in 0..256 {
+                        out_row[c] = lerp_rgb_u32(source_rows[0][c], source_rows[31][c], w);
+                    }
+                }
+            }
+            Some(
+                tc.into_boxed_slice()
+                    .try_into()
+                    .expect("true-color lighting table must have 256 rows"),
+            )
+        } else {
+            None
+        };
         Self {
             source_rows,
             smooth_rows,
+            truecolor_rows,
             invuln_row,
             fuzz_row,
             index_source_rows,
@@ -577,9 +771,18 @@ impl BoomColorTables {
     }
 
     #[inline]
-    fn row(&self, shade: ShadeRow) -> &[u32; 256] {
+    fn row(&self, shade: ShadeRow, mode: LightingMode) -> &[u32; 256] {
         match shade {
-            ShadeRow::Smooth(level) => &self.smooth_rows[level as usize],
+            ShadeRow::Smooth(level) => {
+                if mode == LightingMode::TrueColor {
+                    match &self.truecolor_rows {
+                        Some(rows) => &rows[level as usize],
+                        None => &self.smooth_rows[level as usize],
+                    }
+                } else {
+                    &self.smooth_rows[level as usize]
+                }
+            }
             ShadeRow::Fixed(row) => &self.source_rows[(row as usize).min(31)],
             ShadeRow::Invulnerable => &self.invuln_row,
         }
@@ -654,6 +857,9 @@ pub struct PaletteTables {
     pub source_rows: [[u32; 256]; 32],
     /// RGB-interpolated 256-row lighting LUT (0 = brightest, 255 = darkest).
     pub smooth_rows: Box<[[u32; 256]; 256]>,
+    /// True-Color 256-row ramp (row 0 -> row 31 directly), built only in the
+    /// True-Color lighting mode.
+    truecolor_rows: Option<Box<[[u32; 256]; 256]>>,
     /// Exact gamma-baked `COLORMAP` row 32 (`INVERSECOLORMAP`).
     pub invuln_row: [u32; 256],
     /// Exact gamma-baked `COLORMAP` row 6 (Vanilla fuzz row).
@@ -677,13 +883,13 @@ pub struct PaletteTables {
 }
 
 impl PaletteTables {
-    fn build(pal_u32: &[u32; 256], raw_colormaps: &[Vec<u8>]) -> Self {
+    fn build(pal_u32: &[u32; 256], raw_colormaps: &[Vec<u8>], mode: LightingMode) -> Self {
         let colormap = raw_colormaps.first().map(Vec::as_slice).unwrap_or(&[]);
-        let primary = BoomColorTables::build(pal_u32, colormap);
+        let primary = BoomColorTables::build(pal_u32, colormap, mode);
         let extra: Vec<BoomColorTables> = raw_colormaps
             .iter()
             .skip(1)
-            .map(|raw| BoomColorTables::build(pal_u32, raw))
+            .map(|raw| BoomColorTables::build(pal_u32, raw, mode))
             .collect();
 
         // Lowest index wins when gamma/PLAYPAL produce duplicate RGB values
@@ -709,6 +915,7 @@ impl PaletteTables {
             pal_u32: *pal_u32,
             source_rows: primary.source_rows,
             smooth_rows: primary.smooth_rows,
+            truecolor_rows: primary.truecolor_rows,
             invuln_row: primary.invuln_row,
             fuzz_row: primary.fuzz_row,
             index_source_rows: primary.index_source_rows,
@@ -719,6 +926,16 @@ impl PaletteTables {
             nearest_pal_5bit: OnceLock::new(),
             extra_colormaps: extra,
         }
+    }
+
+    #[inline]
+    fn smooth_row_for_mode(&self, level: u8, mode: LightingMode) -> &[u32; 256] {
+        if mode == LightingMode::TrueColor {
+            if let Some(rows) = &self.truecolor_rows {
+                return &rows[level as usize];
+            }
+        }
+        &self.smooth_rows[level as usize]
     }
 }
 
@@ -738,6 +955,8 @@ impl std::ops::Deref for ColorTables {
 pub struct ColorTables {
     /// Active gamma level these tables were built for.
     pub gamma: usize,
+    /// Active lighting ramp mode (selects the 256-row table for `Smooth`).
+    pub mode: LightingMode,
     /// Gamma-baked `PLAYPAL[0]` used for untinted bars/backdrop corners.
     base_pal_u32: [u32; 256],
     /// Currently selected `PLAYPAL` index (`0` = base palette).
@@ -758,23 +977,43 @@ impl ColorTables {
         Self::build_with_extra_colormaps(pal, colormap, &[], gamma)
     }
 
-    /// Build tables including Boom custom colormaps (`C_START`..`C_END`).
+    /// Build tables including Boom custom colormaps (`C_START`..`C_END`) with
+    /// the legacy Interpolated lighting mode (test/default baseline).
     pub fn build_with_extra_colormaps(
         pal: &Palette,
         colormap: &[u8],
         extra_colormaps: &[Vec<u8>],
         gamma: usize,
     ) -> Self {
+        Self::build_with_extra_colormaps_mode(
+            pal,
+            colormap,
+            extra_colormaps,
+            gamma,
+            LightingMode::Interpolated,
+        )
+    }
+
+    /// Build tables including Boom custom colormaps for the selected lighting
+    /// mode.
+    pub fn build_with_extra_colormaps_mode(
+        pal: &Palette,
+        colormap: &[u8],
+        extra_colormaps: &[Vec<u8>],
+        gamma: usize,
+        mode: LightingMode,
+    ) -> Self {
         let gamma = gamma.min(NUM_GAMMA_LEVELS - 1);
         let base_pal_u32 = pal.palettes[gamma][0];
         let mut raw_colormaps = Vec::with_capacity(1 + extra_colormaps.len());
         raw_colormaps.push(colormap.to_vec());
         raw_colormaps.extend(extra_colormaps.iter().cloned());
-        let active = Box::new(PaletteTables::build(&base_pal_u32, &raw_colormaps));
+        let active = Box::new(PaletteTables::build(&base_pal_u32, &raw_colormaps, mode));
         let palette_cache: Vec<Option<Box<PaletteTables>>> =
             (0..NUM_PALETTES).map(|_| None).collect();
         Self {
             gamma,
+            mode,
             base_pal_u32,
             active_palette: 0,
             active,
@@ -792,11 +1031,17 @@ impl ColorTables {
             return false;
         }
         let extras: Vec<Vec<u8>> = self.raw_colormaps.iter().skip(1).cloned().collect();
-        *self = Self::build_with_extra_colormaps(pal, colormap, &extras, gamma);
+        *self = Self::build_with_extra_colormaps_mode(
+            pal,
+            colormap,
+            &extras,
+            gamma,
+            self.mode,
+        );
         true
     }
 
-    /// Boom gamma sync preserving custom colormap tables.
+    /// Boom gamma sync preserving custom colormap tables and lighting mode.
     pub fn sync_gamma_with_extra_colormaps(
         &mut self,
         pal: &Palette,
@@ -808,7 +1053,35 @@ impl ColorTables {
         if self.gamma == gamma {
             return false;
         }
-        *self = Self::build_with_extra_colormaps(pal, colormap, extra_colormaps, gamma);
+        *self = Self::build_with_extra_colormaps_mode(
+            pal,
+            colormap,
+            extra_colormaps,
+            gamma,
+            self.mode,
+        );
+        true
+    }
+
+    /// Rebuild when the lighting mode changed, preserving gamma and Boom
+    /// custom colormaps. Returns `true` when a rebuild happened.
+    pub fn sync_lighting_mode(
+        &mut self,
+        pal: &Palette,
+        colormap: &[u8],
+        extra_colormaps: &[Vec<u8>],
+        mode: LightingMode,
+    ) -> bool {
+        if self.mode == mode {
+            return false;
+        }
+        *self = Self::build_with_extra_colormaps_mode(
+            pal,
+            colormap,
+            extra_colormaps,
+            self.gamma,
+            mode,
+        );
         true
     }
 
@@ -841,7 +1114,7 @@ impl ColorTables {
         let pal_u32 = pal.palettes[self.gamma][palette_idx];
         let next = match self.palette_cache[palette_idx].take() {
             Some(tables) => tables,
-            None => Box::new(PaletteTables::build(&pal_u32, &self.raw_colormaps)),
+            None => Box::new(PaletteTables::build(&pal_u32, &self.raw_colormaps, self.mode)),
         };
         let previous_idx = self.active_palette;
         let previous = std::mem::replace(&mut self.active, next);
@@ -854,7 +1127,13 @@ impl ColorTables {
     #[inline]
     pub fn raw_colormap_row(&self, cm: usize, shade: ShadeRow) -> Option<&[u8]> {
         let row = match shade {
-            ShadeRow::Smooth(level) => ((level as usize) * 31 + 127) / 255,
+            ShadeRow::Smooth(level) => {
+                if self.mode == LightingMode::TrueColor {
+                    ((level as usize) >> 3).min(31)
+                } else {
+                    ((level as usize) * 31 + 127) / 255
+                }
+            }
             ShadeRow::Fixed(row) => (row as usize).min(31),
             ShadeRow::Invulnerable => 32,
         };
@@ -880,10 +1159,19 @@ impl ColorTables {
     #[inline]
     pub fn row(&self, shade: ShadeRow) -> &[u32; 256] {
         match shade {
-            ShadeRow::Smooth(level) => &self.smooth_rows[level as usize],
+            ShadeRow::Smooth(level) => self.smooth_row_for_mode(level, self.mode),
             ShadeRow::Fixed(row) => &self.source_rows[(row as usize).min(31)],
             ShadeRow::Invulnerable => &self.invuln_row,
         }
+    }
+
+    /// True-Color 256-row table if this instance was built for True-Color.
+    #[cfg(test)]
+    pub fn truecolor_row(&self, level: u8) -> &[u32; 256] {
+        self.truecolor_rows
+            .as_ref()
+            .map(|rows| &rows[level as usize])
+            .unwrap_or(&self.smooth_rows[level as usize])
     }
 
     /// Select a lighting row from Boom colormap index `cm` (`0` = primary).
@@ -893,7 +1181,7 @@ impl ColorTables {
             return self.row(shade);
         }
         match self.extra_colormaps.get(cm - 1) {
-            Some(extra) => extra.row(shade),
+            Some(extra) => extra.row(shade, self.mode),
             None => self.row(shade),
         }
     }
@@ -920,6 +1208,11 @@ impl ColorTables {
     fn primary_index_row(&self, shade: ShadeRow) -> &[u8; 256] {
         match shade {
             ShadeRow::Smooth(level) => {
+                if self.mode == LightingMode::TrueColor {
+                    // Nugget True-Color embedded index: original colormap row
+                    // `k / 8` (rows 248..255 use row 31).
+                    return &self.index_source_rows[((level as usize) >> 3).min(31)];
+                }
                 let rows = self
                     .primary_index_smooth
                     .get_or_init(|| self.build_smooth_index_rows(&self.smooth_rows));
@@ -938,6 +1231,9 @@ impl ColorTables {
     ) -> &'a [u8; 256] {
         match shade {
             ShadeRow::Smooth(level) => {
+                if self.mode == LightingMode::TrueColor {
+                    return &extra.index_source_rows[((level as usize) >> 3).min(31)];
+                }
                 let rows = extra
                     .index_smooth_rows
                     .get_or_init(|| self.build_smooth_index_rows(&extra.smooth_rows));
@@ -1178,6 +1474,8 @@ struct FramebufferMaps {
 pub struct Framebuffer {
     pub width: usize,
     pub height: usize,
+    /// Widescreen ON/OFF policy used when deriving the gameplay/automap stage.
+    pub widescreen: bool,
     pub pixels: Vec<u32>,
     /// Parallel base-palette index for each `pixels` entry, maintained by the
     /// 3D viewport renderer so Boom translucency can index `TRANMAP` directly
@@ -1196,15 +1494,26 @@ impl Framebuffer {
     }
 
     pub fn with_size(width: usize, height: usize) -> Self {
+        Self::with_size_and_widescreen(width, height, true)
+    }
+
+    pub fn with_size_and_widescreen(width: usize, height: usize, widescreen: bool) -> Self {
         Self {
             width,
             height,
+            widescreen,
             pixels: vec![0u32; width * height],
             palette_indices: vec![0u8; width * height],
             profile_2d_enabled: false,
             profile_2d: Framebuffer2dStats::default(),
             maps: FramebufferMaps::default(),
         }
+    }
+
+    /// Update the Widescreen ON/OFF layout policy without reallocating pixels.
+    /// Derived maps are keyed by `FrameLayout` and rebuild on next use.
+    pub fn set_widescreen(&mut self, widescreen: bool) {
+        self.widescreen = widescreen;
     }
 
     fn ensure_flat_content_maps(&mut self, layout: &FrameLayout) {
@@ -1319,10 +1628,10 @@ impl Framebuffer {
         std::mem::take(&mut self.profile_2d)
     }
 
-    /// Layout derived from the target framebuffer dimensions.
+    /// Layout derived from the framebuffer dimensions and Widescreen policy.
     #[inline]
     pub fn layout(&self) -> FrameLayout {
-        FrameLayout::new(self.width, self.height)
+        FrameLayout::with_widescreen(self.width, self.height, self.widescreen)
     }
 
     /// Clear the whole target framebuffer to `pal_u32[color]` (2D colors use
@@ -2189,31 +2498,57 @@ mod tests {
         assert_eq!(fit_16x9_framebuffer(2560, 1440), (2560, 1440));
         assert_eq!(fit_16x9_framebuffer(100, 100), (640, 360));
         assert_eq!(
-            fit_aspect_framebuffer(1366, 768, AspectRatio::SystemNative),
+            fit_aspect_framebuffer(1366, 768, true, 1920, 1080),
             (1366, 768)
         );
         assert_eq!(
-            fit_aspect_framebuffer(0, 0, AspectRatio::SystemNative),
+            fit_aspect_framebuffer(1366, 768, false, 1920, 1080),
+            (1024, 768)
+        );
+        // 5:4 / 4:3 displays never widen with Widescreen ON; 5:4 letterboxes
+        // the 4:3 frame inside the available area.
+        assert_eq!(
+            fit_aspect_framebuffer(1280, 1024, true, 1280, 1024),
+            (1280, 960)
+        );
+        assert_eq!(
+            fit_aspect_framebuffer(0, 0, true, 1920, 1080),
             (MIN_4X3_WIDTH, MIN_4X3_HEIGHT)
         );
 
-        assert!(resolution_matches_aspect(1440, 1080, AspectRatio::Ratio4x3));
-        assert!(!resolution_matches_aspect(1920, 1080, AspectRatio::Ratio4x3));
-        assert!(resolution_matches_aspect(1920, 1080, AspectRatio::Ratio16x9));
-        assert!(!resolution_matches_aspect(1440, 1080, AspectRatio::Ratio16x9));
+        assert!(resolution_matches_aspect(1440, 1080, false, 1920, 1080));
+        assert!(!resolution_matches_aspect(1920, 1080, false, 1920, 1080));
+        assert!(resolution_matches_aspect(1920, 1080, true, 1920, 1080));
+        assert!(!resolution_matches_aspect(1440, 1080, true, 1920, 1080));
+        assert!(resolution_matches_aspect(1440, 1080, true, 1280, 1024));
+        assert!(resolution_matches_aspect(1280, 960, true, 1280, 1024));
 
-        let choices_4x3 = resolution_choices(AspectRatio::Ratio4x3, 1920, 1080);
+        let choices_4x3 = resolution_choices(false, 1920, 1080, 1920, 1080);
         assert!(choices_4x3.contains(&(1280, 960)));
         assert!(choices_4x3.contains(&(1440, 1080)));
         assert!(choices_4x3.iter().all(|&(w, h)| w <= 1440 && h <= 1080));
-        assert!(choices_4x3.iter().all(|&(w, h)| resolution_matches_aspect(w, h, AspectRatio::Ratio4x3)));
+        assert!(choices_4x3
+            .iter()
+            .all(|&(w, h)| resolution_matches_aspect(w, h, false, 1920, 1080)));
 
-        let choices_16x9 = resolution_choices(AspectRatio::Ratio16x9, 1920, 1080);
+        let choices_16x9 = resolution_choices(true, 1920, 1080, 1920, 1080);
         assert!(!choices_16x9.contains(&(320, 180)));
         assert!(choices_16x9.contains(&(640, 360)));
         assert!(choices_16x9.contains(&(1280, 720)));
         assert!(choices_16x9.contains(&(1920, 1080)));
-        assert!(choices_16x9.iter().all(|&(w, h)| resolution_matches_aspect(w, h, AspectRatio::Ratio16x9)));
+        assert!(choices_16x9
+            .iter()
+            .all(|&(w, h)| resolution_matches_aspect(w, h, true, 1920, 1080)));
+
+        // 5:4 display with Widescreen ON exposes only 4:3-safe choices; 5:4
+        // itself is never stretched.
+        let choices_5x4 = resolution_choices(true, 1280, 1024, 1280, 1024);
+        assert!(choices_5x4.contains(&(1280, 960)));
+        assert!(!choices_5x4.contains(&(1280, 1024)));
+        assert!(choices_5x4
+            .iter()
+            .all(|&(w, h)| w * 3 == h * 4 && w <= 1280 && h <= 1024));
+
         // Minimum 16:9 presentation target contains a sane centered 4:3
         // content rectangle (480x360 at x=80).
         let min_16x9 = FrameLayout::new(640, 360);
@@ -2227,106 +2562,142 @@ mod tests {
             (80, 0, 480, 360)
         );
 
-        assert!(resolution_choices(AspectRatio::SystemNative, 1920, 1080).is_empty());
+        assert!(resolution_choices(false, 0, 0, 1920, 1080).len() == 1);
     }
 
     #[test]
     fn resolve_window_size_honors_aspect_resolution_and_fallback() {
-        // Auto picks the largest fit for the aspect ratio.
+        // Auto picks the largest fit for the Widescreen toggle and detected
+        // display aspect.
         assert_eq!(
-            resolve_window_size(AspectRatio::Ratio4x3, 0, 0, 1920, 1080),
+            resolve_window_size(false, 0, 0, 1920, 1080, 1920, 1080),
             (1440, 1080)
         );
         assert_eq!(
-            resolve_window_size(AspectRatio::Ratio16x9, 0, 0, 1920, 1080),
+            resolve_window_size(true, 0, 0, 1920, 1080, 1920, 1080),
             (1920, 1080)
+        );
+        assert_eq!(
+            resolve_window_size(true, 0, 0, 1280, 1024, 1280, 1024),
+            (1280, 960)
         );
         // Explicit valid resolution is honored.
         assert_eq!(
-            resolve_window_size(AspectRatio::Ratio16x9, 1280, 720, 1920, 1080),
+            resolve_window_size(true, 1280, 720, 1920, 1080, 1920, 1080),
             (1280, 720)
         );
         assert_eq!(
-            resolve_window_size(AspectRatio::Ratio4x3, 1024, 768, 1920, 1080),
+            resolve_window_size(false, 1024, 768, 1920, 1080, 1920, 1080),
             (1024, 768)
         );
         // Wrong aspect or too-large resolution falls back to Auto.
         assert_eq!(
-            resolve_window_size(AspectRatio::Ratio4x3, 1280, 720, 1920, 1080),
+            resolve_window_size(false, 1280, 720, 1920, 1080, 1920, 1080),
             (1440, 1080)
         );
         assert_eq!(
-            resolve_window_size(AspectRatio::Ratio4x3, 1920, 1440, 1920, 1080),
+            resolve_window_size(false, 1920, 1440, 1920, 1080, 1920, 1080),
             (1440, 1080)
         );
-        // System Native ignores resolution and uses the available client area.
+        // 16:9 resolution is rejected on a 5:4 display even with Widescreen ON.
         assert_eq!(
-            resolve_window_size(AspectRatio::SystemNative, 640, 480, 1366, 768),
-            (1366, 768)
+            resolve_window_size(true, 1280, 720, 1280, 1024, 1280, 1024),
+            (1280, 960)
+        );
+        // 16:9 windowed fit is preserved on a 16:9 display whose usable
+        // client area is slightly shorter than full height.
+        assert_eq!(
+            resolve_window_size(true, 0, 0, 1366, 728, 1920, 1080),
+            (1294, 728)
         );
     }
 
     #[test]
     fn window_size_is_full_presentation_target_with_centered_4x3_content() {
-        // 16:9, System Native, and explicit windowed resolutions all size the
+        // 16:9, Widescreen OFF, and explicit windowed resolutions all size the
         // full presentation target/framebuffer; only the 4:3 content rect is
         // centered inside it (never a separate whole-game 4:3 allocation).
         let cases = [
-            // aspect, res_w, res_h, avail_w, avail_h, target, content rect
+            // widescreen, res_w, res_h, avail_w, avail_h, disp_w, disp_h,
+            // target, content rect
             (
-                AspectRatio::Ratio4x3,
+                false,
                 0,
                 0,
+                1920,
+                1080,
                 1920,
                 1080,
                 (1440, 1080),
                 (0, 0, 1440, 1080),
             ),
             (
-                AspectRatio::Ratio16x9,
+                true,
                 0,
                 0,
+                1920,
+                1080,
                 1920,
                 1080,
                 (1920, 1080),
                 (240, 0, 1440, 1080),
             ),
             (
-                AspectRatio::SystemNative,
+                true,
                 0,
                 0,
                 1366,
                 768,
+                1920,
+                1080,
                 (1366, 768),
                 (171, 0, 1024, 768),
             ),
             (
-                AspectRatio::Ratio16x9,
+                true,
                 1280,
                 720,
+                1920,
+                1080,
                 1920,
                 1080,
                 (1280, 720),
                 (160, 0, 960, 720),
             ),
             (
-                AspectRatio::SystemNative,
-                640,
-                480,
+                true,
+                0,
+                0,
                 1280,
                 1024,
-                (1280, 1024),
-                (0, 32, 1280, 960),
+                1280,
+                1024,
+                (1280, 960),
+                (0, 0, 1280, 960),
+            ),
+            (
+                true,
+                0,
+                0,
+                1920,
+                1200,
+                1920,
+                1200,
+                (1920, 1200),
+                (160, 0, 1600, 1200),
             ),
         ];
-        for (aspect, rw, rh, aw, ah, expected_target, expected_content) in cases {
-            let target = resolve_window_size(aspect, rw, rh, aw, ah);
-            assert_eq!(target, expected_target, "{aspect:?} in {aw}x{ah}");
-            let layout = FrameLayout::new(target.0, target.1);
+        for (widescreen, rw, rh, aw, ah, dw, dh, expected_target, expected_content) in cases {
+            let target = resolve_window_size(widescreen, rw, rh, aw, ah, dw, dh);
+            assert_eq!(
+                target, expected_target,
+                "wide={widescreen} in {aw}x{ah} display {dw}x{dh}"
+            );
+            let layout = FrameLayout::with_widescreen(target.0, target.1, widescreen);
             assert_eq!(
                 (layout.target_width, layout.target_height),
                 target,
-                "{aspect:?} framebuffer must be 1:1 with target"
+                "wide={widescreen} framebuffer must be 1:1 with target"
             );
             assert_eq!(
                 (
@@ -2336,7 +2707,7 @@ mod tests {
                     layout.content.height
                 ),
                 expected_content,
-                "{aspect:?} content rect in {aw}x{ah}"
+                "wide={widescreen} content rect in {aw}x{ah}"
             );
         }
     }
@@ -3188,11 +3559,13 @@ mod tests {
         let layout_a = FrameLayout {
             target_width: w,
             target_height: h,
+            widescreen: false,
             content: ContentRect { x: 0, y: 0, width: 300, height: 225 },
         };
         let layout_b = FrameLayout {
             target_width: w,
             target_height: h,
+            widescreen: false,
             content: ContentRect { x: 21, y: 13, width: 280, height: 210 },
         };
         let mut fb = Framebuffer::new(w, h);
@@ -3202,7 +3575,7 @@ mod tests {
             fb.fill_flat_64_virtual_grid(&pal, &flat, &layout, rect);
             let mut check = fb.pixels.clone();
             for y in rect.y..rect.bottom().min(h) {
-                for x in 0..w {
+                for x in rect.x.min(w)..rect.right().min(w) {
                     let vy = (((y as i64 - layout.content.y as i64) * VIRTUAL_HEIGHT as i64)
                         .div_euclid(layout.content.height as i64))
                     .rem_euclid(64) as usize;

@@ -5,7 +5,7 @@
 #[cfg(not(target_os = "windows"))]
 use crate::{
     Key, KeyState, MonitorBounds, MouseButton, PlatformError, PresentFit, PresentProfile,
-    WindowConfig, WindowMode,
+    ScalingFilter, WindowConfig, WindowMode,
 };
 
 #[cfg(not(target_os = "windows"))]
@@ -83,6 +83,11 @@ impl Win32Window {
     pub fn set_window_mode(&mut self, _mode: WindowMode) -> Result<(), PlatformError> {
         Ok(())
     }
+    pub fn set_vsync(&mut self, _enabled: bool) {}
+    pub fn set_pixel_scaling(&mut self, _filter: ScalingFilter) {}
+    pub fn current_display_refresh_hz(&self) -> Option<u32> {
+        None
+    }
     pub fn present_argb(&mut self, _pixels: &[u32], _width: usize, _height: usize) {}
     pub fn set_present_profiling(&mut self, _enabled: bool) {}
     pub fn take_present_profile(&mut self) -> PresentProfile {
@@ -104,7 +109,7 @@ mod imp {
     use crate::backend::{
         gpu_present_preference, GpuPresentPreference, GpuPresentResult,
     };
-    use crate::present::{compose_present_argb, BLACK_PIXEL};
+    use crate::present::{compose_present_argb_filtered, BLACK_PIXEL, ScalingFilter};
     use crate::scaler::Scaler;
     use crate::{
         DisplayRect, Key, KeyState, MonitorBounds, MouseButton, PlatformError, PresentFit,
@@ -397,8 +402,11 @@ mod imp {
         fn SetProcessDPIAware() -> i32;
     }
 
+    const VREFRESH: i32 = 116;
+
     #[link(name = "gdi32")]
     extern "system" {
+        fn GetDeviceCaps(hdc: Hdc, index: i32) -> i32;
         fn StretchDIBits(
             hdc: Hdc,
             x_dest: i32,
@@ -734,10 +742,43 @@ mod imp {
     }
 
     impl Win32GpuPresenter {
-        fn present(&mut self, pixels: &[u32], width: usize, height: usize) -> GpuPresentResult {
+        #[allow(clippy::too_many_arguments)]
+        fn present(
+            &mut self,
+            pixels: &[u32],
+            src_width: usize,
+            src_height: usize,
+            target_width: usize,
+            target_height: usize,
+            fit: PresentFit,
+            filter: ScalingFilter,
+        ) -> GpuPresentResult {
             match self {
-                Self::D3d11(presenter) => presenter.present(pixels, width, height),
-                Self::Vulkan(presenter) => presenter.present(pixels, width, height),
+                Self::D3d11(presenter) => presenter.present(
+                    pixels,
+                    src_width,
+                    src_height,
+                    target_width,
+                    target_height,
+                    fit,
+                    filter,
+                ),
+                Self::Vulkan(presenter) => presenter.present(
+                    pixels,
+                    src_width,
+                    src_height,
+                    target_width,
+                    target_height,
+                    fit,
+                    filter,
+                ),
+            }
+        }
+
+        fn set_vsync(&mut self, enabled: bool) {
+            match self {
+                Self::D3d11(presenter) => presenter.set_vsync(enabled),
+                Self::Vulkan(presenter) => presenter.set_vsync(enabled),
             }
         }
     }
@@ -751,8 +792,10 @@ mod imp {
         out_width: usize,
         out_height: usize,
         bmi: BitmapInfo,
-        last_present_layout: Option<(usize, usize, usize, usize, PresentFit)>,
+        last_present_layout: Option<(usize, usize, usize, usize, PresentFit, ScalingFilter)>,
         present_fit: PresentFit,
+        scaling_filter: ScalingFilter,
+        vsync: bool,
         present_profiling: bool,
         present_profile: PresentProfile,
         gpu: Option<Win32GpuPresenter>,
@@ -1030,6 +1073,8 @@ mod imp {
                     bmi,
                     last_present_layout: None,
                     present_fit,
+                    scaling_filter: ScalingFilter::Nearest,
+                    vsync: false,
                     present_profiling: false,
                     present_profile: PresentProfile::default(),
                     gpu: None,
@@ -1075,18 +1120,25 @@ mod imp {
                     }
                 }
                 GpuPresentPreference::Auto => {
-                    if let Some(presenter) = D3d11Presenter::new(self.hwnd, width, height) {
-                        self.gpu = Some(Win32GpuPresenter::D3d11(presenter));
-                        return;
-                    }
+                    // Vulkan is the default: its GPU scale/blit path measured
+                    // ~16x faster than D3D11's shader pass on Windows (~0.2 ms
+                    // vs ~3.3 ms at 1765x993 with a 50% internal buffer), with
+                    // comparable 1:1 identity cost. D3D11 remains as fallback.
                     if let Some(presenter) = VulkanPresenter::new_win32(self.hwnd, width, height) {
                         self.gpu = Some(Win32GpuPresenter::Vulkan(presenter));
                         return;
                     }
+                    if let Some(presenter) = D3d11Presenter::new(self.hwnd, width, height) {
+                        self.gpu = Some(Win32GpuPresenter::D3d11(presenter));
+                        return;
+                    }
                     eprintln!(
-                        "vudu_platform: hardware present unavailable (D3D11/Vulkan); using software present"
+                        "vudu_platform: hardware present unavailable (Vulkan/D3D11); using software present"
                     );
                 }
+            }
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.set_vsync(self.vsync);
             }
         }
 
@@ -1502,6 +1554,30 @@ mod imp {
             self.last_present_layout = None;
         }
 
+        pub fn set_vsync(&mut self, enabled: bool) {
+            self.vsync = enabled;
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.set_vsync(enabled);
+            }
+        }
+
+        pub fn set_pixel_scaling(&mut self, filter: ScalingFilter) {
+            if self.scaling_filter != filter {
+                self.scaling_filter = filter;
+                self.last_present_layout = None;
+            }
+        }
+
+        pub fn current_display_refresh_hz(&self) -> Option<u32> {
+            // SAFETY: `self.hdc` is a valid window DC for the lifetime of the window.
+            let hz = unsafe { GetDeviceCaps(self.hdc, VREFRESH) };
+            if hz > 0 {
+                Some(hz as u32)
+            } else {
+                None
+            }
+        }
+
         pub fn set_present_profiling(&mut self, enabled: bool) {
             self.present_profiling = enabled;
             if !enabled {
@@ -1530,36 +1606,54 @@ mod imp {
             }
             let out_width = self.out_width;
             let out_height = self.out_height;
-            // Full-target identity presentation (the common uncapped path: the
-            // renderer framebuffer is 1:1 with the client target): hand the
-            // source pixels straight to the GPU presenter (or GDI fallback) and
-            // skip the scaled_buf copy.
-            if width == out_width && height == out_height {
-                let mut gpu_result = None;
-                if let Some(gpu) = self.gpu.as_mut() {
-                    gpu_result = Some(gpu.present(pixels, out_width, out_height));
-                }
-                match gpu_result {
-                    Some(GpuPresentResult::Presented) => {
-                        if let Some(start) = profile_start {
-                            let elapsed = profile_elapsed_ns(start);
-                            self.present_profile = PresentProfile {
-                                total_ns: elapsed,
-                                compose_ns: 0,
-                                blit_ns: elapsed,
-                                path: PresentPath::Identity,
-                            };
-                        }
-                        return;
+            let identity = width == out_width && height == out_height;
+
+            // Preferred path: hand the raw render framebuffer to the GPU
+            // presenter. It uploads only the source texture, then scales/blits
+            // into the centered destination rectangle (clearing black bars)
+            // with the selected filter, avoiding the CPU compose copy and the
+            // full-target GPU upload.
+            let mut gpu_result = None;
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu_result = Some(gpu.present(
+                    pixels,
+                    width,
+                    height,
+                    out_width,
+                    out_height,
+                    self.present_fit,
+                    self.scaling_filter,
+                ));
+            }
+            match gpu_result {
+                Some(GpuPresentResult::Presented) => {
+                    if let Some(start) = profile_start {
+                        let elapsed = profile_elapsed_ns(start);
+                        self.present_profile = PresentProfile {
+                            total_ns: elapsed,
+                            compose_ns: 0,
+                            blit_ns: elapsed,
+                            path: if identity {
+                                PresentPath::Identity
+                            } else {
+                                PresentPath::GpuScale
+                            },
+                        };
                     }
-                    Some(GpuPresentResult::Failed) => {
-                        self.gpu = None;
-                        eprintln!(
-                            "vudu_platform: GPU present failed; falling back to software present"
-                        );
-                    }
-                    Some(GpuPresentResult::Fallback) | None => {}
+                    return;
                 }
+                Some(GpuPresentResult::Failed) => {
+                    self.gpu = None;
+                    eprintln!(
+                        "vudu_platform: GPU present failed; falling back to software present"
+                    );
+                }
+                Some(GpuPresentResult::Fallback) | None => {}
+            }
+
+            // Software/GDI fallback: 1:1 frames go straight to StretchDIBits;
+            // scaled frames are composed into `scaled_buf` first.
+            if identity {
                 let blit_start = self.present_profiling.then(Instant::now);
                 unsafe {
                     StretchDIBits(
@@ -1598,12 +1692,14 @@ mod imp {
                 out_width,
                 out_height,
                 self.present_fit,
+                self.scaling_filter,
             );
             if self.last_present_layout != Some(layout) {
                 self.scaled_buf.fill(BLACK_PIXEL);
                 self.last_present_layout = Some(layout);
             }
-            let legacy_fast_path = self.present_fit == PresentFit::Fill
+            let legacy_fast_path = self.scaling_filter == ScalingFilter::Nearest
+                && self.present_fit == PresentFit::Fill
                 && width == self.scaler.src_width()
                 && height == self.scaler.src_height()
                 && out_width == self.scaler.out_width()
@@ -1612,7 +1708,7 @@ mod imp {
                 if !self.scaler.scale_argb(pixels, &mut self.scaled_buf) {
                     return;
                 }
-            } else if !compose_present_argb(
+            } else if !compose_present_argb_filtered(
                 pixels,
                 width,
                 height,
@@ -1620,39 +1716,11 @@ mod imp {
                 out_width,
                 out_height,
                 self.present_fit,
+                self.scaling_filter,
             ) {
                 return;
             }
             let compose_ns = compose_start.map(profile_elapsed_ns).unwrap_or(0);
-            let mut gpu_result = None;
-            if let Some(gpu) = self.gpu.as_mut() {
-                gpu_result = Some(gpu.present(&self.scaled_buf, out_width, out_height));
-            }
-            match gpu_result {
-                Some(GpuPresentResult::Presented) => {
-                    if let Some(start) = profile_start {
-                        let now = Instant::now();
-                        let elapsed = now
-                            .saturating_duration_since(compose_start.unwrap_or(start))
-                            .as_nanos()
-                            .min(u64::MAX as u128) as u64;
-                        self.present_profile = PresentProfile {
-                            total_ns: profile_elapsed_ns(start),
-                            compose_ns,
-                            blit_ns: elapsed.saturating_sub(compose_ns),
-                            path: PresentPath::Compose,
-                        };
-                    }
-                    return;
-                }
-                Some(GpuPresentResult::Failed) => {
-                    self.gpu = None;
-                    eprintln!(
-                        "vudu_platform: GPU present failed; falling back to software present"
-                    );
-                }
-                Some(GpuPresentResult::Fallback) | None => {}
-            }
             let blit_start = self.present_profiling.then(Instant::now);
             unsafe {
                 StretchDIBits(
