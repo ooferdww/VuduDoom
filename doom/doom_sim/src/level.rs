@@ -131,7 +131,26 @@ pub struct SideDef {
 /// author sector flats as `f_sky1` still mean the sky flat.
 #[inline]
 pub fn is_sky_flat(name: &[u8; 8]) -> bool {
-    normalize_name8(name) == *b"F_SKY1\0\0"
+    // Exact equivalent of `normalize_name8(name) == b"F_SKY1\0\0"` without
+    // building the temporary array; this is called twice per visible seg.
+    const SKY: [u8; 8] = *b"F_SKY1\0\0";
+    if *name == SKY {
+        return true;
+    }
+    let mut i = 0;
+    while i < 8 {
+        let b = name[i];
+        if b == 0 {
+            // Normalization truncates at the first NUL and zero-pads; SKY has
+            // no NUL before index 6, so only matches from index 6 onward.
+            return i >= 6;
+        }
+        if b.to_ascii_uppercase() != SKY[i] {
+            return false;
+        }
+        i += 1;
+    }
+    false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

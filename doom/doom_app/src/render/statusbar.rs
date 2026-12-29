@@ -321,6 +321,22 @@ impl StatusBar {
     /// STBAR/widgets are then drawn centered over it via the normal content
     /// mapping. At 4:3 targets there are no wings, so this matches Vanilla.
     pub fn draw(&self, fb: &mut Framebuffer, pal_u32: &[u32; 256], body: &PlayerBody) {
+        let _ = self.draw_region(fb, pal_u32, body, false);
+    }
+
+    /// Draw the statusbar band with a caller-tracked resident flag. When the
+    /// cached composited band matches the current key and `band_intact` is
+    /// true, the framebuffer still holds the exact band (including any caller
+    /// wing overlay), so the whole copy is skipped. Returns `true` when the
+    /// band was rewritten/copied (caller overlays on the wings must then be
+    /// redrawn), or `false` when the intact band was left untouched.
+    pub fn draw_region(
+        &self,
+        fb: &mut Framebuffer,
+        pal_u32: &[u32; 256],
+        body: &PlayerBody,
+        band_intact: bool,
+    ) -> bool {
         let layout = fb.layout();
         let sb_top = layout.statusbar_top().min(fb.height);
         let sb_bottom = layout.statusbar_bottom().min(fb.height);
@@ -369,13 +385,16 @@ impl StatusBar {
                     && cached.palette == *pal_u32
                     && cached.key == key
                 {
+                    if band_intact {
+                        return false;
+                    }
                     for y in 0..band_height {
                         let dst = (sb_top + y) * fb.width;
                         let src = y * fb.width;
                         fb.pixels[dst..dst + fb.width]
                             .copy_from_slice(&cached.pixels[src..src + fb.width]);
                     }
-                    return;
+                    return true;
                 }
             }
         }
@@ -527,6 +546,7 @@ impl StatusBar {
                 });
             }
         }
+        true
     }
 
     fn draw_num(
@@ -727,6 +747,43 @@ mod tests {
                 assert_eq!(fb.pixels[(fb_h - 1) * fb_w], sentinel);
             }
         }
+    }
+
+    #[test]
+    fn statusbar_region_skip_preserves_intact_band_and_redraws_when_dirty() {
+        use crate::render::FrameLayout;
+
+        let pal = test_pal_u32();
+        let sbar = test_statusbar(Some(test_flat()));
+        let body = test_body();
+        let (fb_w, fb_h) = (1280usize, 720usize);
+        let layout = FrameLayout::new(fb_w, fb_h);
+        let top = layout.statusbar_top();
+        let mut fb = Framebuffer::new(fb_w, fb_h);
+        fb.clear_u32(0x00CAFEB0);
+        // First draw populates the band/cache.
+        assert!(sbar.draw_region(&mut fb, &pal, &body, false));
+        let expected = fb.pixels.clone();
+        let sample_x = fb_w / 2;
+        let sample_y = top + 2;
+        let sample_idx = sample_y * fb_w + sample_x;
+        let scribble = expected[sample_idx] ^ 0x0000_0001;
+        fb.pixels[sample_idx] = scribble;
+
+        // Intact band + matching key: skip the copy entirely.
+        assert!(!sbar.draw_region(&mut fb, &pal, &body, true));
+        assert_eq!(fb.pixels[sample_idx], scribble);
+
+        // Dirty band: copy the cached band back and report a rewrite so any
+        // caller wing overlay is redrawn.
+        assert!(sbar.draw_region(&mut fb, &pal, &body, false));
+        assert_eq!(fb.pixels, expected);
+
+        // Changed player key also forces a rewrite even when the band was
+        // flagged intact.
+        let mut changed = test_body();
+        changed.health = 50;
+        assert!(sbar.draw_region(&mut fb, &pal, &changed, true));
     }
 
     #[test]

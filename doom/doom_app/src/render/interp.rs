@@ -83,21 +83,10 @@ struct PspriteKey {
     state: StateNum,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct SectorSnap {
-    floor: f64,
-    ceiling: f64,
-    floor_xoffs: f64,
-    floor_yoffs: f64,
-    ceiling_xoffs: f64,
-    ceiling_yoffs: f64,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct SideSnap {
-    texture_offset: f64,
-    row_offset: f64,
-}
+// Snapshot sectors/sides share the presentation frame layout so unchanged
+// entries can be copied as contiguous slices.
+type SectorSnap = SectorFrame;
+type SideSnap = SideFrame;
 
 #[derive(Debug, Clone, PartialEq)]
 struct RenderSnapshot {
@@ -349,11 +338,149 @@ fn capture_into(snap: &mut RenderSnapshot, body: &PlayerBody, level: &Level, epo
     }
 }
 
+/// Per-collection dirty tracking for interpolation output.
+///
+/// Invariants:
+/// - `at_curr[i]` is true iff `RenderFrameState` holds the current snapshot's
+///   converted value for index `i`.
+/// - `unsettled` uniquely lists indices with `at_curr == false` (including
+///   every `dirty` index).
+/// - `dirty` lists indices where the adjacent tic pair actually needs
+///   interpolation/snap math (changed active values); all other indices are
+///   settled directly from `curr` at most once per tic pair.
+#[derive(Default)]
+struct FrameSync {
+    at_curr: Vec<bool>,
+    dirty_flag: Vec<bool>,
+    unsettled: Vec<usize>,
+    dirty: Vec<usize>,
+}
+
+impl FrameSync {
+    fn reset_all(&mut self, len: usize) {
+        self.at_curr.clear();
+        self.at_curr.resize(len, false);
+        self.dirty_flag.clear();
+        self.dirty_flag.resize(len, false);
+        self.dirty.clear();
+        self.unsettled.clear();
+        self.unsettled.extend(0..len);
+    }
+
+    fn clear_dirty(&mut self) {
+        for &i in &self.dirty {
+            self.dirty_flag[i] = false;
+        }
+        self.dirty.clear();
+    }
+
+    fn begin_capture(&mut self, new_len: usize) {
+        self.clear_dirty();
+        let old_len = self.at_curr.len();
+        if old_len < new_len {
+            self.at_curr.resize(new_len, false);
+            self.dirty_flag.resize(new_len, false);
+            self.unsettled.extend(old_len..new_len);
+        } else if new_len < old_len {
+            self.at_curr.truncate(new_len);
+            self.dirty_flag.truncate(new_len);
+            self.unsettled.retain(|&i| i < new_len);
+        }
+    }
+
+    #[inline]
+    fn mark_dirty(&mut self, i: usize) {
+        self.dirty.push(i);
+        self.dirty_flag[i] = true;
+        if self.at_curr[i] {
+            self.at_curr[i] = false;
+            self.unsettled.push(i);
+        }
+    }
+
+    #[inline]
+    fn mark_frame_unsettled(&mut self, i: usize) {
+        if self.at_curr[i] {
+            self.at_curr[i] = false;
+            self.unsettled.push(i);
+        }
+    }
+
+    /// Settle every non-dirty unsettled index directly from the current
+    /// snapshot, leaving dirty indices for the interpolation loop.
+    #[inline]
+    fn settle_non_dirty<F: FnMut(usize)>(&mut self, mut copy: F) {
+        let mut k = 0usize;
+        while k < self.unsettled.len() {
+            let i = self.unsettled[k];
+            if self.dirty_flag[i] {
+                k += 1;
+                continue;
+            }
+            copy(i);
+            self.at_curr[i] = true;
+            self.unsettled.swap_remove(k);
+        }
+    }
+
+    /// Settle every unsettled index from the current snapshot (snap-to-curr).
+    #[inline]
+    fn settle_all<F: FnMut(usize)>(&mut self, mut copy: F) {
+        for k in 0..self.unsettled.len() {
+            let i = self.unsettled[k];
+            copy(i);
+            self.at_curr[i] = true;
+        }
+        self.unsettled.clear();
+    }
+}
+
+#[inline]
+fn current_thing_frame(c: ThingSnap) -> ThingFrame {
+    if !c.active {
+        ThingFrame::default()
+    } else {
+        ThingFrame {
+            active: true,
+            x: c.x,
+            y: c.y,
+            z: c.z,
+            angle: c.angle,
+            angle_rad: bam_to_rad(c.angle),
+        }
+    }
+}
+
+#[inline]
+fn interpolate_sector(p: SectorFrame, c: SectorFrame, frac: f64) -> SectorFrame {
+    let floor = if (c.floor - p.floor).abs() > SECTOR_HEIGHT_SNAP {
+        c.floor
+    } else {
+        lerp(p.floor, c.floor, frac)
+    };
+    let ceiling = if (c.ceiling - p.ceiling).abs() > SECTOR_HEIGHT_SNAP {
+        c.ceiling
+    } else {
+        lerp(p.ceiling, c.ceiling, frac)
+    };
+    SectorFrame {
+        floor,
+        ceiling,
+        floor_xoffs: lerp(p.floor_xoffs, c.floor_xoffs, frac),
+        floor_yoffs: lerp(p.floor_yoffs, c.floor_yoffs, frac),
+        ceiling_xoffs: lerp(p.ceiling_xoffs, c.ceiling_xoffs, frac),
+        ceiling_yoffs: lerp(p.ceiling_yoffs, c.ceiling_yoffs, frac),
+    }
+}
+
 /// Renderer-owned snapshot pair and output frame buffer.
 pub struct RenderInterp {
     prev: RenderSnapshot,
     curr: RenderSnapshot,
     frame: RenderFrameState,
+    sector_sync: FrameSync,
+    side_sync: FrameSync,
+    thing_sync: FrameSync,
     have_prev: bool,
     level_epoch: u64,
 }
@@ -370,6 +497,9 @@ impl RenderInterp {
             prev: RenderSnapshot::default(),
             curr: RenderSnapshot::default(),
             frame: RenderFrameState::default(),
+            sector_sync: FrameSync::default(),
+            side_sync: FrameSync::default(),
+            thing_sync: FrameSync::default(),
             have_prev: false,
             level_epoch: 0,
         }
@@ -393,12 +523,18 @@ impl RenderInterp {
         capture_into(&mut self.curr, body, level, self.level_epoch);
         self.prev.clone_from(&self.curr);
         self.have_prev = false;
+        self.sector_sync.reset_all(self.curr.sectors.len());
+        self.side_sync.reset_all(self.curr.sides.len());
+        self.thing_sync.reset_all(self.curr.things.len());
     }
 
     /// Move the last post-tic snapshot into `prev` before executing a tic.
     pub fn before_tic(&mut self) {
         self.prev.clone_from(&self.curr);
         self.have_prev = false;
+        self.sector_sync.clear_dirty();
+        self.side_sync.clear_dirty();
+        self.thing_sync.clear_dirty();
     }
 
     /// Capture the post-tic state into `curr`; the adjacent pair is now valid
@@ -406,6 +542,35 @@ impl RenderInterp {
     pub fn after_tic(&mut self, body: &PlayerBody, level: &Level) {
         capture_into(&mut self.curr, body, level, self.level_epoch);
         self.have_prev = true;
+        self.sector_sync.begin_capture(self.curr.sectors.len());
+        for i in 0..self.curr.sectors.len() {
+            let c = self.curr.sectors[i];
+            if let Some(p) = self.prev.sectors.get(i).copied() {
+                if p != c {
+                    self.sector_sync.mark_dirty(i);
+                }
+            }
+        }
+        self.side_sync.begin_capture(self.curr.sides.len());
+        for i in 0..self.curr.sides.len() {
+            let c = self.curr.sides[i];
+            if let Some(p) = self.prev.sides.get(i).copied() {
+                if p != c {
+                    self.side_sync.mark_dirty(i);
+                }
+            }
+        }
+        self.thing_sync.begin_capture(self.curr.things.len());
+        for i in 0..self.curr.things.len() {
+            let c = self.curr.things[i];
+            // Any changed entry (including deactivation) must refresh the
+            // frame; the dirty sample loop then applies active/teleport snaps.
+            if let Some(p) = self.prev.things.get(i).copied() {
+                if p != c {
+                    self.thing_sync.mark_dirty(i);
+                }
+            }
+        }
     }
 
     /// Produce the presentation frame at `frac` in `[0,1]` (clamped). Returns
@@ -433,15 +598,37 @@ impl RenderInterp {
         } else {
             1.0
         };
-        let use_curr = !self.have_prev
+        let RenderInterp {
+            prev,
+            curr,
+            frame,
+            sector_sync,
+            side_sync,
+            thing_sync,
+            have_prev,
+            ..
+        } = self;
+        let prev: &RenderSnapshot = prev;
+        let curr: &RenderSnapshot = curr;
+        let use_curr = !*have_prev
             || frac >= 1.0
-            || self.prev.level_epoch != self.curr.level_epoch;
+            || prev.level_epoch != curr.level_epoch;
         if use_curr {
-            copy_snapshot_to_frame(&self.curr, &mut self.frame, frac);
+            copy_snapshot_scalars(curr, frame);
+            frame.sectors.resize(curr.sectors.len(), SectorFrame::default());
+            sector_sync.settle_all(|i| {
+                frame.sectors[i] = curr.sectors[i];
+            });
+            frame.sides.resize(curr.sides.len(), SideFrame::default());
+            side_sync.settle_all(|i| {
+                frame.sides[i] = curr.sides[i];
+            });
+            frame.things.resize(curr.things.len(), ThingFrame::default());
+            thing_sync.settle_all(|i| {
+                frame.things[i] = current_thing_frame(curr.things[i]);
+            });
+            copy_snapshot_fogs(curr, frame);
         } else {
-            let prev = &self.prev;
-            let curr = &self.curr;
-            let frame = &mut self.frame;
             frame.level_epoch = curr.level_epoch;
             // Level time scroll snaps backward (level reset) and otherwise
             // advances fractionally between the adjacent tics.
@@ -489,51 +676,34 @@ impl RenderInterp {
             }
 
             frame.sectors.resize(curr.sectors.len(), SectorFrame::default());
-            for i in 0..curr.sectors.len() {
+            sector_sync.settle_non_dirty(|i| {
+                frame.sectors[i] = curr.sectors[i];
+            });
+            let dirty_len = sector_sync.dirty.len();
+            for k in 0..dirty_len {
+                let i = sector_sync.dirty[k];
                 let c = curr.sectors[i];
                 let p = prev.sectors.get(i).copied().unwrap_or(c);
-                // Steady-state sectors copy directly; `lerp(p, c, frac)`
-                // reduces to `p` when both snapshots agree.
-                if p == c {
-                    frame.sectors[i] = SectorFrame {
-                        floor: c.floor,
-                        ceiling: c.ceiling,
-                        floor_xoffs: c.floor_xoffs,
-                        floor_yoffs: c.floor_yoffs,
-                        ceiling_xoffs: c.ceiling_xoffs,
-                        ceiling_yoffs: c.ceiling_yoffs,
-                    };
-                    continue;
-                }
-                let floor = if (c.floor - p.floor).abs() > SECTOR_HEIGHT_SNAP {
-                    c.floor
+                sector_sync.mark_frame_unsettled(i);
+                frame.sectors[i] = if p == c {
+                    c
                 } else {
-                    lerp(p.floor, c.floor, frac)
-                };
-                let ceiling = if (c.ceiling - p.ceiling).abs() > SECTOR_HEIGHT_SNAP {
-                    c.ceiling
-                } else {
-                    lerp(p.ceiling, c.ceiling, frac)
-                };
-                frame.sectors[i] = SectorFrame {
-                    floor,
-                    ceiling,
-                    floor_xoffs: lerp(p.floor_xoffs, c.floor_xoffs, frac),
-                    floor_yoffs: lerp(p.floor_yoffs, c.floor_yoffs, frac),
-                    ceiling_xoffs: lerp(p.ceiling_xoffs, c.ceiling_xoffs, frac),
-                    ceiling_yoffs: lerp(p.ceiling_yoffs, c.ceiling_yoffs, frac),
+                    interpolate_sector(p, c, frac)
                 };
             }
 
             frame.sides.resize(curr.sides.len(), SideFrame::default());
-            for i in 0..curr.sides.len() {
+            side_sync.settle_non_dirty(|i| {
+                frame.sides[i] = curr.sides[i];
+            });
+            let dirty_len = side_sync.dirty.len();
+            for k in 0..dirty_len {
+                let i = side_sync.dirty[k];
                 let c = curr.sides[i];
                 let p = prev.sides.get(i).copied().unwrap_or(c);
+                side_sync.mark_frame_unsettled(i);
                 frame.sides[i] = if p == c {
-                    SideFrame {
-                        texture_offset: c.texture_offset,
-                        row_offset: c.row_offset,
-                    }
+                    c
                 } else {
                     SideFrame {
                         texture_offset: lerp(p.texture_offset, c.texture_offset, frac),
@@ -543,9 +713,15 @@ impl RenderInterp {
             }
 
             frame.things.resize(curr.things.len(), ThingFrame::default());
-            for i in 0..curr.things.len() {
+            thing_sync.settle_non_dirty(|i| {
+                frame.things[i] = current_thing_frame(curr.things[i]);
+            });
+            let dirty_len = thing_sync.dirty.len();
+            for k in 0..dirty_len {
+                let i = thing_sync.dirty[k];
                 let c = curr.things[i];
                 let p = prev.things.get(i).copied();
+                thing_sync.mark_frame_unsettled(i);
                 let out = &mut frame.things[i];
                 out.active = c.active;
                 if !c.active {
@@ -554,25 +730,11 @@ impl RenderInterp {
                 }
                 let Some(p) = p.filter(|p| p.active) else {
                     // Newly spawned/reactivated entry snaps to current.
-                    *out = ThingFrame {
-                        active: true,
-                        x: c.x,
-                        y: c.y,
-                        z: c.z,
-                        angle: c.angle,
-                        angle_rad: bam_to_rad(c.angle),
-                    };
+                    *out = current_thing_frame(c);
                     continue;
                 };
                 if p == c {
-                    *out = ThingFrame {
-                        active: true,
-                        x: c.x,
-                        y: c.y,
-                        z: c.z,
-                        angle: c.angle,
-                        angle_rad: bam_to_rad(c.angle),
-                    };
+                    *out = current_thing_frame(c);
                     continue;
                 }
                 let dx = c.x - p.x;
@@ -596,6 +758,8 @@ impl RenderInterp {
             }
 
             // Teleport fogs: match by stable origin_id across compaction.
+            // Fog counts are small and their list can compact, so this stays a
+            // direct matched pass rather than index-dirty tracking.
             frame.fogs.resize(curr.fogs.len(), FogFrame::default());
             for i in 0..curr.fogs.len() {
                 let c = curr.fogs[i];
@@ -647,7 +811,7 @@ impl RenderInterp {
         // 0`), `P_MovePlayer` ignores turn commands. Do not project unexecuted
         // mouse input onto the view; otherwise the screen turns and then snaps
         // back when the ignored tic is corrected.
-        let yaw_accepted = self.curr.reactiontime <= 0;
+        let yaw_accepted = curr.reactiontime <= 0;
         if let Some(units) = immediate_yaw_units.filter(|u| u.is_finite() && yaw_accepted) {
             // One `i16` `angle_turn` unit is the BAM high word (`<< 16`).
             // Base the immediate view on the latest executed sim angle (not
@@ -658,10 +822,10 @@ impl RenderInterp {
             // pending carry shrinks by the same amount, so the visible angle
             // stays continuous instead of stepping backward at tic boundaries.
             let offset_bam = (units * 65536.0).rem_euclid(4_294_967_296.0) as u32;
-            self.frame.body_angle = self.curr.body_angle.wrapping_add(offset_bam);
-            self.frame.body_angle_rad = bam_to_rad(self.frame.body_angle);
+            frame.body_angle = curr.body_angle.wrapping_add(offset_bam);
+            frame.body_angle_rad = bam_to_rad(frame.body_angle);
         }
-        &self.frame
+        frame
     }
 }
 
@@ -669,7 +833,7 @@ fn lerp(a: f64, b: f64, t: f64) -> f64 {
     a + (b - a) * t
 }
 
-fn copy_snapshot_to_frame(snap: &RenderSnapshot, frame: &mut RenderFrameState, frac: f64) {
+fn copy_snapshot_scalars(snap: &RenderSnapshot, frame: &mut RenderFrameState) {
     frame.level_epoch = snap.level_epoch;
     frame.render_level_time = snap.level_time as f64;
     frame.view_x = snap.view_x;
@@ -679,39 +843,9 @@ fn copy_snapshot_to_frame(snap: &RenderSnapshot, frame: &mut RenderFrameState, f
     frame.body_angle_rad = bam_to_rad(snap.body_angle);
     frame.ps_sx = snap.ps_sx;
     frame.ps_sy = snap.ps_sy;
-    frame.sectors.resize(snap.sectors.len(), SectorFrame::default());
-    for (out, s) in frame.sectors.iter_mut().zip(snap.sectors.iter()) {
-        *out = SectorFrame {
-            floor: s.floor,
-            ceiling: s.ceiling,
-            floor_xoffs: s.floor_xoffs,
-            floor_yoffs: s.floor_yoffs,
-            ceiling_xoffs: s.ceiling_xoffs,
-            ceiling_yoffs: s.ceiling_yoffs,
-        };
-    }
-    frame.sides.resize(snap.sides.len(), SideFrame::default());
-    for (out, s) in frame.sides.iter_mut().zip(snap.sides.iter()) {
-        *out = SideFrame {
-            texture_offset: s.texture_offset,
-            row_offset: s.row_offset,
-        };
-    }
-    frame.things.resize(snap.things.len(), ThingFrame::default());
-    for (out, t) in frame.things.iter_mut().zip(snap.things.iter()) {
-        *out = if t.active {
-            ThingFrame {
-                active: true,
-                x: t.x,
-                y: t.y,
-                z: t.z,
-                angle: t.angle,
-                angle_rad: bam_to_rad(t.angle),
-            }
-        } else {
-            ThingFrame::default()
-        };
-    }
+}
+
+fn copy_snapshot_fogs(snap: &RenderSnapshot, frame: &mut RenderFrameState) {
     frame.fogs.resize(snap.fogs.len(), FogFrame::default());
     for (out, f) in frame.fogs.iter_mut().zip(snap.fogs.iter()) {
         *out = if f.active {
@@ -726,7 +860,6 @@ fn copy_snapshot_to_frame(snap: &RenderSnapshot, frame: &mut RenderFrameState, f
             FogFrame::default()
         };
     }
-    let _ = frac;
 }
 
 #[cfg(test)]
@@ -912,6 +1045,66 @@ mod tests {
         interp.snap_all(&body, &level);
         assert_ne!(interp.level_epoch(), e0);
         assert!(!interp.has_previous());
+    }
+
+    #[test]
+    fn dirty_tracking_settles_moving_entries_and_use_curr_snaps_them() {
+        use doom_sim::info::MobjType;
+        use doom_sim::mobj::spawn_mobj;
+        use doom_sim::rng::DoomRng;
+
+        let mut level = level_with_sector();
+        let body = PlayerBody::spawn(
+            Fixed::from_int(0),
+            Fixed::from_int(0),
+            Fixed(0),
+            Fixed(128 * FRACUNIT),
+            0,
+        );
+        let mut rng = DoomRng::new();
+        let idx = spawn_mobj(
+            &mut level,
+            Fixed::ZERO,
+            Fixed::ZERO,
+            Fixed::ZERO,
+            MobjType::MT_BARREL,
+            &mut rng,
+        );
+        level.things[idx].x = Fixed::ZERO;
+        let mut interp = RenderInterp::new();
+        interp.snap_all(&body, &level);
+
+        // Tic 1: both sector height and thing x move.
+        interp.before_tic();
+        level.sectors[0].floor_height = Fixed::from_int(64);
+        level.things[idx].x = Fixed::from_int(20);
+        interp.after_tic(&body, &level);
+        let frame = interp.sample(0.5);
+        assert_eq!(frame.sector_floor(0), 32.0);
+        assert_eq!(frame.thing(idx).unwrap().x, 10.0);
+
+        // Tic 2: values stay unchanged. The fractionally interpolated entries
+        // from the previous pair must settle to the exact current values.
+        interp.before_tic();
+        interp.after_tic(&body, &level);
+        let frame = interp.sample(0.25);
+        assert_eq!(frame.sector_floor(0), 64.0);
+        assert_eq!(frame.thing(idx).unwrap().x, 20.0);
+
+        // Tic 3: move again, then alternate use_curr and fractional sampling.
+        interp.before_tic();
+        level.sectors[0].floor_height = Fixed::from_int(80);
+        level.things[idx].x = Fixed::from_int(30);
+        interp.after_tic(&body, &level);
+        let frame = interp.sample(0.25);
+        assert_eq!(frame.sector_floor(0), 68.0);
+        assert_eq!(frame.thing(idx).unwrap().x, 22.5);
+        let frame = interp.sample(1.0);
+        assert_eq!(frame.sector_floor(0), 80.0);
+        assert_eq!(frame.thing(idx).unwrap().x, 30.0);
+        let frame = interp.sample(0.75);
+        assert_eq!(frame.sector_floor(0), 76.0);
+        assert_eq!(frame.thing(idx).unwrap().x, 27.5);
     }
 
     #[test]

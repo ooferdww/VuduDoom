@@ -12,7 +12,9 @@ pub const BLACK_PIXEL: u32 = 0;
 pub enum PresentPath {
     #[default]
     Skipped,
-    /// Full-target identity hand-off (no compose copy).
+    /// Full-target identity hand-off (no CPU compose copy). On Vulkan this is
+    /// now a direct staging-buffer-to-swapchain-image copy when the swapchain
+    /// format/usage/alpha allow it; D3D11 uploads directly to the backbuffer.
     Identity,
     /// Scaled/composed staging buffer path.
     Compose,

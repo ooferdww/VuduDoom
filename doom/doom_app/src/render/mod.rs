@@ -1248,7 +1248,7 @@ impl ColorTables {
     /// colormap/shade pair. Parallels `row_for_colormap`: for exact rows the
     /// index is the raw colormap mapping; for smooth rows it is the nearest
     /// base palette index of the interpolated RGB.
-    #[inline]
+    #[inline(always)]
     pub fn index_row_for_colormap(&self, cm: usize, shade: ShadeRow) -> &[u8; 256] {
         if cm == 0 {
             return self.primary_index_row(shade);

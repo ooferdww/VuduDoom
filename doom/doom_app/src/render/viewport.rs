@@ -155,12 +155,12 @@ fn make_bright_lookup<'t, 'm>(
     track_indices: bool,
     mask: Option<&'m [u8; 256]>,
 ) -> Option<BrightLookup<'t, 'm>> {
+    let mask = mask?;
     // Fixed colormaps (invulnerability/infrared) use the same row for both
     // normal and bright samples, so brightmaps have no visible effect.
     if fixed_colormap.is_some() {
         return None;
     }
-    let mask = mask?;
     let shade = ShadeRow::Fixed(0);
     Some(BrightLookup {
         mask,
@@ -200,17 +200,37 @@ fn shade_pixel_index(
     }
 }
 
+/// Shade a wall source index with brightmap presence and palette-index
+/// tracking resolved at compile time.
+#[inline(always)]
+fn shade_wall_pixel<const BRIGHT: bool, const TRACK: bool>(
+    src: usize,
+    row: &[u32; 256],
+    index_row: &[u8; 256],
+    bright: &BrightLookup<'_, '_>,
+) -> (u32, u8) {
+    if BRIGHT {
+        if bright.mask[src] != 0 {
+            return (
+                bright.row[src],
+                if TRACK { bright.index_row[src] } else { 0 },
+            );
+        }
+    }
+    (row[src], if TRACK { index_row[src] } else { 0 })
+}
+
 /// Sample one column pixel for a power-of-two-height wall texture.
 /// Returns the shaded RGB and the corresponding base-palette index.
 #[inline(always)]
-fn sample_wall_pow2(
+fn sample_wall_pow2<const BRIGHT: bool, const TRACK: bool>(
     v_anchor: f64,
     world_z: f64,
     col: &[u8],
     height_mask: usize,
     row: &[u32; 256],
     index_row: &[u8; 256],
-    bright: Option<BrightLookup<'_, '_>>,
+    bright: &BrightLookup<'_, '_>,
 ) -> (u32, u8) {
     let v = floor_to_i32(v_anchor - world_z);
     let ty = ((v as u32) as usize) & height_mask;
@@ -218,21 +238,21 @@ fn sample_wall_pow2(
     // `src` is a u8 so it is always within the fixed 256-entry rows.
     unsafe {
         let src = *col.get_unchecked(ty) as usize;
-        shade_pixel_index(src, src, row, index_row, bright)
+        shade_wall_pixel::<BRIGHT, TRACK>(src, row, index_row, bright)
     }
 }
 
 /// Sample one column pixel for a non-power-of-two-height wall texture.
 /// Returns the shaded RGB and the corresponding base-palette index.
 #[inline(always)]
-fn sample_wall_wrapped(
+fn sample_wall_wrapped<const BRIGHT: bool, const TRACK: bool>(
     v_anchor: f64,
     world_z: f64,
     col: &[u8],
     height: usize,
     row: &[u32; 256],
     index_row: &[u8; 256],
-    bright: Option<BrightLookup<'_, '_>>,
+    bright: &BrightLookup<'_, '_>,
 ) -> (u32, u8) {
     let v = floor_to_i32(v_anchor - world_z);
     let ty = wrap_texture_v(v, height);
@@ -240,7 +260,7 @@ fn sample_wall_wrapped(
     // and `src` is a u8 within the fixed 256-entry colormap rows.
     unsafe {
         let src = *col.get_unchecked(ty) as usize;
-        shade_pixel_index(src, src, row, index_row, bright)
+        shade_wall_pixel::<BRIGHT, TRACK>(src, row, index_row, bright)
     }
 }
 
@@ -248,6 +268,171 @@ fn sample_wall_wrapped(
 /// Boom frames without translucent sources). Its values are never written to
 /// the framebuffer, so the compiler eliminates the index lookups.
 static ZERO_INDEX_ROW: [u8; 256] = [0u8; 256];
+
+/// Identity palette-index row used when a sky plane has no fixed colormap
+/// remap (`fixed_sky_index_row == None`), preserving `out_idx = src`.
+static IDENTITY_INDEX_ROW: [u8; 256] = {
+    let mut row = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        row[i] = i as u8;
+        i += 1;
+    }
+    row
+};
+
+/// Dummy lookup used only on the monomorphized `BRIGHT = false` paths, where
+/// the reference is never dereferenced.
+static ZERO_U32_ROW: [u32; 256] = [0u32; 256];
+static DUMMY_BRIGHT: BrightLookup<'static, 'static> = BrightLookup {
+    mask: &ZERO_INDEX_ROW,
+    row: &ZERO_U32_ROW,
+    index_row: &ZERO_INDEX_ROW,
+    raw_row: None,
+};
+
+/// Sample one contiguous row window of a sky plane with all per-plane loop
+/// invariants (cylindrical projection, power-of-two texture wrap, and
+/// palette-index tracking) monomorphized. Every f64 formula is unchanged from
+/// the original inline loop.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn render_sky_run<const TRACK: bool, const CYL: bool, const POW2: bool>(
+    xs: usize,
+    len: usize,
+    sky_delta: f64,
+    sky_mid: f64,
+    sky_y: usize,
+    sky_vfactor: &[f64],
+    sky_col: &[usize],
+    columns: &[u8],
+    sky_height: usize,
+    sky_height_mask: usize,
+    dst: &mut [u32],
+    dst_idx: &mut [u8],
+    color_row: &[u32; 256],
+    index_row: &[u8; 256],
+) {
+    for off in 0..len {
+        let x = xs + off;
+        // SAFETY: the caller bounds `xs..xs+len` to the prepared sky column
+        // tables and `dst`/`dst_idx` length; `sy` is wrapped into the sky
+        // texture height and `sky_col[x]` is within the texture width, so the
+        // column lookup stays inside `columns`. `src` is a u8 indexing a
+        // 256-entry colormap row.
+        unsafe {
+            let sy = if CYL {
+                let v = sky_row_at_delta(
+                    sky_delta,
+                    sky_mid,
+                    *sky_vfactor.get_unchecked(x),
+                );
+                if POW2 {
+                    ((v as u32) as usize) & sky_height_mask
+                } else {
+                    wrap_texture_v(v, sky_height)
+                }
+            } else {
+                sky_y
+            };
+            let col_idx = *sky_col.get_unchecked(x);
+            let src = *columns.get_unchecked(col_idx * sky_height + sy);
+            *dst.get_unchecked_mut(off) = *color_row.get_unchecked(src as usize);
+            if TRACK {
+                *dst_idx.get_unchecked_mut(off) =
+                    *index_row.get_unchecked(src as usize);
+            }
+        }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn draw_sky_window<const TRACK: bool>(
+    xs: usize,
+    len: usize,
+    cylindrical: bool,
+    sky_height_pow2: bool,
+    sky_delta: f64,
+    sky_mid: f64,
+    sky_y: usize,
+    sky_vfactor: &[f64],
+    sky_col: &[usize],
+    columns: &[u8],
+    sky_height: usize,
+    sky_height_mask: usize,
+    dst: &mut [u32],
+    dst_idx: &mut [u8],
+    color_row: &[u32; 256],
+    index_row: &[u8; 256],
+) {
+    match (cylindrical, sky_height_pow2) {
+        (true, true) => render_sky_run::<TRACK, true, true>(
+            xs,
+            len,
+            sky_delta,
+            sky_mid,
+            sky_y,
+            sky_vfactor,
+            sky_col,
+            columns,
+            sky_height,
+            sky_height_mask,
+            dst,
+            dst_idx,
+            color_row,
+            index_row,
+        ),
+        (true, false) => render_sky_run::<TRACK, true, false>(
+            xs,
+            len,
+            sky_delta,
+            sky_mid,
+            sky_y,
+            sky_vfactor,
+            sky_col,
+            columns,
+            sky_height,
+            sky_height_mask,
+            dst,
+            dst_idx,
+            color_row,
+            index_row,
+        ),
+        (false, true) => render_sky_run::<TRACK, false, true>(
+            xs,
+            len,
+            sky_delta,
+            sky_mid,
+            sky_y,
+            sky_vfactor,
+            sky_col,
+            columns,
+            sky_height,
+            sky_height_mask,
+            dst,
+            dst_idx,
+            color_row,
+            index_row,
+        ),
+        (false, false) => render_sky_run::<TRACK, false, false>(
+            xs,
+            len,
+            sky_delta,
+            sky_mid,
+            sky_y,
+            sky_vfactor,
+            sky_col,
+            columns,
+            sky_height,
+            sky_height_mask,
+            dst,
+            dst_idx,
+            color_row,
+            index_row,
+        ),
+    }
+}
 
 /// One deferred wall tier draw for the 4-column row-major batch. The exact
 /// per-pixel f64 sampling from `draw_tex_col` is retained at flush time; only
@@ -291,6 +476,355 @@ impl WallBatch {
     }
 }
 
+/// Number of adjacent wall columns buffered into one row-major write group.
+/// Sixteen truecolor pixels fill one 64-byte cache line, mirroring DSDA's
+/// 4-column 8-bit quad flush while matching our 32-bit framebuffer.
+const WALL_GROUP_COLS: usize = 16;
+
+/// One-pixel column sources used for missing (`tex=None`) and zero-sized
+/// textures. Sampling them through the normal pow2 path yields the same
+/// constant source index as the direct wall writer without a per-pixel branch.
+static MISSING_WALL_COL: [u8; 1] = [84];
+static ZERO_WALL_COL: [u8; 1] = [0];
+
+/// One deferred wall column with all context needed to sample it exactly like
+/// `draw_tex_col_impl`. Columns are only grouped while their screen x values
+/// are contiguous, so `start_x + slot` is the destination column.
+#[derive(Clone, Copy)]
+struct WallColDraw<'a> {
+    y0: i32,
+    y1: i32,
+    inv_focal: f64,
+    v_anchor: f64,
+    col: &'a [u8],
+    height: usize,
+    pow2: bool,
+    row: &'a [u32; 256],
+    index_row: &'a [u8; 256],
+    bright: Option<BrightLookup<'a, 'a>>,
+}
+
+impl<'a> WallColDraw<'a> {
+    fn empty() -> Self {
+        Self {
+            y0: 0,
+            y1: 0,
+            inv_focal: 0.0,
+            v_anchor: 0.0,
+            col: &[],
+            height: 0,
+            pow2: false,
+            row: &ZERO_U32_ROW,
+            index_row: &ZERO_INDEX_ROW,
+            bright: None,
+        }
+    }
+}
+
+struct WallGroup<'a> {
+    cols: [WallColDraw<'a>; WALL_GROUP_COLS],
+    len: usize,
+    start_x: usize,
+    next_x: usize,
+}
+
+impl<'a> WallGroup<'a> {
+    fn new() -> Self {
+        Self {
+            cols: [WallColDraw::empty(); WALL_GROUP_COLS],
+            len: 0,
+            start_x: 0,
+            next_x: 0,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.len = 0;
+    }
+}
+
+/// Sample one wall texel using the exact same f64 expression sequence as
+/// `draw_tex_col_impl` (`world_z = vz - z * inv_focal`, `floor(v_anchor -
+/// world_z)`) and the same texture/shading lookup order.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn sample_group_pixel<const BRIGHT: bool, const TRACK: bool, const POW2: bool>(
+    inv_focal: f64,
+    v_anchor: f64,
+    vz: f64,
+    z: f64,
+    col: &[u8],
+    height_or_mask: usize,
+    row: &[u32; 256],
+    index_row: &[u8; 256],
+    bright: Option<BrightLookup<'_, '_>>,
+) -> (u32, u8) {
+    let world_z = vz - z * inv_focal;
+    let v = floor_to_i32(v_anchor - world_z);
+    let ty = if POW2 {
+        ((v as u32) as usize) & height_or_mask
+    } else {
+        wrap_texture_v(v, height_or_mask)
+    };
+    // SAFETY: `col.len() == height`, `ty` is masked/wrapped into `0..height`,
+    // and `src` is a u8 indexing the fixed 256-entry shading rows.
+    let src = unsafe { *col.get_unchecked(ty) as usize };
+    if BRIGHT {
+        if let Some(b) = bright {
+            if b.mask[src] != 0 {
+                return (
+                    b.row[src],
+                    if TRACK { b.index_row[src] } else { 0 },
+                );
+            }
+        }
+    }
+    (row[src], if TRACK { index_row[src] } else { 0 })
+}
+
+/// Write all buffered wall columns in row-major blocks of four rows. Within a
+/// block, the four destination cache lines stay resident in L1 while each
+/// column's metadata is loaded once and its four pixels are sampled together;
+/// this keeps the per-column arithmetic and ILP of the direct writer while
+/// filling adjacent framebuffer pixels in one cache line.
+#[allow(clippy::too_many_arguments)]
+fn draw_wall_group_entries<const BRIGHT: bool, const TRACK: bool, const ALL_POW2: bool>(
+    cols: &[WallColDraw<'_>; WALL_GROUP_COLS],
+    n: usize,
+    start_dst_x: usize,
+    view_y: usize,
+    fb_width: usize,
+    pixels: *mut u32,
+    indices: *mut u8,
+    vz: f64,
+    half_h: f64,
+) {
+    let mut min_y = i32::MAX;
+    let mut max_y = i32::MIN;
+    for c in &cols[..n] {
+        if c.y0 < min_y {
+            min_y = c.y0;
+        }
+        if c.y1 > max_y {
+            max_y = c.y1;
+        }
+    }
+    if min_y >= max_y {
+        return;
+    }
+    let stride = fb_width;
+    let stride2 = stride * 2;
+    let stride3 = stride * 3;
+    let stride4 = stride * 4;
+    let mut block_y = min_y;
+    let mut base0 = (view_y + min_y as usize) * stride + start_dst_x;
+    while block_y + 4 <= max_y {
+        // Same per-row values the direct writer produces from its y0 seed
+        // (all operands are integer/half-integer, so adding 1.0 is exact).
+        let z0 = (block_y as f64) + 0.5 - half_h;
+        let z1 = z0 + 1.0;
+        let z2 = z0 + 2.0;
+        let z3 = z0 + 3.0;
+        // SAFETY: this full block lies inside the clipped fb row range and
+        // `start_dst_x..start_dst_x + n` lies inside the fb width.
+        let p0 = unsafe { pixels.add(base0) };
+        let p1 = unsafe { pixels.add(base0 + stride) };
+        let p2 = unsafe { pixels.add(base0 + stride2) };
+        let p3 = unsafe { pixels.add(base0 + stride3) };
+        let (q0, q1, q2, q3) = if TRACK {
+            // SAFETY: same bounds as the pixel pointers above.
+            unsafe {
+                let q0 = indices.add(base0);
+                (
+                    q0,
+                    q0.add(stride),
+                    q0.add(stride2),
+                    q0.add(stride3),
+                )
+            }
+        } else {
+            (indices, indices, indices, indices)
+        };
+        let block_end = block_y + 4;
+        for i in 0..n {
+            let c = &cols[i];
+            if c.y1 <= block_y || c.y0 >= block_end {
+                continue;
+            }
+            let inv_focal = c.inv_focal;
+            let v_anchor = c.v_anchor;
+            let col = c.col;
+            let height = c.height;
+            let row = c.row;
+            let index_row = if TRACK { c.index_row } else { &ZERO_INDEX_ROW };
+            let bright = if BRIGHT { c.bright } else { None };
+            let k0 = if c.y0 > block_y {
+                (c.y0 - block_y) as usize
+            } else {
+                0
+            };
+            let k1 = if c.y1 < block_end {
+                (c.y1 - block_y) as usize
+            } else {
+                4
+            };
+            if ALL_POW2 || c.pow2 {
+                let mask = height - 1;
+                if k0 == 0 && k1 == 4 {
+                    let (px0, ix0) = sample_group_pixel::<BRIGHT, TRACK, true>(
+                        inv_focal, v_anchor, vz, z0, col, mask, row, index_row, bright,
+                    );
+                    let (px1, ix1) = sample_group_pixel::<BRIGHT, TRACK, true>(
+                        inv_focal, v_anchor, vz, z1, col, mask, row, index_row, bright,
+                    );
+                    let (px2, ix2) = sample_group_pixel::<BRIGHT, TRACK, true>(
+                        inv_focal, v_anchor, vz, z2, col, mask, row, index_row, bright,
+                    );
+                    let (px3, ix3) = sample_group_pixel::<BRIGHT, TRACK, true>(
+                        inv_focal, v_anchor, vz, z3, col, mask, row, index_row, bright,
+                    );
+                    // SAFETY: active column and full block are inside fb bounds.
+                    unsafe {
+                        *p0.add(i) = px0;
+                        *p1.add(i) = px1;
+                        *p2.add(i) = px2;
+                        *p3.add(i) = px3;
+                        if TRACK {
+                            *q0.add(i) = ix0;
+                            *q1.add(i) = ix1;
+                            *q2.add(i) = ix2;
+                            *q3.add(i) = ix3;
+                        }
+                    }
+                } else {
+                    for k in k0..k1 {
+                        let (zk, pk, qk) = match k {
+                            0 => (z0, p0, q0),
+                            1 => (z1, p1, q1),
+                            2 => (z2, p2, q2),
+                            _ => (z3, p3, q3),
+                        };
+                        let (px, ix) = sample_group_pixel::<BRIGHT, TRACK, true>(
+                            inv_focal, v_anchor, vz, zk, col, mask, row, index_row, bright,
+                        );
+                        // SAFETY: active row and column are inside fb bounds.
+                        unsafe {
+                            *pk.add(i) = px;
+                            if TRACK {
+                                *qk.add(i) = ix;
+                            }
+                        }
+                    }
+                }
+            } else {
+                if k0 == 0 && k1 == 4 {
+                    let (px0, ix0) = sample_group_pixel::<BRIGHT, TRACK, false>(
+                        inv_focal, v_anchor, vz, z0, col, height, row, index_row, bright,
+                    );
+                    let (px1, ix1) = sample_group_pixel::<BRIGHT, TRACK, false>(
+                        inv_focal, v_anchor, vz, z1, col, height, row, index_row, bright,
+                    );
+                    let (px2, ix2) = sample_group_pixel::<BRIGHT, TRACK, false>(
+                        inv_focal, v_anchor, vz, z2, col, height, row, index_row, bright,
+                    );
+                    let (px3, ix3) = sample_group_pixel::<BRIGHT, TRACK, false>(
+                        inv_focal, v_anchor, vz, z3, col, height, row, index_row, bright,
+                    );
+                    // SAFETY: active column and full block are inside fb bounds.
+                    unsafe {
+                        *p0.add(i) = px0;
+                        *p1.add(i) = px1;
+                        *p2.add(i) = px2;
+                        *p3.add(i) = px3;
+                        if TRACK {
+                            *q0.add(i) = ix0;
+                            *q1.add(i) = ix1;
+                            *q2.add(i) = ix2;
+                            *q3.add(i) = ix3;
+                        }
+                    }
+                } else {
+                    for k in k0..k1 {
+                        let (zk, pk, qk) = match k {
+                            0 => (z0, p0, q0),
+                            1 => (z1, p1, q1),
+                            2 => (z2, p2, q2),
+                            _ => (z3, p3, q3),
+                        };
+                        let (px, ix) = sample_group_pixel::<BRIGHT, TRACK, false>(
+                            inv_focal, v_anchor, vz, zk, col, height, row, index_row, bright,
+                        );
+                        // SAFETY: active row and column are inside fb bounds.
+                        unsafe {
+                            *pk.add(i) = px;
+                            if TRACK {
+                                *qk.add(i) = ix;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        block_y += 4;
+        base0 += stride4;
+    }
+    // Final partial block (at most three rows).
+    if block_y < max_y {
+        let remaining = (max_y - block_y) as usize;
+        for i in 0..n {
+            let c = &cols[i];
+            let k0 = if c.y0 > block_y {
+                (c.y0 - block_y) as usize
+            } else {
+                0
+            };
+            let k1 = if c.y1 < max_y {
+                (c.y1 - block_y) as usize
+            } else {
+                remaining
+            };
+            if k0 >= k1 {
+                continue;
+            }
+            let inv_focal = c.inv_focal;
+            let v_anchor = c.v_anchor;
+            let col = c.col;
+            let height = c.height;
+            let row = c.row;
+            let index_row = if TRACK { c.index_row } else { &ZERO_INDEX_ROW };
+            let bright = if BRIGHT { c.bright } else { None };
+            for k in k0..k1.min(remaining) {
+                let zk = ((block_y + k as i32) as f64) + 0.5 - half_h;
+                let (px, ix) = if ALL_POW2 || c.pow2 {
+                    let mask = height - 1;
+                    sample_group_pixel::<BRIGHT, TRACK, true>(
+                        inv_focal, v_anchor, vz, zk, col, mask, row, index_row, bright,
+                    )
+                } else {
+                    sample_group_pixel::<BRIGHT, TRACK, false>(
+                        inv_focal, v_anchor, vz, zk, col, height, row, index_row, bright,
+                    )
+                };
+                let off = base0 + k * stride + i;
+                // SAFETY: block_y + k < max_y is inside the clipped fb rows and
+                // `start_dst_x + i` is inside fb_width.
+                unsafe {
+                    *pixels.add(off) = px;
+                    if TRACK {
+                        *indices.add(off) = ix;
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct WallBatchScratch {
     /// `[row * 4 + column]` sampled RGB values (L1-resident tile).
@@ -300,6 +834,16 @@ struct WallBatchScratch {
     /// Per-row 4-bit mask of columns written in the current batch.
     mask: Vec<u8>,
 }
+
+/// The 4-column deferred wall batch was benchmarked slower than the direct
+/// per-column wall writer on the native-resolution audit path. Keep the code
+/// available for benchmarking, but skip its per-frame scratch maintenance.
+const WALL_BATCH_PATH: bool = false;
+
+/// Enable the cross-segment 16-column row-major wall write group.
+const WALL_GROUP_PATH: bool = false;
+/// Temporary measurement switch: skip wall pixel writes.
+const WALL_DRAW_SKIP: bool = false;
 
 /// Sample one deferred wall-tier command into the 4-column scratch tile using
 /// the exact same f64 texel sampling as `draw_tex_col`.
@@ -336,14 +880,14 @@ fn sample_wall_cmd_into_scratch<const TRACK_INDICES: bool>(
             let height_mask = height - 1;
             for y in y0..y1_write {
                 let world_z = vz - z * cmd.inv_focal;
-                let (px, out_idx) = sample_wall_pow2(
+                let (px, out_idx) = sample_wall_pow2::<false, TRACK_INDICES>(
                     cmd.v_anchor,
                     world_z,
                     col,
                     height_mask,
                     row,
                     index_row,
-                    None,
+                    &DUMMY_BRIGHT,
                 );
                 let off = (y as usize) * 4 + slot;
                 scratch.px[off] = px;
@@ -356,14 +900,14 @@ fn sample_wall_cmd_into_scratch<const TRACK_INDICES: bool>(
         } else {
             for y in y0..y1_write {
                 let world_z = vz - z * cmd.inv_focal;
-                let (px, out_idx) = sample_wall_wrapped(
+                let (px, out_idx) = sample_wall_wrapped::<false, TRACK_INDICES>(
                     cmd.v_anchor,
                     world_z,
                     col,
                     height,
                     row,
                     index_row,
-                    None,
+                    &DUMMY_BRIGHT,
                 );
                 let off = (y as usize) * 4 + slot;
                 scratch.px[off] = px;
@@ -501,14 +1045,16 @@ fn flush_wall_batch(
     batch.cols = 0;
 }
 
-/// Sample one flat pixel from already-derived camera-space ray direction.
+/// Sample one flat pixel from already-derived camera-space ray direction with
+/// brightmap presence and palette-index tracking resolved at compile time.
 /// Returns the shaded RGB and the corresponding base-palette index.
 #[inline(always)]
-fn sample_flat_pixel(
+#[allow(clippy::too_many_arguments)]
+fn sample_flat_pixel_impl<const BRIGHT: bool, const TRACK: bool>(
     flat: &[u8; 4096],
     row: &[u32; 256],
     index_row: &[u8; 256],
-    bright: Option<BrightLookup<'_, '_>>,
+    bright: &BrightLookup<'_, '_>,
     vx: f64,
     neg_vy: f64,
     dx: f64,
@@ -520,7 +1066,76 @@ fn sample_flat_pixel(
     let tx = ((wx as u32) as usize) & 63;
     let ty = ((wy as u32) as usize) & 63;
     let src = flat[(ty << 6) | tx] as usize;
-    shade_pixel_index(src, src, row, index_row, bright)
+    shade_wall_pixel::<BRIGHT, TRACK>(src, row, index_row, bright)
+}
+
+/// Write one native-resolution flat span (detail shift 0) in row-major order,
+/// monomorphized on brightmap presence and palette-index tracking.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn render_flat_row<const BRIGHT: bool, const TRACK: bool>(
+    flat: &[u8; 4096],
+    row_run: &[u32; 256],
+    index_run: &[u8; 256],
+    bright: &BrightLookup<'_, '_>,
+    vx_run: f64,
+    neg_vy: f64,
+    dist_run: f64,
+    dst: &mut [u32],
+    dst_idx: &mut [u8],
+    dx_run: &[f64],
+    dy_run: &[f64],
+) {
+    let mut dst_chunks = dst.chunks_exact_mut(4);
+    let mut dst_idx_chunks = dst_idx.chunks_exact_mut(4);
+    let mut dx_chunks = dx_run.chunks_exact(4);
+    let mut dy_chunks = dy_run.chunks_exact(4);
+    for (((dst4, idx4), dx4), dy4) in (&mut dst_chunks)
+        .zip(&mut dst_idx_chunks)
+        .zip(&mut dx_chunks)
+        .zip(&mut dy_chunks)
+    {
+        let (p0, i0) = sample_flat_pixel_impl::<BRIGHT, TRACK>(
+            flat, row_run, index_run, bright, vx_run, neg_vy, dx4[0], dy4[0], dist_run,
+        );
+        let (p1, i1) = sample_flat_pixel_impl::<BRIGHT, TRACK>(
+            flat, row_run, index_run, bright, vx_run, neg_vy, dx4[1], dy4[1], dist_run,
+        );
+        let (p2, i2) = sample_flat_pixel_impl::<BRIGHT, TRACK>(
+            flat, row_run, index_run, bright, vx_run, neg_vy, dx4[2], dy4[2], dist_run,
+        );
+        let (p3, i3) = sample_flat_pixel_impl::<BRIGHT, TRACK>(
+            flat, row_run, index_run, bright, vx_run, neg_vy, dx4[3], dy4[3], dist_run,
+        );
+        dst4[0] = p0;
+        dst4[1] = p1;
+        dst4[2] = p2;
+        dst4[3] = p3;
+        if TRACK {
+            idx4[0] = i0;
+            idx4[1] = i1;
+            idx4[2] = i2;
+            idx4[3] = i3;
+        }
+    }
+    let dst_tail = dst_chunks.into_remainder();
+    let idx_tail = dst_idx_chunks.into_remainder();
+    let dx_tail = dx_chunks.remainder();
+    let dy_tail = dy_chunks.remainder();
+    for (((dst_px, dst_idx_px), &dx), &dy) in dst_tail
+        .iter_mut()
+        .zip(idx_tail)
+        .zip(dx_tail)
+        .zip(dy_tail)
+    {
+        let (px, out_idx) = sample_flat_pixel_impl::<BRIGHT, TRACK>(
+            flat, row_run, index_run, bright, vx_run, neg_vy, dx, dy, dist_run,
+        );
+        *dst_px = px;
+        if TRACK {
+            *dst_idx_px = out_idx;
+        }
+    }
 }
 
 /// One 64x64 flat plus a box-filtered mip pyramid (64, 32, 16, 8, 4, 2, 1
@@ -862,12 +1477,23 @@ fn initial_clip_arrays(render_width: usize, view_height: usize) -> (Vec<i32>, Ve
     (vec![0; render_width], vec![view_height as i32; render_width])
 }
 
-/// Unified half-open pixel-center fill rule (`UNCAPPED_AUDIT.md` §6.2):
+/// Unified half-open pixel-center fill rule (`UNCAPPED_AUDIT.md` Ã‚Â§6.2):
 /// a continuous coordinate `c` lies in the first pixel/column whose center
 /// `i + 0.5` is at or past it: `ceil(c - 0.5)`.
 #[inline]
 fn pixel_index(coord: f64) -> i32 {
     ceil_to_i32(coord - 0.5)
+}
+
+/// `pixel_index` for finite wall-column projections. Clamping to a range far
+/// beyond the viewport preserves every downstream max/min/clip decision while
+/// letting the conversion stay unchecked and branchless.
+#[inline(always)]
+fn pixel_index_bounded(coord: f64) -> i32 {
+    let v = (coord - 0.5).max(-1_000_000.0).min(1_000_000.0);
+    // SAFETY: clamping bounds `v` well inside the i32 range.
+    let truncated = unsafe { v.to_int_unchecked::<i32>() };
+    truncated + (v > truncated as f64) as i32
 }
 
 /// Convert a continuous horizontal/vertical interval `[start, end)` into
@@ -963,17 +1589,24 @@ impl QuantizedLightParams {
     }
 
     /// Nugget `R_InitLightTables`: `startmap = ((levels - bright - lightnum) *
-    /// 2) * rows / levels`.
+    /// 2) * rows / levels`. For every supported quantized mode `rows` is
+    /// either `levels` (factor 2) or `2 * levels` (factor 4), so the exact
+    /// result avoids a runtime integer division.
     #[inline]
     fn startmap(self, lightnum: i32) -> i32 {
-        ((self.levels - self.bright - lightnum) * 2) * self.rows / self.levels
+        let span = self.levels - self.bright - lightnum;
+        if self.rows == self.levels {
+            span * 2
+        } else {
+            span * 4
+        }
     }
 
     /// Decode a quantized colormap row into a `ShadeRow`. Vanilla/Smooth use
     /// exact COLORMAP rows; True-Color uses the 256-row True-Color ramp.
     #[inline]
     fn row_shade(self, level: i32) -> ShadeRow {
-        let level = level.clamp(0, self.rows - 1);
+        let level = level.max(0).min(self.rows - 1);
         if self.rows == 32 {
             ShadeRow::Fixed(level as u8)
         } else {
@@ -986,9 +1619,14 @@ impl QuantizedLightParams {
         // `R_GetLightIndex`: raw = scale * (160 << FRACBITS) /
         // lightfocallength, then `>> LIGHTSCALESHIFT`. With a 320-wide
         // reference this normalizes to `(160 / dist) << 16`.
-        let divisor = (1u32 << self.scale_shift) as f64;
-        let raw = (160.0 * 65536.0) / (dist.max(1e-6) * divisor);
-        raw.clamp(0.0, (self.max_scale - 1) as f64) as i32
+        // Folding the exact power-of-two `1 << scale_shift` into the integer
+        // numerator gives the identical IEEE quotient without a multiply.
+        let numerator = ((160u32 * 65536) >> self.scale_shift) as f64;
+        let raw = numerator / dist.max(1e-6);
+        let clamped = raw.max(0.0).min((self.max_scale - 1) as f64);
+        // SAFETY: min/max yields a finite value in `0..max_scale`, well inside
+        // i32; `to_int_unchecked` avoids Rust's saturating `as` checks.
+        unsafe { clamped.to_int_unchecked::<i32>() }
     }
 
     #[inline]
@@ -998,7 +1636,9 @@ impl QuantizedLightParams {
         // LIGHTZSHIFT)`, then `level = startmap - (scale >> LIGHTSCALESHIFT) / 2`.
         let z_divisor = (1u64 << self.z_shift) as f64;
         let z_f = (dist.max(0.0) * 65536.0) / z_divisor;
-        let j = z_f.clamp(0.0, (self.max_z - 1) as f64) as i32;
+        let clamped = z_f.max(0.0).min((self.max_z - 1) as f64);
+        // SAFETY: clamped is finite in `0..max_z`, well inside i32.
+        let j = unsafe { clamped.to_int_unchecked::<i32>() };
         let scale = (160u64 << (32 - self.z_shift - self.scale_shift)) / (j + 1) as u64;
         startmap - (scale / 2) as i32
     }
@@ -1011,9 +1651,10 @@ fn scale_light_lightnum(
     sector_light: i16,
     contrast: i32,
 ) -> i32 {
-    let base = (sector_light.clamp(0, 255) as i32) >> params.seg_shift;
+    let base = (sector_light.max(0).min(255) as i32) >> params.seg_shift;
     (base + extralight * params.bright + contrast * params.bright)
-        .clamp(0, params.levels - 1)
+        .max(0)
+        .min(params.levels - 1)
 }
 
 /// Segment/sprite-invariant part of `scalelight_shade`: fixed-colormap
@@ -1048,18 +1689,19 @@ impl PreparedScaleLight {
                 startmap: params.startmap(lightnum),
             };
         }
-        let lightnum_f = (sector_light.clamp(0, 255) as f64 / 16.0
+        let lightnum_f = (sector_light.max(0).min(255) as f64 / 16.0
             + extralight as f64
             + contrast as f64)
-            .clamp(0.0, 15.0);
+            .max(0.0)
+            .min(15.0);
         Self::Smooth {
             startmap_f: (15.0 - lightnum_f) * 4.0,
         }
     }
 
     #[inline]
-    fn shade(self, dist: f64) -> ShadeRow {
-        match self {
+    fn shade(&self, dist: f64) -> ShadeRow {
+        match *self {
             Self::Fixed(row) => row,
             Self::Smooth { startmap_f } => {
                 // Vanilla/PrBoom scalelight is tuned for a 320-wide reference:
@@ -1068,8 +1710,9 @@ impl PreparedScaleLight {
                 // `(160 / dist) * 16 = 2560 / dist`, independent of native
                 // width and detail level.
                 let j_f = (8.0 * VIRTUAL_WIDTH as f64 / dist.max(1e-6))
-                    .clamp(0.0, (MAXLIGHTSCALE - 1) as f64);
-                let row_f = (startmap_f - j_f * 0.5).clamp(0.0, 31.0);
+                    .max(0.0)
+                    .min((MAXLIGHTSCALE - 1) as f64);
+                let row_f = (startmap_f - j_f * 0.5).max(0.0).min(31.0);
                 smooth_shade_row(row_f)
             }
             Self::Quantized { params, startmap } => {
@@ -1138,28 +1781,31 @@ impl PreparedZLight {
             return Self::Fixed(ShadeRow::exact_row(cm));
         }
         if let Some(params) = QuantizedLightParams::for_mode(mode) {
-            let base = (sector_light.clamp(0, 255) as i32) >> params.seg_shift;
-            let lightnum = (base + extralight * params.bright).clamp(0, params.levels - 1);
+            let base = (sector_light.max(0).min(255) as i32) >> params.seg_shift;
+            let lightnum = (base + extralight * params.bright)
+                .max(0)
+                .min(params.levels - 1);
             return Self::Quantized {
                 params,
                 startmap: params.startmap(lightnum),
             };
         }
-        let lightnum_f =
-            (sector_light.clamp(0, 255) as f64 / 16.0 + extralight as f64).clamp(0.0, 15.0);
+        let lightnum_f = (sector_light.max(0).min(255) as f64 / 16.0 + extralight as f64)
+            .max(0.0)
+            .min(15.0);
         Self::Smooth {
             startmap_f: (15.0 - lightnum_f) * 4.0,
         }
     }
 
     #[inline]
-    fn shade(self, dist: f64) -> ShadeRow {
-        match self {
+    fn shade(&self, dist: f64) -> ShadeRow {
+        match *self {
             Self::Fixed(row) => row,
             Self::Smooth { startmap_f } => {
-                let j_f = (dist / 16.0).clamp(0.0, 127.0);
+                let j_f = (dist / 16.0).max(0.0).min(127.0);
                 let scale_f = 160.0 / (j_f + 1.0);
-                let row_f = (startmap_f - scale_f * 0.5).clamp(0.0, 31.0);
+                let row_f = (startmap_f - scale_f * 0.5).max(0.0).min(31.0);
                 smooth_shade_row(row_f)
             }
             Self::Quantized { params, startmap } => {
@@ -1245,6 +1891,28 @@ fn map_fixed_to_f64(raw: i32) -> f64 {
     raw as f64 / 65536.0
 }
 
+/// Inverse of `map_fixed_to_f64` for values produced by it: the f64 is an
+/// exact multiple of 1/65536, so scaling recovers the original fixed integer
+/// without a libm `round` call.
+#[inline]
+fn map_f64_to_fixed(v: f64) -> Fixed {
+    Fixed((v * 65536.0) as i32)
+}
+
+/// Returns true if any entry in `slice` is not `u16::MAX` (an unmarked plane
+/// column). Scans 4 columns per 64-bit word in the aligned middle.
+#[inline]
+fn plane_span_marked(slice: &[u16]) -> bool {
+    const ALL_MARKED: u64 = u64::from_ne_bytes([0xFF; 8]);
+    // SAFETY: `u16` and `u64` are plain data with no invalid bit patterns;
+    // `align_to` only exposes fully initialized elements after checking
+    // alignment, so the reinterpretation is sound.
+    let (head, words, tail) = unsafe { slice.align_to::<u64>() };
+    head.iter().any(|&t| t != u16::MAX)
+        || words.iter().any(|&w| w != ALL_MARKED)
+        || tail.iter().any(|&t| t != u16::MAX)
+}
+
 /// Returns `true` when `(x, y)` lies on the back side of the directed segment
 /// `(x1, y1) -> (x2, y2)`, using 16.16 fixed-point map coordinates and the
 /// original axis/overflow ordering.
@@ -1326,7 +1994,7 @@ fn fill_fuzz_cell(
         return;
     }
 
-    // Sample from the existing framebuffer inside the view. Clamping the ±1
+    // Sample from the existing framebuffer inside the view. Clamping the Ã‚Â±1
     // row offset keeps edge cells in-bounds without leaking border/status bar
     // pixels into the fuzz.
     let view_y0 = view.y as i32;
@@ -1417,6 +2085,362 @@ fn boom_blend_translucent(
         .unwrap_or(source_palette_index) as usize;
     let out_idx = tranmap[((dest_idx as usize) << 8) | src_idx] as usize;
     (tables.pal_u32[out_idx], out_idx as u8)
+}
+
+/// Draw one in-bounds sprite post (`cy0..cy1`, one native column) with all
+/// per-sprite slow-path variants (palette-index tracking, brightmaps,
+/// translucency, translation) resolved at compile time. Uses the same row
+/// sampling formula, lookup order, and destination writes as the generic
+/// slow path. Returns the number of pixels written.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn draw_sprite_post_fast<
+    const TRACK: bool,
+    const BRIGHT: bool,
+    const TRANSLUCENT: bool,
+    const HAS_TRANS: bool,
+>(
+    fb: &mut Framebuffer,
+    tables: &ColorTables,
+    patch: &[u8],
+    post_data_start: usize,
+    post_len: usize,
+    post_top_z: f64,
+    cy0: i32,
+    cy1: i32,
+    dst_base: usize,
+    fb_width: usize,
+    vz: f64,
+    half_h: f64,
+    inv_scale_y: f64,
+    trans_id: u8,
+    shade_row: &[u32; 256],
+    shade_index_row: &[u8; 256],
+    bright: BrightLookup<'_, '_>,
+    tranmap: &[u8],
+    raw_row: &[u8],
+) -> u64 {
+    let pixels = fb.pixels.as_mut_ptr();
+    let indices = fb.palette_indices.as_mut_ptr();
+    let mut dst = dst_base;
+    let mut writes = 0u64;
+    for sy in cy0..cy1 {
+        let wz = vz - (((sy as f64) + 0.5) - half_h) * inv_scale_y;
+        let row = floor_to_i32(post_top_z - wz);
+        if row >= 0 && (row as usize) < post_len {
+            let raw_px = patch[post_data_start + (row as usize)];
+            let pal_px = if HAS_TRANS && (0x70..=0x7f).contains(&raw_px) {
+                match trans_id {
+                    1 => raw_px - 0x10, // Indigo/Gray (P2)
+                    2 => raw_px - 0x30, // Brown (P3)
+                    3 => raw_px - 0x50, // Red (P4)
+                    _ => raw_px,
+                }
+            } else {
+                raw_px
+            };
+            let (px, out_idx) = if TRANSLUCENT {
+                // SAFETY: the destination index read has the same bounds as
+                // the pixel store below (`dst` is inside the viewport).
+                let dest_idx = unsafe { *indices.add(dst) };
+                let rr = if BRIGHT && bright.mask[raw_px as usize] != 0 {
+                    bright.raw_row.unwrap_or(raw_row)
+                } else {
+                    raw_row
+                };
+                boom_blend_translucent(tables, tranmap, rr, dest_idx, pal_px)
+            } else if BRIGHT && bright.mask[raw_px as usize] != 0 {
+                (
+                    bright.row[pal_px as usize],
+                    if TRACK {
+                        bright.index_row[pal_px as usize]
+                    } else {
+                        0
+                    },
+                )
+            } else {
+                (
+                    shade_row[pal_px as usize],
+                    if TRACK {
+                        shade_index_row[pal_px as usize]
+                    } else {
+                        0
+                    },
+                )
+            };
+            // SAFETY: all callers pass columns selected by `fast_write` with
+            // `write_second == false`; `cy0..cy1` is clipped to the view and
+            // `dst_base` starts at `(view.y + cy0) * fb_width + dst_x`, so
+            // every strided store (and the pre-write index read for
+            // translucency) stays inside both equal-length pixel buffers.
+            unsafe {
+                *pixels.add(dst) = px;
+            }
+            if TRACK {
+                // SAFETY: same bounds as the pixel store above.
+                unsafe {
+                    *indices.add(dst) = out_idx;
+                }
+            }
+            writes += 1;
+        }
+        dst += fb_width;
+    }
+    writes
+}
+
+/// Runtime dispatch for [`draw_sprite_post_fast`]. Translucency can only be
+/// enabled with palette-index tracking and without sprite translation, so
+/// only the reachable monomorphizations are instantiated.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn draw_sprite_post_fast_dispatch(
+    fb: &mut Framebuffer,
+    tables: &ColorTables,
+    patch: &[u8],
+    post_data_start: usize,
+    post_len: usize,
+    post_top_z: f64,
+    cy0: i32,
+    cy1: i32,
+    dst_base: usize,
+    fb_width: usize,
+    vz: f64,
+    half_h: f64,
+    inv_scale_y: f64,
+    trans_id: u8,
+    shade_row: &[u32; 256],
+    shade_index_row: &[u8; 256],
+    bright: Option<BrightLookup<'_, '_>>,
+    tranmap: Option<&[u8]>,
+    raw_row: Option<&[u8]>,
+    track_indices: bool,
+) -> u64 {
+    let has_trans = trans_id != 0;
+    if !track_indices && tranmap.is_some() {
+        // `use_translucent` requires palette-index tracking; keep a defensive
+        // fallback to the opaque path if a caller violates that invariant.
+    } else if let (Some(tm), Some(rr)) = (tranmap, raw_row) {
+        if let Some(b) = bright {
+            return draw_sprite_post_fast::<true, true, true, false>(
+                fb,
+                tables,
+                patch,
+                post_data_start,
+                post_len,
+                post_top_z,
+                cy0,
+                cy1,
+                dst_base,
+                fb_width,
+                vz,
+                half_h,
+                inv_scale_y,
+                trans_id,
+                shade_row,
+                shade_index_row,
+                b,
+                tm,
+                rr,
+            )
+        } else {
+            return draw_sprite_post_fast::<true, false, true, false>(
+                fb,
+                tables,
+                patch,
+                post_data_start,
+                post_len,
+                post_top_z,
+                cy0,
+                cy1,
+                dst_base,
+                fb_width,
+                vz,
+                half_h,
+                inv_scale_y,
+                trans_id,
+                shade_row,
+                shade_index_row,
+                DUMMY_BRIGHT,
+                tm,
+                rr,
+            );
+        }
+    }
+    {
+        let b = bright.unwrap_or(DUMMY_BRIGHT);
+        let has_bright = bright.is_some();
+        match (track_indices, has_bright, has_trans) {
+            (false, false, false) => draw_sprite_post_fast::<false, false, false, false>(
+                fb,
+                tables,
+                patch,
+                post_data_start,
+                post_len,
+                post_top_z,
+                cy0,
+                cy1,
+                dst_base,
+                fb_width,
+                vz,
+                half_h,
+                inv_scale_y,
+                trans_id,
+                shade_row,
+                shade_index_row,
+                b,
+                &[],
+                &[],
+            ),
+            (false, false, true) => draw_sprite_post_fast::<false, false, false, true>(
+                fb,
+                tables,
+                patch,
+                post_data_start,
+                post_len,
+                post_top_z,
+                cy0,
+                cy1,
+                dst_base,
+                fb_width,
+                vz,
+                half_h,
+                inv_scale_y,
+                trans_id,
+                shade_row,
+                shade_index_row,
+                b,
+                &[],
+                &[],
+            ),
+            (false, true, false) => draw_sprite_post_fast::<false, true, false, false>(
+                fb,
+                tables,
+                patch,
+                post_data_start,
+                post_len,
+                post_top_z,
+                cy0,
+                cy1,
+                dst_base,
+                fb_width,
+                vz,
+                half_h,
+                inv_scale_y,
+                trans_id,
+                shade_row,
+                shade_index_row,
+                b,
+                &[],
+                &[],
+            ),
+            (false, true, true) => draw_sprite_post_fast::<false, true, false, true>(
+                fb,
+                tables,
+                patch,
+                post_data_start,
+                post_len,
+                post_top_z,
+                cy0,
+                cy1,
+                dst_base,
+                fb_width,
+                vz,
+                half_h,
+                inv_scale_y,
+                trans_id,
+                shade_row,
+                shade_index_row,
+                b,
+                &[],
+                &[],
+            ),
+            (true, false, false) => draw_sprite_post_fast::<true, false, false, false>(
+                fb,
+                tables,
+                patch,
+                post_data_start,
+                post_len,
+                post_top_z,
+                cy0,
+                cy1,
+                dst_base,
+                fb_width,
+                vz,
+                half_h,
+                inv_scale_y,
+                trans_id,
+                shade_row,
+                shade_index_row,
+                b,
+                &[],
+                &[],
+            ),
+            (true, false, true) => draw_sprite_post_fast::<true, false, false, true>(
+                fb,
+                tables,
+                patch,
+                post_data_start,
+                post_len,
+                post_top_z,
+                cy0,
+                cy1,
+                dst_base,
+                fb_width,
+                vz,
+                half_h,
+                inv_scale_y,
+                trans_id,
+                shade_row,
+                shade_index_row,
+                b,
+                &[],
+                &[],
+            ),
+            (true, true, false) => draw_sprite_post_fast::<true, true, false, false>(
+                fb,
+                tables,
+                patch,
+                post_data_start,
+                post_len,
+                post_top_z,
+                cy0,
+                cy1,
+                dst_base,
+                fb_width,
+                vz,
+                half_h,
+                inv_scale_y,
+                trans_id,
+                shade_row,
+                shade_index_row,
+                b,
+                &[],
+                &[],
+            ),
+            (true, true, true) => draw_sprite_post_fast::<true, true, false, true>(
+                fb,
+                tables,
+                patch,
+                post_data_start,
+                post_len,
+                post_top_z,
+                cy0,
+                cy1,
+                dst_base,
+                fb_width,
+                vz,
+                half_h,
+                inv_scale_y,
+                trans_id,
+                shade_row,
+                shade_index_row,
+                b,
+                &[],
+                &[],
+            ),
+        }
+    }
 }
 
 /// Exact masked-mid texel row at screen row `y` using the renderer's original
@@ -1646,6 +2670,160 @@ impl ViewRect {
     }
 }
 
+/// Cached resolved border pixels outside the 3D viewport rectangle (the only
+/// region `render_viewport` does not immediately overwrite).
+struct ViewBorderCache {
+    width: usize,
+    height: usize,
+    widescreen: bool,
+    screenblocks: u8,
+    palette: [u32; 256],
+    stage_x: usize,
+    stage_y: usize,
+    stage_w: usize,
+    mid_y0: usize,
+    mid_y1: usize,
+    left_w: usize,
+    right_offset: usize,
+    right_w: usize,
+    top: Vec<u32>,
+    sides: Vec<u32>,
+    bottom: Vec<u32>,
+}
+
+impl ViewBorderCache {
+    fn capture(
+        fb: &Framebuffer,
+        layout: FrameLayout,
+        stage: ContentRect,
+        screenblocks: u8,
+        pal_u32: &[u32; 256],
+    ) -> Self {
+        let view = ViewRect::from_layout(layout, screenblocks);
+        let fb_w = fb.width;
+        let stage_x = stage.x.min(fb_w);
+        let stage_y = stage.y.min(fb.height);
+        let stage_right = stage.right().min(fb_w);
+        let stage_bottom = stage.bottom().min(fb.height);
+        let stage_w = stage_right.saturating_sub(stage_x);
+        let mid_y0 = view.y.clamp(stage_y, stage_bottom);
+        let mid_y1 = (view.y + view.height).clamp(stage_y, stage_bottom);
+        let left_w = view.x.clamp(stage_x, stage_right).saturating_sub(stage_x);
+        let right_x = (view.x + view.width).clamp(stage_x, stage_right);
+        let right_offset = right_x.saturating_sub(stage_x);
+        let right_w = stage_right.saturating_sub(right_x);
+        let pixels = &fb.pixels;
+        let mut top = Vec::new();
+        if stage_w > 0 {
+            top.reserve(mid_y0.saturating_sub(stage_y) * stage_w);
+            for y in stage_y..mid_y0 {
+                let row = y * fb_w + stage_x;
+                top.extend_from_slice(&pixels[row..row + stage_w]);
+            }
+        }
+        let side_row = left_w + right_w;
+        let mut sides = Vec::new();
+        if side_row > 0 {
+            sides.reserve((mid_y1.saturating_sub(mid_y0)) * side_row);
+            for y in mid_y0..mid_y1 {
+                let base = y * fb_w;
+                if left_w > 0 {
+                    let s = base + stage_x;
+                    sides.extend_from_slice(&pixels[s..s + left_w]);
+                }
+                if right_w > 0 {
+                    let s = base + right_x;
+                    sides.extend_from_slice(&pixels[s..s + right_w]);
+                }
+            }
+        }
+        let mut bottom = Vec::new();
+        if stage_w > 0 {
+            bottom.reserve(stage_bottom.saturating_sub(mid_y1) * stage_w);
+            for y in mid_y1..stage_bottom {
+                let row = y * fb_w + stage_x;
+                bottom.extend_from_slice(&pixels[row..row + stage_w]);
+            }
+        }
+        Self {
+            width: fb.width,
+            height: fb.height,
+            widescreen: fb.widescreen,
+            screenblocks,
+            palette: *pal_u32,
+            stage_x,
+            stage_y,
+            stage_w,
+            mid_y0,
+            mid_y1,
+            left_w,
+            right_offset,
+            right_w,
+            top,
+            sides,
+            bottom,
+        }
+    }
+
+    #[inline]
+    fn matches(
+        &self,
+        width: usize,
+        height: usize,
+        widescreen: bool,
+        screenblocks: u8,
+        pal_u32: &[u32; 256],
+    ) -> bool {
+        self.width == width
+            && self.height == height
+            && self.widescreen == widescreen
+            && self.screenblocks == screenblocks
+            && self.palette == *pal_u32
+    }
+
+    fn copy_into(&self, fb: &mut Framebuffer) {
+        let fb_w = fb.width;
+        let pixels = &mut fb.pixels;
+        if self.stage_w > 0 {
+            for (i, src) in self.top.chunks_exact(self.stage_w).enumerate() {
+                let y = self.stage_y + i;
+                let dst = y * fb_w + self.stage_x;
+                pixels[dst..dst + self.stage_w].copy_from_slice(src);
+            }
+        }
+        let side_row = self.left_w + self.right_w;
+        if side_row > 0 {
+            if self.left_w > 0 {
+                for (i, src) in self
+                    .sides
+                    .chunks_exact(side_row)
+                    .enumerate()
+                    .map(|(i, row)| (i, &row[..self.left_w]))
+                {
+                    let y = self.mid_y0 + i;
+                    let dst = y * fb_w + self.stage_x;
+                    pixels[dst..dst + self.left_w].copy_from_slice(src);
+                }
+            }
+            if self.right_w > 0 {
+                for (i, row) in self.sides.chunks_exact(side_row).enumerate() {
+                    let y = self.mid_y0 + i;
+                    let dst = y * fb_w + self.stage_x + self.right_offset;
+                    pixels[dst..dst + self.right_w]
+                        .copy_from_slice(&row[self.left_w..]);
+                }
+            }
+        }
+        if self.stage_w > 0 {
+            for (i, src) in self.bottom.chunks_exact(self.stage_w).enumerate() {
+                let y = self.mid_y1 + i;
+                let dst = y * fb_w + self.stage_x;
+                pixels[dst..dst + self.stage_w].copy_from_slice(src);
+            }
+        }
+    }
+}
+
 /// Vanilla `R_FillBackScreen` (`doom_og/r_draw.c:731-811`): tiled background flat + beveled border.
 pub struct ViewBorder {
     flat: Option<[u8; 4096]>,
@@ -1657,6 +2835,7 @@ pub struct ViewBorder {
     brdr_tr: Option<Vec<u8>>,
     brdr_bl: Option<Vec<u8>>,
     brdr_br: Option<Vec<u8>>,
+    cache: Option<ViewBorderCache>,
 }
 
 impl ViewBorder {
@@ -1674,6 +2853,7 @@ impl ViewBorder {
             brdr_tr: get("BRDR_TR"),
             brdr_bl: get("BRDR_BL"),
             brdr_br: get("BRDR_BR"),
+            cache: None,
         }
     }
 
@@ -1702,7 +2882,62 @@ impl ViewBorder {
     /// Production gameplay border path: identical to `draw`, except the
     /// viewport rectangle (which `render_viewport` unconditionally clears and
     /// redraws immediately afterward) is skipped by the backdrop fill.
+    ///
+    /// The resolved outside-view border is cached for the current layout,
+    /// screenblocks, and active palette; steady-state frames only copy the
+    /// cached strips instead of re-evaluating the backdrop and bevel patches.
     pub fn draw_for_viewport(
+        &mut self,
+        fb: &mut Framebuffer,
+        pal_u32: &[u32; 256],
+        screenblocks: u8,
+    ) {
+        self.draw_for_viewport_region(fb, pal_u32, screenblocks, false);
+    }
+
+    /// Production gameplay border path with a caller-tracked resident flag.
+    /// When `region_intact` is true, the framebuffer still contains the cached
+    /// outside-view border strips and nothing else has written those pixels
+    /// since; a matching cache can then skip the strip copy entirely. On any
+    /// cache mismatch the border is rebuilt and recaptured regardless.
+    pub fn draw_for_viewport_region(
+        &mut self,
+        fb: &mut Framebuffer,
+        pal_u32: &[u32; 256],
+        screenblocks: u8,
+        region_intact: bool,
+    ) {
+        if screenblocks >= 10 {
+            return;
+        }
+        let layout = fb.layout();
+        let stage = layout.gameplay_stage(screenblocks);
+        if let Some(cache) = &self.cache {
+            if cache.matches(
+                fb.width,
+                fb.height,
+                fb.widescreen,
+                screenblocks,
+                pal_u32,
+            ) {
+                if region_intact {
+                    return;
+                }
+                cache.copy_into(fb);
+                return;
+            }
+        }
+        self.draw_for_viewport_uncached(fb, pal_u32, screenblocks);
+        self.cache = Some(ViewBorderCache::capture(
+            fb,
+            layout,
+            stage,
+            screenblocks,
+            pal_u32,
+        ));
+    }
+
+    fn draw_for_viewport_uncached(
         &self,
         fb: &mut Framebuffer,
         pal_u32: &[u32; 256],
@@ -1935,6 +3170,253 @@ struct FakeSector {
     ceilinglightsec: Option<usize>,
 }
 
+/// Per-frame cache of `R_FakeFlat` results keyed by `(sector, back)`.
+/// All inputs (interpolated sector state, view z, player heightsec) are fixed
+/// for the duration of one viewport render, so repeated segments/sprites and
+/// visplane setup in the same sector reuse the exact same result.
+#[derive(Clone, Copy)]
+struct SectorCacheEntry {
+    epoch: u32,
+    sector: FakeSector,
+    floorlight: i16,
+    ceillight: i16,
+}
+
+struct SectorCache {
+    entries: Vec<SectorCacheEntry>,
+    epoch: u32,
+}
+
+impl SectorCache {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            epoch: 0,
+        }
+    }
+
+    fn begin_frame(&mut self, slots: usize) {
+        if self.entries.len() < slots {
+            self.entries.resize(
+                slots,
+                SectorCacheEntry {
+                    epoch: 0,
+                    sector: FakeSector {
+                        floor_height: 0.0,
+                        ceiling_height: 0.0,
+                        floor_pic: [0; 8],
+                        ceiling_pic: [0; 8],
+                        sky_line: None,
+                        light_level: 0,
+                        floor_xoffs: 0.0,
+                        floor_yoffs: 0.0,
+                        ceiling_xoffs: 0.0,
+                        ceiling_yoffs: 0.0,
+                        heightsec: None,
+                        floorlightsec: None,
+                        ceilinglightsec: None,
+                    },
+                    floorlight: 0,
+                    ceillight: 0,
+                },
+            );
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            for entry in &mut self.entries {
+                entry.epoch = 0;
+            }
+            self.epoch = 1;
+        }
+    }
+
+    #[inline]
+    fn get(&self, slot: usize) -> Option<(FakeSector, i16, i16)> {
+        let entry = self.entries.get(slot)?;
+        if entry.epoch == self.epoch {
+            Some((entry.sector, entry.floorlight, entry.ceillight))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn put(&mut self, slot: usize, sector: FakeSector, floorlight: i16, ceillight: i16) {
+        if let Some(entry) = self.entries.get_mut(slot) {
+            *entry = SectorCacheEntry {
+                epoch: self.epoch,
+                sector,
+                floorlight,
+                ceillight,
+            };
+        }
+    }
+}
+
+/// Per-frame cache of the canonical floor/ceiling visplane indices for each
+/// sector. `R_FindPlane` results depend only on frame-invariant sector state,
+/// so repeated subsectors in the same sector reuse the exact same indices.
+#[derive(Clone, Copy)]
+struct SectorPlaneCacheEntry {
+    epoch: u32,
+    floor: Option<usize>,
+    ceil: Option<usize>,
+}
+
+struct SectorPlaneCache {
+    entries: Vec<SectorPlaneCacheEntry>,
+    epoch: u32,
+}
+
+impl SectorPlaneCache {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            epoch: 0,
+        }
+    }
+
+    fn begin_frame(&mut self, slots: usize) {
+        if self.entries.len() < slots {
+            self.entries.resize(
+                slots,
+                SectorPlaneCacheEntry {
+                    epoch: 0,
+                    floor: None,
+                    ceil: None,
+                },
+            );
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            for entry in &mut self.entries {
+                entry.epoch = 0;
+            }
+            self.epoch = 1;
+        }
+    }
+
+    #[inline]
+    fn get(&self, slot: usize) -> Option<(Option<usize>, Option<usize>)> {
+        let entry = self.entries.get(slot)?;
+        if entry.epoch == self.epoch {
+            Some((entry.floor, entry.ceil))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn put(&mut self, slot: usize, floor: Option<usize>, ceil: Option<usize>) {
+        if let Some(entry) = self.entries.get_mut(slot) {
+            *entry = SectorPlaneCacheEntry {
+                epoch: self.epoch,
+                floor,
+                ceil,
+            };
+        }
+    }
+}
+
+const TEX_RESOLVE_CACHE_SIZE: usize = 128;
+
+#[derive(Clone, Copy)]
+struct TexResolveCacheEntry<'a> {
+    valid: bool,
+    raw: u64,
+    level_time: i32,
+    result: Option<(&'a WallTexture, [u8; 8])>,
+}
+
+struct TexResolveCache<'a> {
+    entries: [TexResolveCacheEntry<'a>; TEX_RESOLVE_CACHE_SIZE],
+}
+
+impl<'a> TexResolveCache<'a> {
+    fn new() -> Self {
+        const EMPTY: TexResolveCacheEntry<'static> = TexResolveCacheEntry {
+            valid: false,
+            raw: 0,
+            level_time: 0,
+            result: None,
+        };
+        Self {
+            entries: [EMPTY; TEX_RESOLVE_CACHE_SIZE],
+        }
+    }
+
+    #[inline(always)]
+    fn resolve(
+        &mut self,
+        atlas: &'a TextureAtlas,
+        raw_name: &[u8; 8],
+        level_time: i32,
+    ) -> Option<(&'a WallTexture, [u8; 8])> {
+        if raw_name[0] == 0 || raw_name[0] == b'-' {
+            return None;
+        }
+        let raw = u64::from_le_bytes(*raw_name);
+        let slot = (((raw.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 57) as usize)
+            & (TEX_RESOLVE_CACHE_SIZE - 1);
+        let entry = &self.entries[slot];
+        if entry.valid && entry.raw == raw && entry.level_time == level_time {
+            return entry.result;
+        }
+        self.resolve_slow(atlas, raw_name, raw, slot, level_time)
+    }
+
+    #[inline(never)]
+    fn resolve_slow(
+        &mut self,
+        atlas: &'a TextureAtlas,
+        raw_name: &[u8; 8],
+        raw: u64,
+        slot: usize,
+        level_time: i32,
+    ) -> Option<(&'a WallTexture, [u8; 8])> {
+        let result = atlas
+            .get_texture_animated_resolved(raw_name, level_time)
+            .map(|(resolved, tex)| (tex, resolved));
+        self.entries[slot] = TexResolveCacheEntry {
+            valid: true,
+            raw,
+            level_time,
+            result,
+        };
+        result
+    }
+}
+
+#[inline(never)]
+fn bright_texture_mask<'a>(
+    bm: &'a crate::render::brightmaps::BrightmapSet,
+    resolved: &[u8; 8],
+) -> Option<&'a [u8; 256]> {
+    bm.texture_mask(resolved)
+}
+
+/// Resolve one sidedef texture name through the per-frame cache and attach its
+/// brightmap mask. Kept inline so the hot cache-hit path pays no closure call.
+#[inline(always)]
+fn resolve_wall_tex<'a>(
+    tex_cache: &mut TexResolveCache<'a>,
+    atlas: &'a TextureAtlas,
+    brightmaps: Option<&'a crate::render::brightmaps::BrightmapSet>,
+    raw_name: &[u8; 8],
+    level_time: i32,
+) -> (Option<&'a WallTexture>, Option<&'a [u8; 256]>) {
+    match tex_cache.resolve(atlas, raw_name, level_time) {
+        Some((tex, resolved)) => (
+            Some(tex),
+            match brightmaps {
+                Some(bm) => bright_texture_mask(bm, &resolved),
+                None => None,
+            },
+        ),
+        None => (None, None),
+    }
+}
+
 /// Vanilla `visplane_t` (`r_plane.c`) for deferred floor/ceiling flat rendering.
 struct Visplane {
     height: f64,
@@ -1956,14 +3438,29 @@ struct Visplane {
 
 /// Reusable plane-rendering scratch: per-frame flat ray directions, wrapped
 /// sky columns, row-sweep event lists, and active-column bitsets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SkyColsKey {
+    render_width: usize,
+    half_w_bits: u64,
+    focal_x_bits: u64,
+    angle_per_col_bits: u64,
+    angle_rad_bits: u64,
+    sky_width: usize,
+    transfer_flip: u8,
+    projection: u8,
+}
+
 #[derive(Default)]
 struct PlaneScratch {
     dir_x: Vec<f64>,
     dir_y: Vec<f64>,
     sky_col: Vec<usize>,
     sky_vfactor: Vec<f64>,
+    sky_key: Option<SkyColsKey>,
     head_start: Vec<i32>,
     head_end: Vec<i32>,
+    head_epoch: Vec<u32>,
+    epoch: u32,
     next_start: Vec<i32>,
     next_end: Vec<i32>,
     active_bits: Vec<u64>,
@@ -2009,6 +3506,28 @@ impl PlaneScratch {
         transfer_flip: Option<bool>,
         projection: SkyProjection,
     ) {
+        let key = SkyColsKey {
+            render_width,
+            half_w_bits: half_w.to_bits(),
+            focal_x_bits: focal_x.to_bits(),
+            angle_per_col_bits: angle_per_col.to_bits(),
+            angle_rad_bits: angle_rad.to_bits(),
+            sky_width,
+            transfer_flip: match transfer_flip {
+                None => 0,
+                Some(false) => 1,
+                Some(true) => 2,
+            },
+            projection: match projection {
+                SkyProjection::Cylindrical => 0,
+                SkyProjection::Linear => 1,
+                SkyProjection::Vanilla => 2,
+            },
+        };
+        if self.sky_key == Some(key) {
+            return;
+        }
+        self.sky_key = Some(key);
         self.sky_col.clear();
         self.sky_col.reserve(render_width);
         self.sky_vfactor.clear();
@@ -2062,11 +3581,22 @@ impl PlaneScratch {
         self.active_bits.resize(words, 0);
         let head_len = view_height + 1;
         if self.head_start.len() != head_len {
+            self.head_start.clear();
+            self.head_end.clear();
+            self.head_epoch.clear();
             self.head_start.resize(head_len, -1);
             self.head_end.resize(head_len, -1);
+            self.head_epoch.resize(head_len, 0);
+            self.epoch = 0;
         }
-        self.head_start.fill(-1);
-        self.head_end.fill(-1);
+        // Rows are stamped per plane instead of clearing both full head lists.
+        // Only touched rows need a reset, and the next row event initializes
+        // them lazily in `link_plane_start` / `link_plane_end`.
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.head_epoch.fill(0);
+            self.epoch = 1;
+        }
         // Only columns with a live event are ever reached through a head list;
         // each such column overwrites its next_* slot before linking it, so the
         // link arrays never need a per-plane clear.
@@ -2075,11 +3605,39 @@ impl PlaneScratch {
             self.next_end.resize(render_width, -1);
         }
     }
+
+    #[inline(always)]
+    fn touch_row(&mut self, y: usize) {
+        if self.head_epoch[y] != self.epoch {
+            self.head_epoch[y] = self.epoch;
+            self.head_start[y] = -1;
+            self.head_end[y] = -1;
+        }
+    }
+
+    #[inline(always)]
+    fn link_plane_start(&mut self, x: i32, y: usize) {
+        self.touch_row(y);
+        let xu = x as usize;
+        self.next_start[xu] = self.head_start[y];
+        self.head_start[y] = x;
+    }
+
+    #[inline(always)]
+    fn link_plane_end(&mut self, x: i32, y: usize) {
+        self.touch_row(y);
+        let xu = x as usize;
+        self.next_end[xu] = self.head_end[y];
+        self.head_end[y] = x;
+    }
 }
 
 /// Apply one screen row's start/end column events to the active bitset.
 #[inline]
 fn apply_plane_row_events(ps: &mut PlaneScratch, y: usize) {
+    if ps.head_epoch[y] != ps.epoch {
+        return;
+    }
     let mut x = ps.head_end[y];
     while x >= 0 {
         let xi = x as usize;
@@ -2178,12 +3736,17 @@ fn plane_stats_pixels(
 #[derive(Default)]
 struct DrawSegGrid {
     buckets: Vec<Vec<u32>>,
+    /// Reusable drawseg-id bitset used by `query` to deduplicate without
+    /// sorting the concatenated bucket lists.
+    seen: Vec<u64>,
+    index_count: usize,
 }
 
 impl DrawSegGrid {
-    const BUCKET_WIDTH: usize = 32;
+    const BUCKET_WIDTH: usize = 8;
 
     fn build(&mut self, render_width: usize, drawsegs: &[DrawSeg], masked_only: bool) {
+        self.index_count = drawsegs.len();
         if render_width == 0 {
             for cell in &mut self.buckets {
                 cell.clear();
@@ -2202,6 +3765,12 @@ impl DrawSegGrid {
             if masked_only && ds.masked_seg.is_none() {
                 continue;
             }
+            // Sprite clipping immediately ignores drawsegs that have no
+            // silhouette clip and no masked mid-texture to render behind the
+            // sprite, so omit them from the broadphase entirely.
+            if !ds.sil_top && !ds.sil_bottom && ds.masked_seg.is_none() {
+                continue;
+            }
             let x1 = ds.x1.max(0);
             let x2 = ds.x2.min(max_x);
             if x1 > x2 {
@@ -2215,7 +3784,7 @@ impl DrawSegGrid {
         }
     }
 
-    fn query(&self, x1: i32, x2: i32, render_width: usize, out: &mut Vec<u32>) {
+    fn query(&mut self, x1: i32, x2: i32, render_width: usize, out: &mut Vec<u32>) {
         out.clear();
         if render_width == 0 || self.buckets.is_empty() {
             return;
@@ -2228,11 +3797,29 @@ impl DrawSegGrid {
         }
         let b0 = (x1 as usize) / Self::BUCKET_WIDTH;
         let b1 = (x2 as usize) / Self::BUCKET_WIDTH;
-        for b in b0..=b1.min(self.buckets.len() - 1) {
-            out.extend_from_slice(&self.buckets[b]);
+        let words = (self.index_count + 63) / 64;
+        if self.seen.len() < words {
+            self.seen.resize(words, 0);
         }
-        out.sort_unstable();
-        out.dedup();
+        let seen = &mut self.seen[..words];
+        seen.fill(0);
+        let buckets = &self.buckets;
+        for b in b0..=b1.min(buckets.len() - 1) {
+            for &idx in &buckets[b] {
+                let i = idx as usize;
+                if i < self.index_count {
+                    seen[i >> 6] |= 1u64 << (i & 63);
+                }
+            }
+        }
+        for (wi, &word) in seen.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                out.push((wi * 64 + bit) as u32);
+                bits &= bits - 1;
+            }
+        }
     }
 }
 
@@ -2336,12 +3923,14 @@ pub struct ViewportRenderer {
     sprite_ds_candidates: Vec<u32>,
     /// Per-frame column arenas backing `DrawSeg` ranges. Cleared (capacity
     /// retained) at the start of each viewport render.
-    drawseg_dist: Vec<f64>,
-    drawseg_top_clip: Vec<i32>,
-    drawseg_bot_clip: Vec<i32>,
+    drawseg_cols: Vec<DrawSegCol>,
     drawseg_masked_u: Vec<i32>,
     ceiling_clip: Vec<i32>,
     floor_clip: Vec<i32>,
+    /// Bitset of columns with `ceiling_clip[x] < floor_clip[x]`. Columns close
+    /// monotonically front-to-back, so closed runs can be skipped without
+    /// touching `ceiling_clip`/`floor_clip` state.
+    open_cols: Vec<u64>,
     sprite_vis: Vec<ProjectedSprite>,
     sprite_cliptop: Vec<i32>,
     sprite_clipbot: Vec<i32>,
@@ -2360,6 +3949,10 @@ pub struct ViewportRenderer {
     flat_mips_palette: Option<(usize, usize)>,
     /// Reusable 4-column wall tile scratch for row-major framebuffer flushes.
     wall_batch: WallBatchScratch,
+    /// Per-frame `R_FakeFlat` cache keyed by `(sector, back)`.
+    sector_cache: SectorCache,
+    /// Per-frame canonical floor/ceiling visplane indices per sector.
+    sector_plane_cache: SectorPlaneCache,
 }
 
 impl ViewportRenderer {
@@ -2371,12 +3964,11 @@ impl ViewportRenderer {
             plane_scratch: PlaneScratch::default(),
             drawseg_grid: DrawSegGrid::default(),
             sprite_ds_candidates: Vec::new(),
-            drawseg_dist: Vec::new(),
-            drawseg_top_clip: Vec::new(),
-            drawseg_bot_clip: Vec::new(),
+            drawseg_cols: Vec::new(),
             drawseg_masked_u: Vec::new(),
             ceiling_clip: Vec::new(),
             floor_clip: Vec::new(),
+            open_cols: Vec::new(),
             sprite_vis: Vec::new(),
             sprite_cliptop: Vec::new(),
             sprite_clipbot: Vec::new(),
@@ -2389,6 +3981,8 @@ impl ViewportRenderer {
             flat_mips: HashMap::new(),
             flat_mips_palette: None,
             wall_batch: WallBatchScratch::default(),
+            sector_cache: SectorCache::new(),
+            sector_plane_cache: SectorPlaneCache::new(),
         }
     }
 
@@ -2561,6 +4155,20 @@ enum SpriteSrc {
 
 /// (source, tz, tx, world_x, world_y, world_z)
 type ProjectedSprite = (SpriteSrc, f64, f64, f64, f64, f64);
+
+/// Stable insertion rank of a sprite source (`draw_things` appends things,
+/// missiles, puffs and teleport fogs in ascending index order). Used as the
+/// tie-breaker for equal `tz` so the unstable sort keeps the exact stable
+/// sort draw order without allocating merge scratch.
+#[inline]
+fn sprite_src_order(src: SpriteSrc) -> (u8, usize) {
+    match src {
+        SpriteSrc::Thing(i) => (0, i),
+        SpriteSrc::Missile(i) => (1, i),
+        SpriteSrc::Puff(i) => (2, i),
+        SpriteSrc::TeleportFog(i) => (3, i),
+    }
+}
 
 /// Build render-only vertex coordinates with `P_RemoveSlimeTrails`
 /// (`prboom2/src/p_setup.c:3251-3311`, killough 10/98): split seg vertices
@@ -2808,6 +4416,16 @@ struct DrawSeg {
     masked_light: PreparedScaleLight,
 }
 
+/// Per-column state written by a wall segment and consumed by sprite/masked
+/// clipping. Packing the three fields keeps resize/read/write locality on one
+/// 16-byte entry.
+#[derive(Clone, Copy)]
+struct DrawSegCol {
+    dist: f64,
+    top: i32,
+    bot: i32,
+}
+
 /// Profiling-only viewport counters and sub-pass timings for one rendered frame.
 /// Populated only when `render_viewport` receives `Some(&mut ViewportStats)`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -2885,6 +4503,7 @@ struct RenderCtx<'a> {
     fuzz_ref_height: usize,
     ceiling_clip: &'a mut Vec<i32>,
     floor_clip: &'a mut Vec<i32>,
+    open_cols: &'a mut Vec<u64>,
     solid_cols: usize,
     visplanes: &'a mut Vec<Visplane>,
     visplane_count: &'a mut usize,
@@ -2893,9 +4512,7 @@ struct RenderCtx<'a> {
     drawsegs: &'a mut Vec<DrawSeg>,
     drawseg_grid: &'a mut DrawSegGrid,
     sprite_ds_candidates: &'a mut Vec<u32>,
-    drawseg_dist: &'a mut Vec<f64>,
-    drawseg_top_clip: &'a mut Vec<i32>,
-    drawseg_bot_clip: &'a mut Vec<i32>,
+    drawseg_cols: &'a mut Vec<DrawSegCol>,
     drawseg_masked_u: &'a mut Vec<i32>,
     sprite_vis: &'a mut Vec<ProjectedSprite>,
     sprite_cliptop: &'a mut Vec<i32>,
@@ -2908,11 +4525,15 @@ struct RenderCtx<'a> {
     mapped_lines: &'a mut Vec<bool>,
     flat_mips: &'a mut HashMap<[u8; 8], FlatMips>,
     wall_batch: &'a mut WallBatchScratch,
+    wall_group: WallGroup<'a>,
     aniso_flats: bool,
     /// Active brightmap set (only populated when the user toggle is on).
     brightmaps: Option<&'a crate::render::brightmaps::BrightmapSet>,
     stretch_sky: bool,
     stats: Option<&'a mut ViewportStats>,
+    sector_cache: &'a mut SectorCache,
+    sector_plane_cache: &'a mut SectorPlaneCache,
+    tex_cache: TexResolveCache<'a>,
 }
 
 impl<'a> RenderCtx<'a> {
@@ -2961,9 +4582,30 @@ impl<'a> RenderCtx<'a> {
 
     /// Plain (non-Boom) sector view: frame-interpolated heights and the raw
     /// static flat offsets used by the Vanilla renderer.
-    fn plain_sector(&self, idx: usize) -> FakeSector {
-        let Some(sec) = self.level.sectors.get(idx) else {
-            return FakeSector {
+    fn plain_sector(&mut self, idx: usize) -> FakeSector {
+        let slot = idx.saturating_mul(2);
+        if let Some((sector, _, _)) = self.sector_cache.get(slot) {
+            return sector;
+        }
+        let result = if let Some(sec) = self.level.sectors.get(idx) {
+            let fsec = self.frame.sectors.get(idx);
+            FakeSector {
+                floor_height: fsec.map(|s| s.floor).unwrap_or(0.0),
+                ceiling_height: fsec.map(|s| s.ceiling).unwrap_or(0.0),
+                floor_pic: sec.floor_pic,
+                ceiling_pic: sec.ceiling_pic,
+                sky_line: None,
+                light_level: sec.light_level,
+                floor_xoffs: fixed_to_f64(sec.floor_xoffs),
+                floor_yoffs: fixed_to_f64(sec.floor_yoffs),
+                ceiling_xoffs: fixed_to_f64(sec.ceiling_xoffs),
+                ceiling_yoffs: fixed_to_f64(sec.ceiling_yoffs),
+                heightsec: sec.heightsec,
+                floorlightsec: sec.floorlightsec,
+                ceilinglightsec: sec.ceilinglightsec,
+            }
+        } else {
+            FakeSector {
                 floor_height: 0.0,
                 ceiling_height: 0.0,
                 floor_pic: [0; 8],
@@ -2977,28 +4619,32 @@ impl<'a> RenderCtx<'a> {
                 heightsec: None,
                 floorlightsec: None,
                 ceilinglightsec: None,
-            };
+            }
         };
-        FakeSector {
-            floor_height: self.frame.sector_floor(idx),
-            ceiling_height: self.frame.sector_ceiling(idx),
-            floor_pic: sec.floor_pic,
-            ceiling_pic: sec.ceiling_pic,
-            sky_line: None,
-            light_level: sec.light_level,
-            floor_xoffs: fixed_to_f64(sec.floor_xoffs),
-            floor_yoffs: fixed_to_f64(sec.floor_yoffs),
-            ceiling_xoffs: fixed_to_f64(sec.ceiling_xoffs),
-            ceiling_yoffs: fixed_to_f64(sec.ceiling_yoffs),
-            heightsec: sec.heightsec,
-            floorlightsec: sec.floorlightsec,
-            ceilinglightsec: sec.ceilinglightsec,
-        }
+        self.sector_cache.put(slot, result, 0, 0);
+        result
     }
 
     /// Exact Boom `R_FakeFlat(sec, &tempsec, &floorlight, &ceillight, back)`
     /// (`R_BSP.C:273-355`), using interpolated frame sector heights/offsets.
-    fn fake_flat(&self, sec_idx: usize, back: bool) -> (FakeSector, i16, i16) {
+    #[inline(always)]
+    fn fake_flat(&mut self, sec_idx: usize, back: bool) -> (FakeSector, i16, i16) {
+        // The cache is sized to `2 * sectors.len()` for the current frame, so
+        // a hit already implies `sec_idx` is a valid sector for this map.
+        let slot = sec_idx.saturating_mul(2) + usize::from(back);
+        if let Some(cached) = self.sector_cache.get(slot) {
+            return cached;
+        }
+        self.fake_flat_slow(sec_idx, back, slot)
+    }
+
+    #[inline(never)]
+    fn fake_flat_slow(
+        &mut self,
+        sec_idx: usize,
+        back: bool,
+        slot: usize,
+    ) -> (FakeSector, i16, i16) {
         let Some(sec) = self.level.sectors.get(sec_idx) else {
             let plain = self.plain_sector(sec_idx);
             return (plain, 0, 0);
@@ -3010,35 +4656,46 @@ impl<'a> RenderCtx<'a> {
         };
         let mut floorlight = light_of(sec.floorlightsec, sec.light_level);
         let mut ceillight = light_of(sec.ceilinglightsec, sec.light_level);
+        let fsec = self.frame.sectors.get(sec_idx);
         let mut out = FakeSector {
-            floor_height: self.frame.sector_floor(sec_idx),
-            ceiling_height: self.frame.sector_ceiling(sec_idx),
+            floor_height: fsec.map(|s| s.floor).unwrap_or(0.0),
+            ceiling_height: fsec.map(|s| s.ceiling).unwrap_or(0.0),
             floor_pic: sec.floor_pic,
             ceiling_pic: sec.ceiling_pic,
             sky_line: sec.sky_line,
             light_level: sec.light_level,
-            floor_xoffs: self.frame.sector_floor_xoffs(sec_idx),
-            floor_yoffs: self.frame.sector_floor_yoffs(sec_idx),
-            ceiling_xoffs: self.frame.sector_ceiling_xoffs(sec_idx),
-            ceiling_yoffs: self.frame.sector_ceiling_yoffs(sec_idx),
+            floor_xoffs: fsec.map(|s| s.floor_xoffs).unwrap_or(0.0),
+            floor_yoffs: fsec.map(|s| s.floor_yoffs).unwrap_or(0.0),
+            ceiling_xoffs: fsec.map(|s| s.ceiling_xoffs).unwrap_or(0.0),
+            ceiling_yoffs: fsec.map(|s| s.ceiling_yoffs).unwrap_or(0.0),
             heightsec: sec.heightsec,
             floorlightsec: sec.floorlightsec,
             ceilinglightsec: sec.ceilinglightsec,
         };
         if let Some(hs_idx) = sec.heightsec {
             let Some(s) = self.level.sectors.get(hs_idx) else {
+                self.sector_cache.put(slot, out, floorlight, ceillight);
                 return (out, floorlight, ceillight);
             };
             let player_sec_heightsec = self.view_heightsec;
             let underwater = player_sec_heightsec
-                .map(|phs| self.vz <= self.frame.sector_floor(phs))
+                .map(|phs| {
+                    self.vz
+                        <= self
+                            .frame
+                            .sectors
+                            .get(phs)
+                            .map(|f| f.floor)
+                            .unwrap_or(0.0)
+                })
                 .unwrap_or(false);
-            let s_floor = self.frame.sector_floor(hs_idx);
-            let s_ceil = self.frame.sector_ceiling(hs_idx);
-            let s_floor_x = self.frame.sector_floor_xoffs(hs_idx);
-            let s_floor_y = self.frame.sector_floor_yoffs(hs_idx);
-            let s_ceil_x = self.frame.sector_ceiling_xoffs(hs_idx);
-            let s_ceil_y = self.frame.sector_ceiling_yoffs(hs_idx);
+            let hs_f = self.frame.sectors.get(hs_idx);
+            let s_floor = hs_f.map(|f| f.floor).unwrap_or(0.0);
+            let s_ceil = hs_f.map(|f| f.ceiling).unwrap_or(0.0);
+            let s_floor_x = hs_f.map(|f| f.floor_xoffs).unwrap_or(0.0);
+            let s_floor_y = hs_f.map(|f| f.floor_yoffs).unwrap_or(0.0);
+            let s_ceil_x = hs_f.map(|f| f.ceiling_xoffs).unwrap_or(0.0);
+            let s_ceil_y = hs_f.map(|f| f.ceiling_yoffs).unwrap_or(0.0);
 
             out.floor_height = s_floor;
             out.ceiling_height = s_ceil;
@@ -3047,7 +4704,7 @@ impl<'a> RenderCtx<'a> {
             // !back)) || viewz <= s->floorheight`. The assignments execute
             // whenever `underwater` is true, regardless of `back`.
             let underwater_branch = if underwater {
-                out.floor_height = self.frame.sector_floor(sec_idx);
+                out.floor_height = fsec.map(|f| f.floor).unwrap_or(0.0);
                 out.ceiling_height = s_floor - 1.0;
                 !back
             } else {
@@ -3073,9 +4730,13 @@ impl<'a> RenderCtx<'a> {
                 floorlight = light_of(s.floorlightsec, s.light_level);
                 ceillight = light_of(s.ceilinglightsec, s.light_level);
             } else if let Some(phs) = player_sec_heightsec {
-                if self.vz >= self.frame.sector_ceiling(phs)
-                    && self.frame.sector_ceiling(sec_idx) > s_ceil
-                {
+                let phs_ceil = self
+                    .frame
+                    .sectors
+                    .get(phs)
+                    .map(|f| f.ceiling)
+                    .unwrap_or(0.0);
+                if self.vz >= phs_ceil && fsec.map(|f| f.ceiling).unwrap_or(0.0) > s_ceil {
                     // Above-ceiling hack (`R_FakeFlat`): copy the *original*
                     // sector's ceiling pic/offsets to both planes, then use
                     // the control sector's floor only when it is not sky.
@@ -3091,7 +4752,7 @@ impl<'a> RenderCtx<'a> {
                     out.ceiling_xoffs = orig_ceil_x;
                     out.ceiling_yoffs = orig_ceil_y;
                     if !doom_sim::level::is_sky_flat(&s.floor_pic) {
-                        out.ceiling_height = self.frame.sector_ceiling(sec_idx);
+                        out.ceiling_height = fsec.map(|f| f.ceiling).unwrap_or(0.0);
                         out.floor_pic = s.floor_pic;
                         out.floor_xoffs = s_floor_x;
                         out.floor_yoffs = s_floor_y;
@@ -3102,6 +4763,7 @@ impl<'a> RenderCtx<'a> {
                 }
             }
         }
+        self.sector_cache.put(slot, out, floorlight, ceillight);
         (out, floorlight, ceillight)
     }
 
@@ -3175,9 +4837,25 @@ impl<'a> RenderCtx<'a> {
         let Some((x1, x2_excl)) = pixel_span(min_sx, max_sx, self.render_width as i32) else {
             return false;
         };
-        for x in (x1 as usize)..(x2_excl as usize) {
-            if self.ceiling_clip[x] < self.floor_clip[x] {
-                return true;
+        let lo = x1 as usize;
+        let hi = x2_excl as usize;
+        if lo < hi {
+            let first_word = lo >> 6;
+            let last_word = (hi - 1) >> 6;
+            for wi in first_word..=last_word {
+                let mut bits = self.open_cols[wi];
+                if wi == first_word {
+                    bits &= !0u64 << (lo & 63);
+                }
+                if wi == last_word {
+                    let end = hi & 63;
+                    if end != 0 {
+                        bits &= (1u64 << end) - 1;
+                    }
+                }
+                if bits != 0 {
+                    return true;
+                }
             }
         }
         false
@@ -3320,6 +4998,8 @@ impl<'a> RenderCtx<'a> {
             });
         } else {
             let pl = &mut self.visplanes[idx];
+            let old_minx = pl.minx;
+            let old_maxx = pl.maxx;
             pl.height = height;
             pl.pic = pic;
             pl.is_sky = is_sky;
@@ -3334,8 +5014,16 @@ impl<'a> RenderCtx<'a> {
             if pl.top.len() != len {
                 pl.top.clear();
                 pl.top.resize(len, u16::MAX);
-            } else {
-                pl.top.fill(u16::MAX);
+            } else if old_minx <= old_maxx {
+                // Every prior mark for this visplane lies inside its recorded
+                // `minx..=maxx` span; clearing only that span restores the
+                // u16::MAX sentinel without rewriting the whole screen buffer.
+                let last = len as i32 - 1;
+                let lo = (old_minx + 1).clamp(0, last) as usize;
+                let hi = (old_maxx + 1).clamp(0, last) as usize;
+                if lo <= hi {
+                    pl.top[lo..=hi].fill(u16::MAX);
+                }
             }
             // `bottom[x]` is only read when `top[x] != u16::MAX`, and every
             // write of `top` is paired with `bottom`, so old values never
@@ -3399,33 +5087,9 @@ impl<'a> RenderCtx<'a> {
 
     /// Vanilla `R_CheckPlane` (`r_plane.c:265-324`).
     fn check_plane(&mut self, pl_idx: usize, start: i32, stop: i32) -> usize {
-        let (
-            height,
-            pic,
-            is_sky,
-            sky_line,
-            is_ceil,
-            light_level,
-            xoffs,
-            yoffs,
-            sector_idx,
-            minx,
-            maxx,
-        ) = {
+        let (minx, maxx) = {
             let pl = &self.visplanes[pl_idx];
-            (
-                pl.height,
-                pl.pic,
-                pl.is_sky,
-                pl.sky_line,
-                pl.is_ceil,
-                pl.light_level,
-                pl.xoffs,
-                pl.yoffs,
-                pl.sector_idx,
-                pl.minx,
-                pl.maxx,
-            )
+            (pl.minx, pl.maxx)
         };
         let (intrl, unionl) = if start < minx {
             (minx, start)
@@ -3441,15 +5105,11 @@ impl<'a> RenderCtx<'a> {
         let mut overlap = false;
         if intrl <= intrh {
             let pl = &self.visplanes[pl_idx];
-            for x in intrl..=intrh {
-                let idx = x + 1;
-                if idx < 0 || (idx as usize) >= pl.top.len() {
-                    continue;
-                }
-                if pl.top[idx as usize] != u16::MAX {
-                    overlap = true;
-                    break;
-                }
+            let last = pl.top.len() as i32 - 1;
+            let lo = (intrl + 1).clamp(0, last) as usize;
+            let hi = (intrh + 1).clamp(0, last) as usize;
+            if lo <= hi && plane_span_marked(&pl.top[lo..=hi]) {
+                overlap = true;
             }
         }
 
@@ -3460,6 +5120,30 @@ impl<'a> RenderCtx<'a> {
             return pl_idx;
         }
 
+        let (
+            height,
+            pic,
+            is_sky,
+            sky_line,
+            is_ceil,
+            light_level,
+            xoffs,
+            yoffs,
+            sector_idx,
+        ) = {
+            let pl = &self.visplanes[pl_idx];
+            (
+                pl.height,
+                pl.pic,
+                pl.is_sky,
+                pl.sky_line,
+                pl.is_ceil,
+                pl.light_level,
+                pl.xoffs,
+                pl.yoffs,
+                pl.sector_idx,
+            )
+        };
         let idx = *self.visplane_count;
         self.reset_visplane(
             idx, height, pic, is_sky, sky_line, is_ceil, light_level, xoffs, yoffs,
@@ -3558,6 +5242,14 @@ impl<'a> RenderCtx<'a> {
         let pixels = &mut self.fb.pixels;
         let pixel_indices = &mut self.fb.palette_indices;
         let visplanes = &self.visplanes;
+        let level_time = level.level_time;
+        const FLAT_RESOLVE_CACHE_SIZE: usize = 64;
+        let mut flat_resolve_cache: [(
+            bool,
+            u64,
+            i32,
+            Option<([u8; 8], &[u8; 4096])>,
+        ); FLAT_RESOLVE_CACHE_SIZE] = [(false, 0, 0, None); FLAT_RESOLVE_CACHE_SIZE];
         for i in 0..plane_count {
             let minx = visplanes[i].minx;
             let maxx = visplanes[i].maxx;
@@ -3580,17 +5272,27 @@ impl<'a> RenderCtx<'a> {
             let flat_entry: Option<([u8; 8], &[u8; 4096])> = if is_sky {
                 None
             } else {
-                atlas
-                    .get_flat_animated(&pic, level.level_time)
-                    .or_else(|| {
-                        let svis = rmap.sectors.get(sec_idx)?;
-                        let base = if is_ceil {
-                            svis.ceil_flat.as_ref()
-                        } else {
-                            svis.floor_flat.as_ref()
-                        }?;
-                        Some((normalize_name(&pic), base))
-                    })
+                let raw_key = u64::from_le_bytes(pic);
+                let slot = (((raw_key.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 58) as usize)
+                    & (FLAT_RESOLVE_CACHE_SIZE - 1);
+                let cached = flat_resolve_cache[slot];
+                if cached.0 && cached.1 == raw_key && cached.2 == level_time {
+                    cached.3
+                } else {
+                    let resolved = atlas
+                        .get_flat_animated(&pic, level_time)
+                        .or_else(|| {
+                            let svis = rmap.sectors.get(sec_idx)?;
+                            let base = if is_ceil {
+                                svis.ceil_flat.as_ref()
+                            } else {
+                                svis.floor_flat.as_ref()
+                            }?;
+                            Some((normalize_name(&pic), base))
+                        });
+                    flat_resolve_cache[slot] = (true, raw_key, level_time, resolved);
+                    resolved
+                }
             };
             let flat_mask = flat_entry
                 .and_then(|(key, _)| brightmaps.and_then(|bm| bm.flat_mask(&key)));
@@ -3649,10 +5351,8 @@ impl<'a> RenderCtx<'a> {
                         if y0 >= y1 {
                             continue;
                         }
-                        ps.next_start[xu] = ps.head_start[y0 as usize];
-                        ps.head_start[y0 as usize] = x;
-                        ps.next_end[xu] = ps.head_end[y1 as usize];
-                        ps.head_end[y1 as usize] = x;
+                        ps.link_plane_start(x, y0 as usize);
+                        ps.link_plane_end(x, y1 as usize);
                         y_lo = y_lo.min(y0);
                         y_hi = y_hi.max(y1);
                     }
@@ -3711,8 +5411,14 @@ impl<'a> RenderCtx<'a> {
                 }
                 let sky_fallback_idx: usize = if sky_tex.is_some() { 0 } else { 196 };
                 let sky_height = sky.map(|t| t.height).unwrap_or(0);
+                let sky_height_mask = sky_height.wrapping_sub(1);
+                let sky_height_pow2 = sky_height.is_power_of_two();
                 let sky_columns = sky.map(|t| t.columns.as_slice()).unwrap_or(&[]);
                 let cylindrical = sky_projection == SkyProjection::Cylindrical;
+                let sky_color_row: &[u32; 256] =
+                    fixed_sky_row.unwrap_or(&tables.pal_u32);
+                let sky_index_row: &[u8; 256] =
+                    fixed_sky_index_row.unwrap_or(&IDENTITY_INDEX_ROW);
                 for y in y_lo..y_hi {
                     apply_plane_row_events(&mut ps, y as usize);
                     let v = sky_texture_row(y as usize, centery, sky_vscale, sky_mid);
@@ -3743,57 +5449,47 @@ impl<'a> RenderCtx<'a> {
                                 }
                                 let start_native = view_x + xs;
                                 let end_native = view_x + end_clip;
+                                let len = end_native - start_native;
                                 let dst = &mut row[start_native..end_native];
                                 if TRACK_INDICES {
                                     let dst_idx = &mut row_idx[start_native..end_native];
-                                    for (off, (dst_px, dst_pal)) in
-                                        dst.iter_mut().zip(dst_idx.iter_mut()).enumerate()
-                                    {
-                                        let x = xs + off;
-                                        let sky_y = if cylindrical {
-                                            wrap_texture_v(
-                                                sky_row_at_delta(
-                                                    sky_delta,
-                                                    sky_mid,
-                                                    sky_vfactor[x],
-                                                ),
-                                                sky_height,
-                                            )
-                                        } else {
-                                            sky_y
-                                        };
-                                        let src = columns[sky_col[x] * sky_height + sky_y];
-                                        let out_idx = match fixed_sky_index_row {
-                                            Some(r) => r[src as usize],
-                                            None => src,
-                                        };
-                                        *dst_px = match fixed_sky_row {
-                                            Some(r) => r[src as usize],
-                                            None => tables.pal_u32[src as usize],
-                                        };
-                                        *dst_pal = out_idx;
-                                    }
+                                    draw_sky_window::<true>(
+                                        xs,
+                                        len,
+                                        cylindrical,
+                                        sky_height_pow2,
+                                        sky_delta,
+                                        sky_mid,
+                                        sky_y,
+                                        sky_vfactor,
+                                        sky_col,
+                                        columns,
+                                        sky_height,
+                                        sky_height_mask,
+                                        dst,
+                                        dst_idx,
+                                        sky_color_row,
+                                        sky_index_row,
+                                    );
                                 } else {
-                                    for (off, dst_px) in dst.iter_mut().enumerate() {
-                                        let x = xs + off;
-                                        let sky_y = if cylindrical {
-                                            wrap_texture_v(
-                                                sky_row_at_delta(
-                                                    sky_delta,
-                                                    sky_mid,
-                                                    sky_vfactor[x],
-                                                ),
-                                                sky_height,
-                                            )
-                                        } else {
-                                            sky_y
-                                        };
-                                        let src = columns[sky_col[x] * sky_height + sky_y];
-                                        *dst_px = match fixed_sky_row {
-                                            Some(r) => r[src as usize],
-                                            None => tables.pal_u32[src as usize],
-                                        };
-                                    }
+                                    draw_sky_window::<false>(
+                                        xs,
+                                        len,
+                                        cylindrical,
+                                        sky_height_pow2,
+                                        sky_delta,
+                                        sky_mid,
+                                        sky_y,
+                                        sky_vfactor,
+                                        sky_col,
+                                        columns,
+                                        sky_height,
+                                        sky_height_mask,
+                                        dst,
+                                        &mut [],
+                                        sky_color_row,
+                                        sky_index_row,
+                                    );
                                 }
                             } else {
                                 for x in xs..=xe {
@@ -3814,36 +5510,22 @@ impl<'a> RenderCtx<'a> {
                                         sky_y
                                     };
                                     let src = columns[sky_col[x] * sky_height + sky_y];
-                                    let out_idx = match fixed_sky_index_row {
-                                        Some(r) => r[src as usize],
-                                        None => src,
-                                    };
-                                    let px = match fixed_sky_row {
-                                        Some(r) => r[src as usize],
-                                        None => tables.pal_u32[src as usize],
-                                    };
+                                    let px = sky_color_row[src as usize];
                                     row[dst_x] = px;
                                     if TRACK_INDICES {
-                                        row_idx[dst_x] = out_idx;
+                                        row_idx[dst_x] = sky_index_row[src as usize];
                                     }
                                     if dst_x + 1 < fb_width {
                                         row[dst_x + 1] = px;
                                         if TRACK_INDICES {
-                                            row_idx[dst_x + 1] = out_idx;
+                                            row_idx[dst_x + 1] = sky_index_row[src as usize];
                                         }
                                     }
                                 }
                             }
                         } else {
                             let src = sky_fallback_idx;
-                            let out_idx = match fixed_sky_index_row {
-                                Some(r) => r[src],
-                                None => src as u8,
-                            };
-                            let px = match fixed_sky_row {
-                                Some(r) => r[src],
-                                None => tables.pal_u32[src],
-                            };
+                            let px = sky_color_row[src];
                             let start_native = view_x + (xs << detail_shift);
                             let end_native = view_x + ((xe + 1) << detail_shift);
                             let s = start_native.min(fb_width);
@@ -3851,7 +5533,7 @@ impl<'a> RenderCtx<'a> {
                             if s < e {
                                 row[s..e].fill(px);
                                 if TRACK_INDICES {
-                                    row_idx[s..e].fill(out_idx);
+                                    row_idx[s..e].fill(sky_index_row[src]);
                                 }
                             }
                         }
@@ -4020,68 +5702,60 @@ impl<'a> RenderCtx<'a> {
                                 let dst_idx = &mut row_idx[start_native..end_native];
                                 let dx_run = &dir_x[xs..end_clip];
                                 let dy_run = &dir_y[xs..end_clip];
-                                // Copy outer captures into closure-local SSA values so the
-                                // inner pixel loop keeps them in XMM registers instead of
-                                // reloading the closure environment each pixel.
-                                let vx_run = plane_vx;
-                                let neg_vy = plane_neg_vy;
-                                let dist_run = dist;
-                                let row_run = row_ref;
-                                let index_run = index_row;
-                                let mut dst_chunks = dst.chunks_exact_mut(4);
-                                let mut dst_idx_chunks = dst_idx.chunks_exact_mut(4);
-                                let mut dx_chunks = dx_run.chunks_exact(4);
-                                let mut dy_chunks = dy_run.chunks_exact(4);
-                                for (((dst4, idx4), dx4), dy4) in (&mut dst_chunks)
-                                    .zip(&mut dst_idx_chunks)
-                                    .zip(&mut dx_chunks)
-                                    .zip(&mut dy_chunks)
-                                {
-                                    let (p0, i0) = sample_flat_pixel(
-                                        f, row_run, index_run, bright, vx_run, neg_vy, dx4[0],
-                                        dy4[0], dist_run,
-                                    );
-                                    let (p1, i1) = sample_flat_pixel(
-                                        f, row_run, index_run, bright, vx_run, neg_vy, dx4[1],
-                                        dy4[1], dist_run,
-                                    );
-                                    let (p2, i2) = sample_flat_pixel(
-                                        f, row_run, index_run, bright, vx_run, neg_vy, dx4[2],
-                                        dy4[2], dist_run,
-                                    );
-                                    let (p3, i3) = sample_flat_pixel(
-                                        f, row_run, index_run, bright, vx_run, neg_vy, dx4[3],
-                                        dy4[3], dist_run,
-                                    );
-                                    dst4[0] = p0;
-                                    dst4[1] = p1;
-                                    dst4[2] = p2;
-                                    dst4[3] = p3;
-                                    if TRACK_INDICES {
-                                        idx4[0] = i0;
-                                        idx4[1] = i1;
-                                        idx4[2] = i2;
-                                        idx4[3] = i3;
-                                    }
-                                }
-                                let dst_tail = dst_chunks.into_remainder();
-                                let idx_tail = dst_idx_chunks.into_remainder();
-                                let dx_tail = dx_chunks.remainder();
-                                let dy_tail = dy_chunks.remainder();
-                                for (((dst_px, dst_idx_px), &dx), &dy) in dst_tail
-                                    .iter_mut()
-                                    .zip(idx_tail)
-                                    .zip(dx_tail)
-                                    .zip(dy_tail)
-                                {
-                                    let (px, out_idx) = sample_flat_pixel(
-                                        f, row_run, index_run, bright, vx_run, neg_vy, dx, dy,
-                                        dist_run,
-                                    );
-                                    *dst_px = px;
-                                    if TRACK_INDICES {
-                                        *dst_idx_px = out_idx;
-                                    }
+                                let no_bright = DUMMY_BRIGHT;
+                                match (bright, TRACK_INDICES) {
+                                    (None, false) => render_flat_row::<false, false>(
+                                        f,
+                                        row_ref,
+                                        index_row,
+                                        &no_bright,
+                                        plane_vx,
+                                        plane_neg_vy,
+                                        dist,
+                                        dst,
+                                        dst_idx,
+                                        dx_run,
+                                        dy_run,
+                                    ),
+                                    (Some(b), false) => render_flat_row::<true, false>(
+                                        f,
+                                        row_ref,
+                                        index_row,
+                                        &b,
+                                        plane_vx,
+                                        plane_neg_vy,
+                                        dist,
+                                        dst,
+                                        dst_idx,
+                                        dx_run,
+                                        dy_run,
+                                    ),
+                                    (None, true) => render_flat_row::<false, true>(
+                                        f,
+                                        row_ref,
+                                        index_row,
+                                        &no_bright,
+                                        plane_vx,
+                                        plane_neg_vy,
+                                        dist,
+                                        dst,
+                                        dst_idx,
+                                        dx_run,
+                                        dy_run,
+                                    ),
+                                    (Some(b), true) => render_flat_row::<true, true>(
+                                        f,
+                                        row_ref,
+                                        index_row,
+                                        &b,
+                                        plane_vx,
+                                        plane_neg_vy,
+                                        dist,
+                                        dst,
+                                        dst_idx,
+                                        dx_run,
+                                        dy_run,
+                                    ),
                                 }
                             } else {
                                 for x in xs..=xe {
@@ -4165,105 +5839,109 @@ impl<'a> RenderCtx<'a> {
         if let Some(v) = self.visited_sectors.get_mut(front_sec_idx) {
             *v = true;
         }
-        if self.is_boom {
-            let (fake, floorlight, ceillight) = self.fake_flat(front_sec_idx, false);
-            let floor_sky_control = fake.heightsec.is_some_and(|hs| {
-                self.level
-                    .sectors
-                    .get(hs)
-                    .is_some_and(|s| doom_sim::level::is_sky_flat(&s.ceiling_pic))
-            });
-            let ceil_sky_control = fake.heightsec.is_some_and(|hs| {
-                self.level
-                    .sectors
-                    .get(hs)
-                    .is_some_and(|s| doom_sim::level::is_sky_flat(&s.floor_pic))
-            });
-            let floor_is_sky = doom_sim::level::is_sky_flat(&fake.floor_pic);
-            let ceil_is_sky = doom_sim::level::is_sky_flat(&fake.ceiling_pic);
-            let floorplane = if fake.floor_height < self.vz || floor_sky_control {
-                Some(self.find_plane(
-                    fake.floor_height,
-                    fake.floor_pic,
-                    floor_is_sky,
-                    fake.sky_line,
-                    false,
-                    floorlight,
-                    fake.floor_xoffs,
-                    fake.floor_yoffs,
-                    front_sec_idx,
-                ))
-            } else {
-                None
-            };
-            let ceilingplane =
-                if fake.ceiling_height > self.vz || ceil_is_sky || ceil_sky_control {
+        let (floorplane, ceilingplane) = if let Some(cached) =
+            self.sector_plane_cache.get(front_sec_idx)
+        {
+            cached
+        } else {
+            let planes = if self.is_boom {
+                let (fake, floorlight, ceillight) = self.fake_flat(front_sec_idx, false);
+                let floor_sky_control = fake.heightsec.is_some_and(|hs| {
+                    self.level
+                        .sectors
+                        .get(hs)
+                        .is_some_and(|s| doom_sim::level::is_sky_flat(&s.ceiling_pic))
+                });
+                let ceil_sky_control = fake.heightsec.is_some_and(|hs| {
+                    self.level
+                        .sectors
+                        .get(hs)
+                        .is_some_and(|s| doom_sim::level::is_sky_flat(&s.floor_pic))
+                });
+                let floor_is_sky = doom_sim::level::is_sky_flat(&fake.floor_pic);
+                let ceil_is_sky = doom_sim::level::is_sky_flat(&fake.ceiling_pic);
+                let floorplane = if fake.floor_height < self.vz || floor_sky_control {
                     Some(self.find_plane(
-                        fake.ceiling_height,
-                        fake.ceiling_pic,
-                        ceil_is_sky,
+                        fake.floor_height,
+                        fake.floor_pic,
+                        floor_is_sky,
                         fake.sky_line,
-                        true,
-                        ceillight,
-                        fake.ceiling_xoffs,
-                        fake.ceiling_yoffs,
+                        false,
+                        floorlight,
+                        fake.floor_xoffs,
+                        fake.floor_yoffs,
                         front_sec_idx,
                     ))
                 } else {
                     None
                 };
-            for i in first..first.saturating_add(count).min(self.rmap.segs.len()) {
-                self.render_seg(i, floorplane, ceilingplane);
-                if self.solid_cols >= self.render_width {
-                    return;
-                }
-            }
-            return;
-        }
-        let front_sec = &self.level.sectors[front_sec_idx];
-        let front_floor_f = self.frame.sector_floor(front_sec_idx);
-        let front_ceil_f = self.frame.sector_ceiling(front_sec_idx);
-        let floor_pic = front_sec.floor_pic;
-        let ceil_pic = front_sec.ceiling_pic;
-        let ceil_is_sky = doom_sim::level::is_sky_flat(&ceil_pic);
-        let floor_xoffs = fixed_to_f64(front_sec.floor_xoffs);
-        let floor_yoffs = fixed_to_f64(front_sec.floor_yoffs);
-        let ceil_xoffs = fixed_to_f64(front_sec.ceiling_xoffs);
-        let ceil_yoffs = fixed_to_f64(front_sec.ceiling_yoffs);
-        let light_level = front_sec.light_level;
+                let ceilingplane =
+                    if fake.ceiling_height > self.vz || ceil_is_sky || ceil_sky_control {
+                        Some(self.find_plane(
+                            fake.ceiling_height,
+                            fake.ceiling_pic,
+                            ceil_is_sky,
+                            fake.sky_line,
+                            true,
+                            ceillight,
+                            fake.ceiling_xoffs,
+                            fake.ceiling_yoffs,
+                            front_sec_idx,
+                        ))
+                    } else {
+                        None
+                    };
+                (floorplane, ceilingplane)
+            } else {
+                let front_sec = &self.level.sectors[front_sec_idx];
+                let front_floor_f = self.frame.sector_floor(front_sec_idx);
+                let front_ceil_f = self.frame.sector_ceiling(front_sec_idx);
+                let floor_pic = front_sec.floor_pic;
+                let ceil_pic = front_sec.ceiling_pic;
+                let ceil_is_sky = doom_sim::level::is_sky_flat(&ceil_pic);
+                let floor_xoffs = fixed_to_f64(front_sec.floor_xoffs);
+                let floor_yoffs = fixed_to_f64(front_sec.floor_yoffs);
+                let ceil_xoffs = fixed_to_f64(front_sec.ceiling_xoffs);
+                let ceil_yoffs = fixed_to_f64(front_sec.ceiling_yoffs);
+                let light_level = front_sec.light_level;
 
-        let floorplane = if front_floor_f < self.vz {
-            let floor_is_sky = doom_sim::level::is_sky_flat(&floor_pic);
-            Some(self.find_plane(
-                front_floor_f,
-                floor_pic,
-                floor_is_sky,
-                None,
-                false,
-                light_level,
-                floor_xoffs,
-                floor_yoffs,
-                front_sec_idx,
-            ))
-        } else {
-            None
+                let floorplane = if front_floor_f < self.vz {
+                    let floor_is_sky = doom_sim::level::is_sky_flat(&floor_pic);
+                    Some(self.find_plane(
+                        front_floor_f,
+                        floor_pic,
+                        floor_is_sky,
+                        None,
+                        false,
+                        light_level,
+                        floor_xoffs,
+                        floor_yoffs,
+                        front_sec_idx,
+                    ))
+                } else {
+                    None
+                };
+                let ceilingplane = if front_ceil_f > self.vz || ceil_is_sky {
+                    Some(self.find_plane(
+                        front_ceil_f,
+                        ceil_pic,
+                        ceil_is_sky,
+                        None,
+                        true,
+                        light_level,
+                        ceil_xoffs,
+                        ceil_yoffs,
+                        front_sec_idx,
+                    ))
+                } else {
+                    None
+                };
+                (floorplane, ceilingplane)
+            };
+            self.sector_plane_cache
+                .put(front_sec_idx, planes.0, planes.1);
+            planes
         };
-        let ceilingplane = if front_ceil_f > self.vz || ceil_is_sky {
-            Some(self.find_plane(
-                front_ceil_f,
-                ceil_pic,
-                ceil_is_sky,
-                None,
-                true,
-                light_level,
-                ceil_xoffs,
-                ceil_yoffs,
-                front_sec_idx,
-            ))
-        } else {
-            None
-        };
-
         for i in first..first.saturating_add(count).min(self.rmap.segs.len()) {
             self.render_seg(i, floorplane, ceilingplane);
             if self.solid_cols >= self.render_width {
@@ -4272,6 +5950,7 @@ impl<'a> RenderCtx<'a> {
         }
     }
 
+    #[inline]
     fn render_seg(
         &mut self,
         seg_idx: usize,
@@ -4283,37 +5962,6 @@ impl<'a> RenderCtx<'a> {
         }
         let seg = &self.rmap.segs[seg_idx];
         let is_boom = self.is_boom;
-        let front = if is_boom {
-            self.fake_flat(seg.front_sector, false).0
-        } else {
-            self.plain_sector(seg.front_sector)
-        };
-        let front_floor = front.floor_height;
-        let front_ceil = front.ceiling_height;
-        let front_ceil_is_sky = doom_sim::level::is_sky_flat(&front.ceiling_pic);
-        let front_light_level = front.light_level;
-        let front_heightsec = if is_boom { front.heightsec } else { None };
-
-        // Boom `tick_scroll` mutates sidedef offsets directly; vanilla keeps
-        // its render-time special-48 scroll approximation unchanged.
-        let (scroll, row_offset) = if is_boom {
-            let (raw_tex, raw_row) = self
-                .level
-                .sides
-                .get(seg.side_idx)
-                .map(|s| (fixed_to_f64(s.texture_offset), fixed_to_f64(s.row_offset)))
-                .unwrap_or((seg.initial_texture_offset, seg.row_offset));
-            let cur_tex = self.frame.side_texture_offset(seg.side_idx, raw_tex);
-            let cur_row = self.frame.side_row_offset(seg.side_idx, raw_row);
-            (cur_tex - seg.initial_texture_offset, cur_row)
-        } else {
-            let scroll = if seg.scrolls {
-                self.frame.render_level_time
-            } else {
-                0.0
-            };
-            (scroll, seg.row_offset)
-        };
 
         // Transform endpoints into camera space (tz = forward, tx = right)
         let dx1 = seg.x1 - self.vx;
@@ -4322,11 +5970,18 @@ impl<'a> RenderCtx<'a> {
         let dy2 = seg.y2 - self.vy;
 
         let mut tz1 = dx1 * self.cos_a + dy1 * self.sin_a;
-        let mut tx1 = dx1 * self.sin_a - dy1 * self.cos_a;
         let mut tz2 = dx2 * self.cos_a + dy2 * self.sin_a;
+        // Reject fully-behind segments before paying for the lateral transform.
+        if tz1 < 0.05 && tz2 < 0.05 {
+            return;
+        }
+        let mut tx1 = dx1 * self.sin_a - dy1 * self.cos_a;
         let mut tx2 = dx2 * self.sin_a - dy2 * self.cos_a;
-        let mut u1 = seg.u_start + scroll;
-        let mut u2 = seg.u_end + scroll;
+        // Defer texture-coordinate clipping until the segment is actually
+        // visible. Store the exact clip factors so replaying the same f64
+        // updates in order yields bit-identical `u1`/`u2`.
+        let mut u_clips: [(bool, f64); 3] = [(false, 0.0); 3];
+        let mut u_clip_len = 0usize;
 
         // Clip against the horizontal frustum planes and a tiny near epsilon
         // (tz >= 0.05). The frustum slope is `half_w / focal_x` (90 degrees at
@@ -4348,12 +6003,14 @@ impl<'a> RenderCtx<'a> {
                 let t = d1 / (d1 - d2);
                 tx1 += t * (tx2 - tx1);
                 tz1 += t * (tz2 - tz1);
-                u1 += t * (u2 - u1);
+                u_clips[u_clip_len] = (true, t);
+                u_clip_len += 1;
             } else if d2 < 0.0 {
                 let t = d2 / (d2 - d1);
                 tx2 += t * (tx1 - tx2);
                 tz2 += t * (tz1 - tz2);
-                u2 += t * (u1 - u2);
+                u_clips[u_clip_len] = (false, t);
+                u_clip_len += 1;
             }
         }
         // Right plane: slope * tz - tx >= 0
@@ -4367,12 +6024,14 @@ impl<'a> RenderCtx<'a> {
                 let t = d1 / (d1 - d2);
                 tx1 += t * (tx2 - tx1);
                 tz1 += t * (tz2 - tz1);
-                u1 += t * (u2 - u1);
+                u_clips[u_clip_len] = (true, t);
+                u_clip_len += 1;
             } else if d2 < 0.0 {
                 let t = d2 / (d2 - d1);
                 tx2 += t * (tx1 - tx2);
                 tz2 += t * (tz1 - tz2);
-                u2 += t * (u1 - u2);
+                u_clips[u_clip_len] = (false, t);
+                u_clip_len += 1;
             }
         }
         // Near plane: tz >= NEAR
@@ -4382,12 +6041,14 @@ impl<'a> RenderCtx<'a> {
         if tz1 < NEAR {
             let t = (NEAR - tz1) / (tz2 - tz1);
             tx1 += t * (tx2 - tx1);
-            u1 += t * (u2 - u1);
+            u_clips[u_clip_len] = (true, t);
+            u_clip_len += 1;
             tz1 = NEAR;
         } else if tz2 < NEAR {
             let t = (NEAR - tz2) / (tz1 - tz2);
             tx2 += t * (tx1 - tx2);
-            u2 += t * (u1 - u2);
+            u_clips[u_clip_len] = (false, t);
+            u_clip_len += 1;
             tz2 = NEAR;
         }
 
@@ -4396,9 +6057,18 @@ impl<'a> RenderCtx<'a> {
         let focal_x = self.focal_x_render;
         let focal_y = self.focal_y;
 
+        // Backface cull: in Doom, front-facing segs run left-to-right (sx1 < sx2).
+        // Both tz are above NEAR here, so `sx1 >= sx2` is equivalent to
+        // `tx1 * tz2 >= tx2 * tz1`. Reject clear backfaces before the two
+        // perspective divisions; near-ties still use the exact path below.
+        let lhs = tx1 * tz2;
+        let rhs = tx2 * tz1;
+        let margin = lhs.abs().max(rhs.abs()).max(1.0) * 1e-9;
+        if lhs - rhs > margin {
+            return;
+        }
         let sx1 = half_w + (tx1 * focal_x) / tz1;
         let sx2 = half_w + (tx2 * focal_x) / tz2;
-        // Backface cull: in Doom, front-facing segs run left-to-right (sx1 < sx2)
         if sx1 >= sx2 {
             return;
         }
@@ -4411,6 +6081,70 @@ impl<'a> RenderCtx<'a> {
         };
         let ix2 = ix2_excl - 1;
 
+        // If every column in this segment's screen span is already fully
+        // occluded by previously drawn geometry, the column loop below would
+        // skip them all. Reject before resolving sector/texture state and
+        // resizing the drawseg column arrays.
+        {
+            let lo = ix1 as usize;
+            let hi = ix2 as usize;
+            let first_word = lo >> 6;
+            let last_word = hi >> 6;
+            let mut any_open = false;
+            for wi in first_word..=last_word {
+                let base = wi << 6;
+                let word_lo = lo.max(base);
+                let word_hi = (hi + 1).min(base + 64);
+                let mut word = self.open_cols[wi];
+                let shift_lo = word_lo - base;
+                if shift_lo != 0 {
+                    word &= !0u64 << shift_lo;
+                }
+                let shift_hi = word_hi - base;
+                if shift_hi < 64 {
+                    word &= (1u64 << shift_hi) - 1;
+                }
+                if word != 0 {
+                    any_open = true;
+                    break;
+                }
+            }
+            if !any_open {
+                return;
+            }
+        }
+
+        // Boom `tick_scroll` mutates sidedef offsets directly; vanilla keeps
+        // its render-time special-48 scroll approximation unchanged. Resolve
+        // scroll and row offset only for visible segments.
+        let (scroll, row_offset) = if is_boom {
+            let (cur_tex, cur_row) = if let Some(s) = self.frame.sides.get(seg.side_idx) {
+                (s.texture_offset, s.row_offset)
+            } else {
+                match self.level.sides.get(seg.side_idx) {
+                    Some(s) => (fixed_to_f64(s.texture_offset), fixed_to_f64(s.row_offset)),
+                    None => (seg.initial_texture_offset, seg.row_offset),
+                }
+            };
+            (cur_tex - seg.initial_texture_offset, cur_row)
+        } else {
+            let scroll = if seg.scrolls {
+                self.frame.render_level_time
+            } else {
+                0.0
+            };
+            (scroll, seg.row_offset)
+        };
+        let mut u1 = seg.u_start + scroll;
+        let mut u2 = seg.u_end + scroll;
+        for &(is_u1, t) in &u_clips[..u_clip_len] {
+            if is_u1 {
+                u1 += t * (u2 - u1);
+            } else {
+                u2 += t * (u1 - u2);
+            }
+        }
+
         let span = (sx2 - sx1).max(1e-6);
         let inv_z1 = 1.0 / tz1;
         let inv_z2 = 1.0 / tz2;
@@ -4418,6 +6152,20 @@ impl<'a> RenderCtx<'a> {
         let uz2 = u2 * inv_z2;
         let inv_z_span = inv_z2 - inv_z1;
         let u_span = uz2 - uz1;
+
+        // Only visible segs need sector/fake-flat state; deferring these pure
+        // reads until after frustum/backface/span rejection avoids paying for
+        // the ~2/3 of segments that are clipped away.
+        let front = if is_boom {
+            self.fake_flat(seg.front_sector, false).0
+        } else {
+            self.plain_sector(seg.front_sector)
+        };
+        let front_floor = front.floor_height;
+        let front_ceil = front.ceiling_height;
+        let front_ceil_is_sky = doom_sim::level::is_sky_flat(&front.ceiling_pic);
+        let front_light_level = front.light_level;
+        let front_heightsec = if is_boom { front.heightsec } else { None };
 
         let (top_name, mid_name, bot_name) = if seg.side == 0 {
             let ld = &self.level.lines[seg.linedef];
@@ -4428,48 +6176,56 @@ impl<'a> RenderCtx<'a> {
         } else {
             (seg.top_tex, seg.mid_tex, seg.bot_tex)
         };
+        let back_info = match seg.back_sector {
+            Some(bidx) => {
+                let b = if is_boom {
+                    self.fake_flat(bidx, true).0
+                } else {
+                    self.plain_sector(bidx)
+                };
+                Some((
+                    b.floor_height,
+                    b.ceiling_height,
+                    doom_sim::level::is_sky_flat(&b.ceiling_pic),
+                    b.floor_pic,
+                    b.ceiling_pic,
+                    b.light_level,
+                    b.floor_xoffs,
+                    b.floor_yoffs,
+                    b.ceiling_xoffs,
+                    b.ceiling_yoffs,
+                    b.floorlightsec,
+                    b.ceilinglightsec,
+                ))
+            }
+            None => None,
+        };
+
         let lt = self.level.level_time;
         let atlas = self.atlas;
         let brightmaps = self.brightmaps;
-        let resolve_tex = |name: &[u8; 8]| {
-            match atlas.get_texture_animated_resolved(name, lt) {
-                Some((resolved, tex)) => (
-                    Some(tex),
-                    brightmaps.and_then(|bm| bm.texture_mask(&resolved)),
-                ),
-                None => (None, None),
+        let tex_cache = &mut self.tex_cache;
+        let (mid_tex, mid_bmask) =
+            resolve_wall_tex(tex_cache, atlas, brightmaps, &mid_name, lt);
+        // Upper/lower textures only influence geometry when their tier can
+        // exist; skip their cache lookups otherwise (and for one-sided segs).
+        let (top_tex, top_bmask) = match back_info {
+            Some((_, back_ceil, ..)) if back_ceil < front_ceil => {
+                resolve_wall_tex(tex_cache, atlas, brightmaps, &top_name, lt)
             }
+            _ => (None, None),
         };
-        let (top_tex, top_bmask) = resolve_tex(&top_name);
-        let (mid_tex, mid_bmask) = resolve_tex(&mid_name);
-        let (bot_tex, bot_bmask) = resolve_tex(&bot_name);
+        let (bot_tex, bot_bmask) = match back_info {
+            Some((back_floor, ..)) if back_floor > front_floor => {
+                resolve_wall_tex(tex_cache, atlas, brightmaps, &bot_name, lt)
+            }
+            _ => (None, None),
+        };
         let tier_texs = [mid_tex, top_tex, bot_tex];
         // Direct per-column writes benchmark faster than the 4-column batch
         // scratch path on large scenes (no scratch/mask round trip).
-        let use_wall_batch = false;
+        let use_wall_batch = WALL_BATCH_PATH;
         let mut wall_batch = WallBatch::new();
-
-        let back_info = seg.back_sector.map(|bidx| {
-            let b = if is_boom {
-                self.fake_flat(bidx, true).0
-            } else {
-                self.plain_sector(bidx)
-            };
-            (
-                b.floor_height,
-                b.ceiling_height,
-                doom_sim::level::is_sky_flat(&b.ceiling_pic),
-                b.floor_pic,
-                b.ceiling_pic,
-                b.light_level,
-                b.floor_xoffs,
-                b.floor_yoffs,
-                b.ceiling_xoffs,
-                b.ceiling_yoffs,
-                b.floorlightsec,
-                b.ceilinglightsec,
-            )
-        });
 
         // Boom `R_AddLine` (`boom202/R_BSP.C:458-483`): reject otherwise
         // invisible two-sided trigger/event lines before R_StoreWallRange so
@@ -4678,21 +6434,24 @@ impl<'a> RenderCtx<'a> {
             }
         };
         let has_masked = back_info.is_some() && mid_tex.is_some();
-        let col_start = self.drawseg_dist.len();
-        debug_assert_eq!(col_start, self.drawseg_top_clip.len());
-        debug_assert_eq!(col_start, self.drawseg_bot_clip.len());
-        self.drawseg_dist
-            .resize(col_start + ds_len, f64::INFINITY);
-        self.drawseg_top_clip.resize(col_start + ds_len, 0);
-        self.drawseg_bot_clip
-            .resize(col_start + ds_len, self.view.height as i32);
-        if back_info.is_none() {
-            // Single-sided walls clip sprites away over their full span.
-            for i in col_start..col_start + ds_len {
-                self.drawseg_top_clip[i] = self.view.height as i32;
-                self.drawseg_bot_clip[i] = 0;
+        let col_start = self.drawseg_cols.len();
+        let view_h = self.view.height as i32;
+        // Single-sided walls clip sprites away over their full span; default
+        // directly to the fully clipped column.
+        let default_col = if back_info.is_none() {
+            DrawSegCol {
+                dist: f64::INFINITY,
+                top: view_h,
+                bot: 0,
             }
-        }
+        } else {
+            DrawSegCol {
+                dist: f64::INFINITY,
+                top: 0,
+                bot: view_h,
+            }
+        };
+        self.drawseg_cols.resize(col_start + ds_len, default_col);
         let masked_start = if has_masked {
             let start = self.drawseg_masked_u.len();
             self.drawseg_masked_u.resize(start + ds_len, i32::MIN);
@@ -4786,39 +6545,38 @@ impl<'a> RenderCtx<'a> {
             ),
             None => (0.0, 0.0),
         };
-        let mut center_x = (ix1 as f64) + 0.5;
-
-        for x in ix1..=ix2 {
-            let xf = center_x;
-            center_x += 1.0;
-            let xu = x as usize;
-            if use_wall_batch && wall_batch.cols == 4 {
-                flush_wall_batch(
-                    &mut *self.fb,
-                    self.tables,
-                    self.view,
-                    self.view_colormap,
-                    self.vz,
-                    self.track_palette_indices,
-                    &mut wall_batch,
-                    &tier_texs,
-                    &mut *self.wall_batch,
-                );
+        debug_assert!(!use_wall_batch, "open-column bitset path assumes direct wall writer");
+        let batch_slot = 0u8;
+        let loop_lo = ix1 as usize;
+        let loop_hi = ix2 as usize + 1;
+        let first_word = loop_lo >> 6;
+        let last_word = (loop_hi - 1) >> 6;
+        for wi in first_word..=last_word {
+            let base = wi << 6;
+            let word_lo = loop_lo.max(base);
+            let word_hi = loop_hi.min(base + 64);
+            let word_start = self.open_cols[wi];
+            let mut word = word_start;
+            let mut closed_mask = 0u64;
+            let shift_lo = word_lo - base;
+            if shift_lo != 0 {
+                word &= !0u64 << shift_lo;
             }
-            let batch_slot = if use_wall_batch {
-                if wall_batch.cols == 0 {
-                    wall_batch.start_x = xu;
-                }
-                let slot = wall_batch.cols;
-                wall_batch.cols += 1;
-                slot
-            } else {
-                0
-            };
+            let shift_hi = word_hi - base;
+            if shift_hi < 64 {
+                word &= (1u64 << shift_hi) - 1;
+            }
+            while word != 0 {
+            let bit = word.trailing_zeros() as usize;
+            word &= word - 1;
+            let xu = base + bit;
+            let x = xu as i32;
+            let xf = (x as f64) + 0.5;
             let ds_col = (x - ix1) as usize;
             let cclip = self.ceiling_clip[xu];
             let fclip = self.floor_clip[xu];
             if cclip >= fclip {
+                closed_mask |= 1u64 << bit;
                 continue;
             }
 
@@ -4828,18 +6586,27 @@ impl<'a> RenderCtx<'a> {
                 continue;
             }
             let dist = 1.0 / inv_z;
-            self.drawseg_dist[col_start + ds_col] = dist;
+            self.drawseg_cols[col_start + ds_col].dist = dist;
             ds_any_drawn = true;
-            let inv_focal = dist / focal_y;
-            let u = floor_to_i32((uz1 + t * u_span) * dist);
-            if has_masked {
+            // Texture U, inv_focal and lighting shade are only consumed when
+            // this column actually draws a wall tier (or records masked U).
+            // Most two-sided columns in open/sky areas draw no tier at all, so
+            // defer those divisions/table work until a tier span is non-empty.
+            let mut col_u = if has_masked {
+                let u = floor_to_i32((uz1 + t * u_span) * dist);
                 self.drawseg_masked_u[masked_start + ds_col] = u;
-            }
-            let shade = front_light.shade(dist);
+                u
+            } else {
+                0
+            };
+            let mut col_inv_focal = 0.0;
+            let mut have_inv_focal = false;
+            let mut col_shade = ShadeRow::Fixed(0);
+            let mut have_shade = false;
 
             // Unified half-open vertical span for this column's pixel centers.
-            let top_y = pixel_index(half_h - top_proj * inv_z);
-            let bot_y = pixel_index(half_h - bot_proj * inv_z);
+            let top_y = pixel_index_bounded(half_h - top_proj * inv_z);
+            let bot_y = pixel_index_bounded(half_h - bot_proj * inv_z);
 
             // 1. Mark ceiling visplane above wall
             if let Some(cp) = cplane {
@@ -4867,6 +6634,17 @@ impl<'a> RenderCtx<'a> {
                     let y0 = top_y.max(cclip);
                     let y1 = bot_y.min(fclip);
                     if y0 < y1 {
+                        if !have_inv_focal {
+                            col_inv_focal = dist / focal_y;
+                            if !has_masked {
+                                col_u = floor_to_i32((uz1 + t * u_span) * dist);
+                            }
+                            have_inv_focal = true;
+                        }
+                        if !have_shade {
+                            col_shade = front_light.shade(dist);
+                            have_shade = true;
+                        }
                         self.draw_wall_tier(
                             use_wall_batch,
                             &mut wall_batch,
@@ -4875,10 +6653,10 @@ impl<'a> RenderCtx<'a> {
                             0,
                             y0,
                             y1,
-                            u,
+                            col_u,
                             mid_v_anchor,
-                            inv_focal,
-                            shade,
+                            col_inv_focal,
+                            col_shade,
                             mid_tex,
                             mid_bmask,
                         );
@@ -4886,17 +6664,18 @@ impl<'a> RenderCtx<'a> {
                     }
                     self.ceiling_clip[xu] = fclip;
                     self.solid_cols += 1;
+                    closed_mask |= 1u64 << bit;
                 }
                 Some((_back_floor, _back_ceil, _back_sky, _, _, _, _, _, _, _, _, _)) => {
                     // Same pixel-center rule for the inner tier boundaries,
                     // computed only when the corresponding tier exists.
                     let btop_y = if has_upper {
-                        pixel_index(half_h - btop_proj * inv_z)
+                        pixel_index_bounded(half_h - btop_proj * inv_z)
                     } else {
                         0
                     };
                     let bbot_y = if has_lower {
-                        pixel_index(half_h - bbot_proj * inv_z)
+                        pixel_index_bounded(half_h - bbot_proj * inv_z)
                     } else {
                         0
                     };
@@ -4906,6 +6685,17 @@ impl<'a> RenderCtx<'a> {
                         let u_start = top_y.max(cclip);
                         let u_end = btop_y.min(fclip);
                         if u_start < u_end {
+                            if !have_inv_focal {
+                                col_inv_focal = dist / focal_y;
+                                if !has_masked {
+                                    col_u = floor_to_i32((uz1 + t * u_span) * dist);
+                                }
+                                have_inv_focal = true;
+                            }
+                            if !have_shade {
+                                col_shade = front_light.shade(dist);
+                                have_shade = true;
+                            }
                             self.draw_wall_tier(
                                 use_wall_batch,
                                 &mut wall_batch,
@@ -4914,10 +6704,10 @@ impl<'a> RenderCtx<'a> {
                                 1,
                                 u_start,
                                 u_end,
-                                u,
+                                col_u,
                                 top_v_anchor,
-                                inv_focal,
-                                shade,
+                                col_inv_focal,
+                                col_shade,
                                 top_tex,
                                 top_bmask,
                             );
@@ -4930,6 +6720,17 @@ impl<'a> RenderCtx<'a> {
                         let l_start = bbot_y.max(cclip);
                         let l_end = bot_y.min(fclip);
                         if l_start < l_end {
+                            if !have_inv_focal {
+                                col_inv_focal = dist / focal_y;
+                                if !has_masked {
+                                    col_u = floor_to_i32((uz1 + t * u_span) * dist);
+                                }
+                                have_inv_focal = true;
+                            }
+                            if !have_shade {
+                                col_shade = front_light.shade(dist);
+                                have_shade = true;
+                            }
                             self.draw_wall_tier(
                                 use_wall_batch,
                                 &mut wall_batch,
@@ -4938,10 +6739,10 @@ impl<'a> RenderCtx<'a> {
                                 2,
                                 l_start,
                                 l_end,
-                                u,
+                                col_u,
                                 bot_v_anchor,
-                                inv_focal,
-                                shade,
+                                col_inv_focal,
+                                col_shade,
                                 bot_tex,
                                 bot_bmask,
                             );
@@ -4954,8 +6755,10 @@ impl<'a> RenderCtx<'a> {
                     if closed_or_door {
                         self.ceiling_clip[xu] = fclip;
                         self.solid_cols += 1;
-                        self.drawseg_top_clip[col_start + ds_col] = self.view.height as i32;
-                        self.drawseg_bot_clip[col_start + ds_col] = 0;
+                        closed_mask |= 1u64 << bit;
+                        let col = &mut self.drawseg_cols[col_start + ds_col];
+                        col.top = view_h;
+                        col.bot = 0;
                         if has_masked {
                             self.drawseg_masked_u[masked_start + ds_col] = i32::MIN;
                         }
@@ -4977,17 +6780,24 @@ impl<'a> RenderCtx<'a> {
                         if new_cclip >= new_fclip {
                             self.ceiling_clip[xu] = fclip;
                             self.solid_cols += 1;
-                            self.drawseg_top_clip[col_start + ds_col] = self.view.height as i32;
-                            self.drawseg_bot_clip[col_start + ds_col] = 0;
+                            closed_mask |= 1u64 << bit;
+                            let col = &mut self.drawseg_cols[col_start + ds_col];
+                            col.top = view_h;
+                            col.bot = 0;
                             ds_any_closed = true;
                         } else {
                             self.ceiling_clip[xu] = new_cclip;
                             self.floor_clip[xu] = new_fclip;
-                            self.drawseg_top_clip[col_start + ds_col] = new_cclip;
-                            self.drawseg_bot_clip[col_start + ds_col] = new_fclip;
+                            let col = &mut self.drawseg_cols[col_start + ds_col];
+                            col.top = new_cclip;
+                            col.bot = new_fclip;
                         }
                     }
                 }
+            }
+            }
+            if closed_mask != 0 {
+                self.open_cols[wi] = word_start & !closed_mask;
             }
         }
         if use_wall_batch {
@@ -5043,12 +6853,6 @@ impl<'a> RenderCtx<'a> {
                 bsil_height = f64::INFINITY;
             }
         }
-        let ds_scale1 = focal_x * inv_z1;
-        let ds_scale2 = focal_x * inv_z2;
-        let ds_seg_x1 = f64_to_fixed(seg.x1);
-        let ds_seg_y1 = f64_to_fixed(seg.y1);
-        let ds_seg_x2 = f64_to_fixed(seg.x2);
-        let ds_seg_y2 = f64_to_fixed(seg.y2);
         if ds_any_drawn && (is_solid || sil_top || sil_bottom || has_masked || ds_any_closed) {
             self.drawsegs.push(DrawSeg {
                 x1: ix1,
@@ -5058,21 +6862,19 @@ impl<'a> RenderCtx<'a> {
                 sil_bottom,
                 tsil_height,
                 bsil_height,
-                scale1: ds_scale1,
-                scale2: ds_scale2,
-                seg_x1: ds_seg_x1,
-                seg_y1: ds_seg_y1,
-                seg_x2: ds_seg_x2,
-                seg_y2: ds_seg_y2,
+                scale1: focal_x * inv_z1,
+                scale2: focal_x * inv_z2,
+                seg_x1: map_f64_to_fixed(seg.x1),
+                seg_y1: map_f64_to_fixed(seg.y1),
+                seg_x2: map_f64_to_fixed(seg.x2),
+                seg_y2: map_f64_to_fixed(seg.y2),
                 masked_seg: if has_masked { Some(seg_idx) } else { None },
                 masked_start,
                 masked_v_anchor,
                 masked_light,
             });
         } else {
-            self.drawseg_dist.truncate(col_start);
-            self.drawseg_top_clip.truncate(col_start);
-            self.drawseg_bot_clip.truncate(col_start);
+            self.drawseg_cols.truncate(col_start);
             if has_masked {
                 self.drawseg_masked_u.truncate(masked_start);
             }
@@ -5094,8 +6896,8 @@ impl<'a> RenderCtx<'a> {
         v_anchor: f64,
         inv_focal: f64,
         shade: ShadeRow,
-        tex: Option<&WallTexture>,
-        bright_mask: Option<&[u8; 256]>,
+        tex: Option<&'a WallTexture>,
+        bright_mask: Option<&'a [u8; 256]>,
     ) {
         if use_batch {
             let reported = y1.min(self.view.height as i32) - y0.max(0);
@@ -5113,6 +6915,21 @@ impl<'a> RenderCtx<'a> {
                 shade,
             };
             batch.cmd_len = n + 1;
+        } else if self.detail_shift == 0 && WALL_GROUP_PATH {
+            self.record_wall_tier(
+                x,
+                y0,
+                y1,
+                u,
+                v_anchor,
+                inv_focal,
+                shade,
+                tex,
+                bright_mask,
+            );
+        } else if WALL_DRAW_SKIP {
+            let reported = y1.min(self.view.height as i32) - y0.max(0);
+            self.note_wall_pixels(x, reported);
         } else {
             let tables = self.tables;
             let row = tables.row_for_colormap(self.view_colormap, shade);
@@ -5143,6 +6960,138 @@ impl<'a> RenderCtx<'a> {
         }
     }
 
+    /// Queue one wall tier column into the row-major group, flushing whenever
+    /// the group reaches 16 columns or a column gap breaks contiguity.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn record_wall_tier(
+        &mut self,
+        x: usize,
+        y0: i32,
+        y1: i32,
+        u: i32,
+        v_anchor: f64,
+        inv_focal: f64,
+        shade: ShadeRow,
+        tex: Option<&'a WallTexture>,
+        bright_mask: Option<&'a [u8; 256]>,
+    ) {
+        let mut was_empty = self.wall_group.is_empty();
+        if self.wall_group.len == WALL_GROUP_COLS
+            || (!was_empty && x != self.wall_group.next_x)
+        {
+            self.flush_wall_group();
+            was_empty = true;
+        }
+        let view = self.view;
+        let fb_width = self.fb.width;
+        let fb_height = self.fb.height;
+        let y0c = y0.max(0);
+        let y1c = y1.min(view.height as i32);
+        let reported = y1c - y0c;
+        self.note_wall_pixels(x, reported);
+        let fb_rows = fb_height.saturating_sub(view.y);
+        let y1_write = y1c.min(fb_rows.min(i32::MAX as usize) as i32);
+        let dst_x = view.x + x;
+        if dst_x < fb_width && y0c < y1_write {
+            let tables = self.tables;
+            let view_colormap = self.view_colormap;
+            let track = self.track_palette_indices;
+            let row = tables.row_for_colormap(view_colormap, shade);
+            let index_row: &'a [u8; 256] = if track {
+                tables.index_row_for_colormap(view_colormap, shade)
+            } else {
+                &ZERO_INDEX_ROW
+            };
+            let bright = make_bright_lookup(
+                tables,
+                view_colormap,
+                self.fixed_colormap,
+                track,
+                bright_mask,
+            );
+            let (col, height, pow2): (&'a [u8], usize, bool) = match tex {
+                Some(t) if t.width > 0 && t.height > 0 => {
+                    let base = t.wrap_u(u) * t.height;
+                    (
+                        &t.columns[base..base + t.height],
+                        t.height,
+                        t.height.is_power_of_two(),
+                    )
+                }
+                Some(_) => (&ZERO_WALL_COL, 1, true),
+                None => (&MISSING_WALL_COL, 1, true),
+            };
+            if was_empty {
+                self.wall_group.start_x = x;
+            } else {
+                debug_assert_eq!(x, self.wall_group.next_x);
+            }
+            let idx = self.wall_group.len;
+            self.wall_group.cols[idx] = WallColDraw {
+                y0: y0c,
+                y1: y1_write,
+                inv_focal,
+                v_anchor,
+                col,
+                height,
+                pow2,
+                row,
+                index_row,
+                bright,
+            };
+            self.wall_group.len = idx + 1;
+            self.wall_group.next_x = x + 1;
+        }
+    }
+
+    /// Flush buffered wall columns row-major. Pick the monomorphized writer
+    /// for the group's runtime invariants (brightmaps present, palette-index
+    /// tracking, and whether every column is a power-of-two texture height).
+    fn flush_wall_group(&mut self) {
+        let n = self.wall_group.len;
+        if n == 0 {
+            return;
+        }
+        let view = self.view;
+        let start_dst_x = view.x + self.wall_group.start_x;
+        let fb_width = self.fb.width;
+        let pixels = self.fb.pixels.as_mut_ptr();
+        let indices = self.fb.palette_indices.as_mut_ptr();
+        let vz = self.vz;
+        let half_h = (view.height as f64) * 0.5;
+        let track = self.track_palette_indices;
+        let cols = &self.wall_group.cols;
+        let mut any_bright = false;
+        let mut all_pow2 = true;
+        for c in &cols[..n] {
+            if c.bright.is_some() {
+                any_bright = true;
+            }
+            if !c.pow2 {
+                all_pow2 = false;
+            }
+        }
+        macro_rules! dispatch_group {
+            ($bright:tt, $track:tt, $pow2:tt) => {{
+                draw_wall_group_entries::<$bright, $track, $pow2>(
+                    cols, n, start_dst_x, view.y, fb_width, pixels, indices, vz, half_h,
+                );
+            }};
+        }
+        match (any_bright, track, all_pow2) {
+            (false, false, true) => dispatch_group!(false, false, true),
+            (false, false, false) => dispatch_group!(false, false, false),
+            (false, true, true) => dispatch_group!(false, true, true),
+            (false, true, false) => dispatch_group!(false, true, false),
+            (true, false, true) => dispatch_group!(true, false, true),
+            (true, false, false) => dispatch_group!(true, false, false),
+            (true, true, true) => dispatch_group!(true, true, true),
+            (true, true, false) => dispatch_group!(true, true, false),
+        }
+        self.wall_group.reset();
+    }
+
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn draw_tex_col(
@@ -5158,6 +7107,78 @@ impl<'a> RenderCtx<'a> {
         index_row: &[u8; 256],
         bright: Option<BrightLookup<'_, '_>>,
     ) {
+        if let Some(bright) = bright {
+            if self.track_palette_indices {
+                self.draw_tex_col_impl::<true, true>(
+                    x,
+                    y0,
+                    y1,
+                    u,
+                    v_anchor,
+                    inv_focal,
+                    tex,
+                    row,
+                    index_row,
+                    &bright,
+                );
+            } else {
+                self.draw_tex_col_impl::<true, false>(
+                    x,
+                    y0,
+                    y1,
+                    u,
+                    v_anchor,
+                    inv_focal,
+                    tex,
+                    row,
+                    index_row,
+                    &bright,
+                );
+            }
+        } else if self.track_palette_indices {
+            self.draw_tex_col_impl::<false, true>(
+                x,
+                y0,
+                y1,
+                u,
+                v_anchor,
+                inv_focal,
+                tex,
+                row,
+                index_row,
+                &DUMMY_BRIGHT,
+            );
+        } else {
+            self.draw_tex_col_impl::<false, false>(
+                x,
+                y0,
+                y1,
+                u,
+                v_anchor,
+                inv_focal,
+                tex,
+                row,
+                index_row,
+                &DUMMY_BRIGHT,
+            );
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn draw_tex_col_impl<const BRIGHT: bool, const TRACK: bool>(
+        &mut self,
+        x: usize,
+        y0: i32,
+        y1: i32,
+        u: i32,
+        v_anchor: f64,
+        inv_focal: f64,
+        tex: Option<&WallTexture>,
+        row: &[u32; 256],
+        index_row: &[u8; 256],
+        bright: &BrightLookup<'_, '_>,
+    ) {
         let view = self.view;
         let half_h = (view.height as f64) * 0.5;
         let y0 = y0.max(0);
@@ -5170,7 +7191,7 @@ impl<'a> RenderCtx<'a> {
         let fb_rows = fb_height.saturating_sub(view.y);
         let y1_write = y1.min(fb_rows.min(i32::MAX as usize) as i32);
         let can_write = dst_x < fb_width && y0 < y1_write;
-        let track_indices = self.track_palette_indices;
+        let track_indices = TRACK;
         if can_write {
             let first_idx = (view.y + y0 as usize) * fb_width + dst_x;
             let stride = fb_width;
@@ -5212,7 +7233,7 @@ impl<'a> RenderCtx<'a> {
                             let z1 = z0 + 1.0;
                             let z2 = z0 + 2.0;
                             let z3 = z0 + 3.0;
-                            let (p0, i0) = sample_wall_pow2(
+                            let (p0, i0) = sample_wall_pow2::<BRIGHT, TRACK>(
                                 v_anchor,
                                 vz - z0 * inv_focal,
                                 col,
@@ -5221,7 +7242,7 @@ impl<'a> RenderCtx<'a> {
                                 index_row,
                                 bright,
                             );
-                            let (p1, i1) = sample_wall_pow2(
+                            let (p1, i1) = sample_wall_pow2::<BRIGHT, TRACK>(
                                 v_anchor,
                                 vz - z1 * inv_focal,
                                 col,
@@ -5230,7 +7251,7 @@ impl<'a> RenderCtx<'a> {
                                 index_row,
                                 bright,
                             );
-                            let (p2, i2) = sample_wall_pow2(
+                            let (p2, i2) = sample_wall_pow2::<BRIGHT, TRACK>(
                                 v_anchor,
                                 vz - z2 * inv_focal,
                                 col,
@@ -5239,7 +7260,7 @@ impl<'a> RenderCtx<'a> {
                                 index_row,
                                 bright,
                             );
-                            let (p3, i3) = sample_wall_pow2(
+                            let (p3, i3) = sample_wall_pow2::<BRIGHT, TRACK>(
                                 v_anchor,
                                 vz - z3 * inv_focal,
                                 col,
@@ -5269,7 +7290,7 @@ impl<'a> RenderCtx<'a> {
                         }
                         for _ in 0..(count % 4) {
                             let world_z = vz - z * inv_focal;
-                            let (px, out_idx) = sample_wall_pow2(
+                            let (px, out_idx) = sample_wall_pow2::<BRIGHT, TRACK>(
                                 v_anchor,
                                 world_z,
                                 col,
@@ -5296,7 +7317,7 @@ impl<'a> RenderCtx<'a> {
                             let z1 = z0 + 1.0;
                             let z2 = z0 + 2.0;
                             let z3 = z0 + 3.0;
-                            let (p0, i0) = sample_wall_wrapped(
+                            let (p0, i0) = sample_wall_wrapped::<BRIGHT, TRACK>(
                                 v_anchor,
                                 vz - z0 * inv_focal,
                                 col,
@@ -5305,7 +7326,7 @@ impl<'a> RenderCtx<'a> {
                                 index_row,
                                 bright,
                             );
-                            let (p1, i1) = sample_wall_wrapped(
+                            let (p1, i1) = sample_wall_wrapped::<BRIGHT, TRACK>(
                                 v_anchor,
                                 vz - z1 * inv_focal,
                                 col,
@@ -5314,7 +7335,7 @@ impl<'a> RenderCtx<'a> {
                                 index_row,
                                 bright,
                             );
-                            let (p2, i2) = sample_wall_wrapped(
+                            let (p2, i2) = sample_wall_wrapped::<BRIGHT, TRACK>(
                                 v_anchor,
                                 vz - z2 * inv_focal,
                                 col,
@@ -5323,7 +7344,7 @@ impl<'a> RenderCtx<'a> {
                                 index_row,
                                 bright,
                             );
-                            let (p3, i3) = sample_wall_wrapped(
+                            let (p3, i3) = sample_wall_wrapped::<BRIGHT, TRACK>(
                                 v_anchor,
                                 vz - z3 * inv_focal,
                                 col,
@@ -5353,7 +7374,7 @@ impl<'a> RenderCtx<'a> {
                         }
                         for _ in 0..(count % 4) {
                             let world_z = vz - z * inv_focal;
-                            let (px, out_idx) = sample_wall_wrapped(
+                            let (px, out_idx) = sample_wall_wrapped::<BRIGHT, TRACK>(
                                 v_anchor,
                                 world_z,
                                 col,
@@ -5386,7 +7407,8 @@ impl<'a> RenderCtx<'a> {
                             let v = floor_to_i32(v_anchor - world_z);
                             let ty = ((v as u32) as usize) & height_mask;
                             let src = col[ty] as usize;
-                            let (px, out_idx) = shade_pixel_index(src, src, row, index_row, bright);
+                            let (px, out_idx) =
+                                shade_wall_pixel::<BRIGHT, TRACK>(src, row, index_row, bright);
                             // SAFETY: can_write proves ptr in bounds; write_second guards ptr + 1.
                             unsafe {
                                 *ptr = px;
@@ -5410,7 +7432,8 @@ impl<'a> RenderCtx<'a> {
                             let v = floor_to_i32(v_anchor - world_z);
                             let ty = wrap_texture_v(v, height);
                             let src = col[ty] as usize;
-                            let (px, out_idx) = shade_pixel_index(src, src, row, index_row, bright);
+                            let (px, out_idx) =
+                                shade_wall_pixel::<BRIGHT, TRACK>(src, row, index_row, bright);
                             // SAFETY: can_write proves ptr in bounds; write_second guards ptr + 1.
                             unsafe {
                                 *ptr = px;
@@ -5435,7 +7458,7 @@ impl<'a> RenderCtx<'a> {
                 // behave like `sample()` returning 0.
                 let src = if tex.is_some() { 0 } else { 84 };
                 let (constant, constant_idx) =
-                    shade_pixel_index(src, src, row, index_row, bright);
+                    shade_wall_pixel::<BRIGHT, TRACK>(src, row, index_row, bright);
                 if detail_shift == 0 {
                     let mut idx = first_idx;
                     for _ in y0..y1_write {
@@ -5514,7 +7537,9 @@ impl<'a> RenderCtx<'a> {
         let atlas = self.atlas;
         let brightmaps = self.brightmaps;
         let level_time = self.level.level_time;
-        let Some((tex_name, tex)) = atlas.get_texture_animated_resolved(&mid_name, level_time)
+        let Some((tex, tex_name)) = self
+            .tex_cache
+            .resolve(atlas, &mid_name, level_time)
         else {
             return;
         };
@@ -5573,12 +7598,11 @@ impl<'a> RenderCtx<'a> {
                     if u == i32::MIN {
                         continue;
                     }
-                    let dist = self.drawseg_dist[col_start + ds_col];
+                    let ds_col_state = self.drawseg_cols[col_start + ds_col];
+                    let dist = ds_col_state.dist;
                     self.drawseg_masked_u[masked_start + ds_col] = i32::MIN;
-                    let ct = self.drawseg_top_clip[col_start + ds_col].max(0);
-                    let cb = self
-                        .drawseg_bot_clip[col_start + ds_col]
-                        .min(view.height as i32);
+                    let ct = ds_col_state.top.max(0);
+                    let cb = ds_col_state.bot.min(view.height as i32);
                     if ct >= cb {
                         continue;
                     }
@@ -5656,12 +7680,11 @@ impl<'a> RenderCtx<'a> {
                     if u == i32::MIN {
                         continue;
                     }
-                    let dist = self.drawseg_dist[col_start + ds_col];
+                    let ds_col_state = self.drawseg_cols[col_start + ds_col];
+                    let dist = ds_col_state.dist;
                     self.drawseg_masked_u[masked_start + ds_col] = i32::MIN;
-                    let ct = self.drawseg_top_clip[col_start + ds_col].max(0);
-                    let cb = self
-                        .drawseg_bot_clip[col_start + ds_col]
-                        .min(view.height as i32);
+                    let ct = ds_col_state.top.max(0);
+                    let cb = ds_col_state.bot.min(view.height as i32);
                     if ct >= cb {
                         continue;
                     }
@@ -5814,12 +7837,11 @@ impl<'a> RenderCtx<'a> {
                     if u == i32::MIN {
                         continue;
                     }
-                    let dist = self.drawseg_dist[col_start + ds_col];
+                    let ds_col_state = self.drawseg_cols[col_start + ds_col];
+                    let dist = ds_col_state.dist;
                     self.drawseg_masked_u[masked_start + ds_col] = i32::MIN;
-                    let ct = self.drawseg_top_clip[col_start + ds_col].max(0);
-                    let cb = self
-                        .drawseg_bot_clip[col_start + ds_col]
-                        .min(view.height as i32);
+                    let ct = ds_col_state.top.max(0);
+                    let cb = ds_col_state.bot.min(view.height as i32);
                     if ct >= cb {
                         continue;
                     }
@@ -5901,9 +7923,10 @@ impl<'a> RenderCtx<'a> {
                 if u == i32::MIN {
                     continue;
                 }
-                let dist = self.drawseg_dist[col_start + ds_col];
-                let ct = self.drawseg_top_clip[col_start + ds_col].max(0);
-                let cb = self.drawseg_bot_clip[col_start + ds_col].min(view.height as i32);
+                let ds_col_state = self.drawseg_cols[col_start + ds_col];
+                let dist = ds_col_state.dist;
+                let ct = ds_col_state.top.max(0);
+                let cb = ds_col_state.bot.min(view.height as i32);
                 if ct < cb && tex_valid {
                     let shade = front_light.shade(dist);
                     let inv_focal = dist / focal_y;
@@ -6222,8 +8245,13 @@ impl<'a> RenderCtx<'a> {
             }
             vis.push((SpriteSrc::TeleportFog(fi), tz, tx, wx, wy, wz));
         }
-        // Sort back-to-front (far to near)
-        vis.sort_by(|a, b| b.1.total_cmp(&a.1));
+        // Sort back-to-front (far to near). Equal distances retain insertion
+        // order via the source rank/index key, matching the former stable sort
+        // without allocating merge scratch.
+        vis.sort_unstable_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| sprite_src_order(a.0).cmp(&sprite_src_order(b.0)))
+        });
         let projected_things = vis.len() as u64;
 
         const ANG45: u32 = 0x2000_0000;
@@ -6531,9 +8559,6 @@ impl<'a> RenderCtx<'a> {
                 if ds.x2 < ix1 || ds.x1 > ix2 {
                     continue;
                 }
-                if !ds.sil_top && !ds.sil_bottom && ds.masked_seg.is_none() {
-                    continue;
-                }
                 let ds_scale_hi = ds.scale1.max(ds.scale2);
                 let ds_scale_lo = ds.scale1.min(ds.scale2);
                 if ds_scale_hi < spr_scale
@@ -6562,27 +8587,31 @@ impl<'a> RenderCtx<'a> {
                 if !clip_top && !clip_bot {
                     continue;
                 }
-                for sx in ox1..=ox2 {
-                    let ds_col = (sx - ds.x1) as usize;
-                    let arena_col = ds.col_start + ds_col;
-                    // Drawseg spans are not horizontally clipped in this
-                    // renderer, so ignore columns this seg did not actually draw.
-                    if !self.drawseg_dist[arena_col].is_finite() {
+                let n = (ox2 - ox1 + 1) as usize;
+                let arena_off = ds.col_start + (ox1 - ds.x1) as usize;
+                let sp_off = (ox1 - ix1) as usize;
+                // Drawseg spans are not horizontally clipped in this renderer,
+                // so ignore columns this seg did not actually draw.
+                let cols_seg = &self.drawseg_cols[arena_off..arena_off + n];
+                let clip_top_out = &mut cliptop[sp_off..sp_off + n];
+                let clip_bot_out = &mut clipbot[sp_off..sp_off + n];
+                for i in 0..n {
+                    let col = cols_seg[i];
+                    if !col.dist.is_finite() {
                         continue;
                     }
-                    let ds_top = self.drawseg_top_clip[arena_col];
-                    let ds_bot = self.drawseg_bot_clip[arena_col];
-                    let sp_col = (sx - ix1) as usize;
+                    let ds_top = col.top;
+                    let ds_bot = col.bot;
                     if ds_top >= ds_bot {
-                        cliptop[sp_col] = view_h;
-                        clipbot[sp_col] = 0;
+                        clip_top_out[i] = view_h;
+                        clip_bot_out[i] = 0;
                         continue;
                     }
-                    if clip_top && cliptop[sp_col] == CLIP_UNSET {
-                        cliptop[sp_col] = ds_top;
+                    if clip_top && clip_top_out[i] == CLIP_UNSET {
+                        clip_top_out[i] = ds_top;
                     }
-                    if clip_bot && clipbot[sp_col] == CLIP_UNSET {
-                        clipbot[sp_col] = ds_bot;
+                    if clip_bot && clip_bot_out[i] == CLIP_UNSET {
+                        clip_bot_out[i] = ds_bot;
                     }
                 }
             }
@@ -6813,27 +8842,82 @@ impl<'a> RenderCtx<'a> {
                     if cy0 < cy1 {
                         col_height += cy1 - cy0;
                     }
+                    if fast_write && !write_second && !fast_opaque {
+                        if cy0 < cy1 {
+                            let dst_base =
+                                (view.y + cy0 as usize) * fb_width + dst_x;
+                            sprite_writes += draw_sprite_post_fast_dispatch(
+                                &mut self.fb,
+                                tables,
+                                patch,
+                                post.data_start,
+                                post.len,
+                                post_top_z,
+                                cy0,
+                                cy1,
+                                dst_base,
+                                fb_width,
+                                vz,
+                                half_h,
+                                inv_scale_y,
+                                trans_id as u8,
+                                shade_row,
+                                shade_index_row,
+                                bright,
+                                sprite_tranmap,
+                                sprite_raw_row,
+                                track_indices,
+                            );
+                        }
+                        continue;
+                    }
                     if fast_opaque {
                         if cy0 < cy1 {
                             let mut dst = (view.y + cy0 as usize) * fb_width + dst_x;
                             let pixels = self.fb.pixels.as_mut_ptr();
-                            for sy in cy0..cy1 {
-                                let wz =
-                                    vz - (((sy as f64) + 0.5) - half_h) * inv_scale_y;
-                                let row = floor_to_i32(post_top_z - wz);
-                                if row >= 0 && (row as usize) < post.len {
-                                    let raw_px = patch[post.data_start + (row as usize)];
-                                    // SAFETY: fast_opaque requires fast_write, which
-                                    // verified ct >= 0, dst_x < fb_width, and
-                                    // view.y + cb <= fb_height; cy1 <= cb, so every
-                                    // strided store stays inside fb.pixels.
-                                    unsafe {
-                                        *pixels.add(dst) =
-                                            shade_pixel(raw_px as usize, shade_row, bright);
+                            if let Some(b) = bright {
+                                for sy in cy0..cy1 {
+                                    let wz =
+                                        vz - (((sy as f64) + 0.5) - half_h) * inv_scale_y;
+                                    let row = floor_to_i32(post_top_z - wz);
+                                    if row >= 0 && (row as usize) < post.len {
+                                        let raw_px = patch[post.data_start + (row as usize)];
+                                        let src = raw_px as usize;
+                                        let px = if b.mask[src] != 0 {
+                                            b.row[src]
+                                        } else {
+                                            shade_row[src]
+                                        };
+                                        // SAFETY: fast_opaque requires fast_write,
+                                        // which verified ct >= 0, dst_x < fb_width,
+                                        // and view.y + cb <= fb_height; cy1 <= cb, so
+                                        // every strided store stays inside fb.pixels.
+                                        unsafe {
+                                            *pixels.add(dst) = px;
+                                        }
+                                        sprite_writes += 1;
                                     }
-                                    sprite_writes += 1;
+                                    dst += fb_width;
                                 }
-                                dst += fb_width;
+                            } else {
+                                for sy in cy0..cy1 {
+                                    let wz =
+                                        vz - (((sy as f64) + 0.5) - half_h) * inv_scale_y;
+                                    let row = floor_to_i32(post_top_z - wz);
+                                    if row >= 0 && (row as usize) < post.len {
+                                        let raw_px = patch[post.data_start + (row as usize)];
+                                        // SAFETY: fast_opaque requires fast_write,
+                                        // which verified ct >= 0, dst_x < fb_width,
+                                        // and view.y + cb <= fb_height; cy1 <= cb, so
+                                        // every strided store stays inside fb.pixels.
+                                        unsafe {
+                                            *pixels.add(dst) =
+                                                shade_row[raw_px as usize];
+                                        }
+                                        sprite_writes += 1;
+                                    }
+                                    dst += fb_width;
+                                }
                             }
                         }
                         continue;
@@ -7482,22 +9566,26 @@ pub fn render_viewport(
 
     let mut active_visplanes: usize = 0;
     renderer.drawsegs.clear();
-    renderer.drawseg_dist.clear();
-    renderer.drawseg_top_clip.clear();
-    renderer.drawseg_bot_clip.clear();
+    renderer.drawseg_cols.clear();
     renderer.drawseg_masked_u.clear();
     renderer.ceiling_clip.clear();
     renderer.ceiling_clip.resize(render_width, 0);
     renderer.floor_clip.clear();
     renderer.floor_clip.resize(render_width, view.height as i32);
+    renderer.open_cols.clear();
+    renderer.open_cols.resize((render_width + 63) / 64, u64::MAX);
     renderer.visited_sectors.clear();
     renderer.visited_sectors.resize(level.sectors.len(), false);
     renderer.visplane_hash.begin_frame();
-    let wall_scratch_need = view.height * 4;
-    renderer.wall_batch.px.resize(wall_scratch_need, 0);
-    renderer.wall_batch.idx.resize(wall_scratch_need, 0);
-    renderer.wall_batch.mask.resize(view.height, 0);
-    renderer.wall_batch.mask.fill(0);
+    renderer.sector_cache.begin_frame(level.sectors.len() * 2);
+    renderer.sector_plane_cache.begin_frame(level.sectors.len());
+    if WALL_BATCH_PATH {
+        let wall_scratch_need = view.height * 4;
+        renderer.wall_batch.px.resize(wall_scratch_need, 0);
+        renderer.wall_batch.idx.resize(wall_scratch_need, 0);
+        renderer.wall_batch.mask.resize(view.height, 0);
+        renderer.wall_batch.mask.fill(0);
+    }
 
     let mut ctx = RenderCtx {
         fb,
@@ -7529,6 +9617,7 @@ pub fn render_viewport(
         fuzz_ref_height: layout.content.height,
         ceiling_clip: &mut renderer.ceiling_clip,
         floor_clip: &mut renderer.floor_clip,
+        open_cols: &mut renderer.open_cols,
         solid_cols: 0,
         visplanes: &mut renderer.visplanes,
         visplane_count: &mut active_visplanes,
@@ -7537,9 +9626,7 @@ pub fn render_viewport(
         drawsegs: &mut renderer.drawsegs,
         drawseg_grid: &mut renderer.drawseg_grid,
         sprite_ds_candidates: &mut renderer.sprite_ds_candidates,
-        drawseg_dist: &mut renderer.drawseg_dist,
-        drawseg_top_clip: &mut renderer.drawseg_top_clip,
-        drawseg_bot_clip: &mut renderer.drawseg_bot_clip,
+        drawseg_cols: &mut renderer.drawseg_cols,
         drawseg_masked_u: &mut renderer.drawseg_masked_u,
         sprite_vis: &mut renderer.sprite_vis,
         sprite_cliptop: &mut renderer.sprite_cliptop,
@@ -7552,6 +9639,10 @@ pub fn render_viewport(
         mapped_lines: &mut renderer.mapped_lines,
         flat_mips: &mut renderer.flat_mips,
         wall_batch: &mut renderer.wall_batch,
+        wall_group: WallGroup::new(),
+        sector_cache: &mut renderer.sector_cache,
+        sector_plane_cache: &mut renderer.sector_plane_cache,
+        tex_cache: TexResolveCache::new(),
         aniso_flats,
         brightmaps,
         stretch_sky,
@@ -7564,6 +9655,7 @@ pub fn render_viewport(
     } else if !rmap.subsectors.is_empty() {
         ctx.render_subsector(0);
     }
+    ctx.flush_wall_group();
     let bsp_ns = elapsed_ns(bsp_start);
 
     let planes_start = profiling.then(Instant::now);
@@ -8136,7 +10228,7 @@ mod tests {
         // 20-row view with cell 4 produces 5 cells within [48, 68).
         assert_eq!(fuzzpos, 5);
 
-        // Deterministic cell contents: sample at cell start, ±1 row offset.
+        // Deterministic cell contents: sample at cell start, Ã‚Â±1 row offset.
         let view2 = ViewRect {
             x: 0,
             y: 0,
@@ -8915,7 +11007,7 @@ mod tests {
         stack.add_single_lump("BRDR_BL", test_solid_patch(3, 3, -5, 0, 16));
         stack.add_single_lump("BRDR_BR", test_solid_patch(3, 3, 0, 0, 18));
         let flat = [17u8; 4096];
-        let border = ViewBorder::load(&stack, Some(flat));
+        let mut border = ViewBorder::load(&stack, Some(flat));
         let identity: Vec<u8> = (0..33 * 256).map(|i| (i % 256) as u8).collect();
         let tables = test_color_tables(&identity);
         let pal_u32 = &tables.pal_u32;
@@ -8950,15 +11042,81 @@ mod tests {
                     }
                 }
             }
+            // Second call exercises the cache-hit strip copy. It must restore
+            // the exact outside-view pixels while leaving the view rect alone.
+            let mut cached = Framebuffer::new(w, h);
+            cached.pixels.fill(sentinel);
+            border.draw_for_viewport(&mut cached, pal_u32, screenblocks);
+            for y in 0..h {
+                for x in 0..w {
+                    let inside = x >= view.x
+                        && x < view.x + view.width
+                        && y >= view.y
+                        && y < view.y + view.height;
+                    let expected = if inside {
+                        sentinel
+                    } else {
+                        full.pixels[y * w + x]
+                    };
+                    assert_eq!(
+                        cached.pixels[y * w + x],
+                        expected,
+                        "cached view border mismatch at {w}x{h} sb={screenblocks} ({x},{y})"
+                    );
+                }
+            }
             // `render_viewport` clears the view rect before BSP traversal;
             // after that unconditional clear both paths must be identical.
             for y in view.y..view.y + view.height {
                 let row = y * w + view.x;
                 full.pixels[row..row + view.width].fill(clear);
                 view_only.pixels[row..row + view.width].fill(clear);
+                cached.pixels[row..row + view.width].fill(clear);
             }
             assert_eq!(full.pixels, view_only.pixels);
+            assert_eq!(full.pixels, cached.pixels);
         }
+    }
+
+    #[test]
+    fn view_border_region_skip_keeps_resident_strips_until_invalidated() {
+        let mut stack = WadStack::new();
+        stack.add_single_lump("BRDR_T", test_solid_patch(8, 3, 0, -5, 10));
+        stack.add_single_lump("BRDR_B", test_solid_patch(8, 3, 0, 0, 11));
+        stack.add_single_lump("BRDR_L", test_solid_patch(3, 8, -5, 0, 12));
+        stack.add_single_lump("BRDR_R", test_solid_patch(3, 8, 0, 0, 13));
+        stack.add_single_lump("BRDR_TL", test_solid_patch(3, 3, -5, -5, 14));
+        stack.add_single_lump("BRDR_TR", test_solid_patch(3, 3, 0, -5, 15));
+        stack.add_single_lump("BRDR_BL", test_solid_patch(3, 3, -5, 0, 16));
+        stack.add_single_lump("BRDR_BR", test_solid_patch(3, 3, 0, 0, 18));
+        let flat = [17u8; 4096];
+        let mut border = ViewBorder::load(&stack, Some(flat));
+        let identity: Vec<u8> = (0..33 * 256).map(|i| (i % 256) as u8).collect();
+        let tables = test_color_tables(&identity);
+        let pal = tables.pal_u32;
+        let sentinel = 0x00CAFEB0u32;
+        let (w, h, screenblocks) = (1920usize, 1080usize, 8u8);
+        let mut fb = Framebuffer::new(w, h);
+        fb.pixels.fill(sentinel);
+        border.draw_for_viewport_region(&mut fb, &pal, screenblocks, false);
+        let expected = fb.pixels.clone();
+        // Pixel (0,0) is outside the reduced-size view, hence border/backdrop.
+        let scribble = expected[0] ^ 0x0000_0001;
+        fb.pixels[0] = scribble;
+
+        // Intact region: matching cache skips the strip copy.
+        border.draw_for_viewport_region(&mut fb, &pal, screenblocks, true);
+        assert_eq!(fb.pixels[0], scribble);
+
+        // Dirty region: matching cache restores the cached strips.
+        border.draw_for_viewport_region(&mut fb, &pal, screenblocks, false);
+        assert_eq!(fb.pixels, expected);
+
+        // Palette change invalidates the cache even with the intact hint.
+        let mut pal2 = pal;
+        pal2[17] ^= 0x00FF_00FF;
+        border.draw_for_viewport_region(&mut fb, &pal2, screenblocks, true);
+        assert_ne!(fb.pixels, expected);
     }
 
     #[test]
@@ -8990,11 +11148,8 @@ mod tests {
         let mut y_lo = 6i32;
         let mut y_hi = 0i32;
         for (x, y0, y1) in intervals {
-            let xu = x as usize;
-            ps.next_start[xu] = ps.head_start[y0 as usize];
-            ps.head_start[y0 as usize] = x;
-            ps.next_end[xu] = ps.head_end[y1 as usize];
-            ps.head_end[y1 as usize] = x;
+            ps.link_plane_start(x, y0 as usize);
+            ps.link_plane_end(x, y1 as usize);
             y_lo = y_lo.min(y0);
             y_hi = y_hi.max(y1);
         }
@@ -9100,6 +11255,133 @@ mod tests {
             sample_flat_bilinear(&tex, 1, 5, 31, &row, None, 4.0, 4.0),
             2
         );
+    }
+
+    #[test]
+    fn sprite_sort_tiebreak_matches_stable_insertion_order() {
+        // Production appends sources in ascending source rank/index order;
+        // this list follows that insertion order with equal-tz ties.
+        let mut stable = vec![
+            (SpriteSrc::Thing(0), 1.0_f64),
+            (SpriteSrc::Thing(2), 10.0),
+            (SpriteSrc::Thing(4), 10.0),
+            (SpriteSrc::Missile(0), 10.0),
+            (SpriteSrc::Puff(0), 10.0),
+            (SpriteSrc::Puff(1), 5.0),
+            (SpriteSrc::TeleportFog(3), 5.0),
+        ];
+        let mut unstable = stable.clone();
+        stable.sort_by(|a, b| b.1.total_cmp(&a.1));
+        unstable.sort_unstable_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| sprite_src_order(a.0).cmp(&sprite_src_order(b.0)))
+        });
+        let stable_order: Vec<_> = stable.iter().map(|x| sprite_src_order(x.0)).collect();
+        let unstable_order: Vec<_> = unstable.iter().map(|x| sprite_src_order(x.0)).collect();
+        assert_eq!(unstable_order, stable_order);
+    }
+
+    #[test]
+    fn sky_cols_cache_matches_fresh_computation() {
+        let tau = std::f64::consts::TAU;
+        let mut cached = PlaneScratch::default();
+        cached.prepare_sky_cols(
+            16,
+            8.0,
+            12.0,
+            tau / 1024.0,
+            0.125,
+            1024,
+            Some(false),
+            SkyProjection::Cylindrical,
+        );
+        let first_col = cached.sky_col.clone();
+        let first_vfactor = cached.sky_vfactor.clone();
+        cached.prepare_sky_cols(
+            16,
+            8.0,
+            12.0,
+            tau / 1024.0,
+            0.125,
+            1024,
+            Some(false),
+            SkyProjection::Cylindrical,
+        );
+        assert_eq!(cached.sky_col, first_col);
+        assert_eq!(cached.sky_vfactor, first_vfactor);
+
+        let mut fresh = PlaneScratch::default();
+        fresh.prepare_sky_cols(
+            16,
+            8.0,
+            12.0,
+            tau / 1024.0,
+            0.125,
+            1024,
+            Some(false),
+            SkyProjection::Cylindrical,
+        );
+        assert_eq!(cached.sky_col, fresh.sky_col);
+        assert_eq!(cached.sky_vfactor, fresh.sky_vfactor);
+
+        cached.prepare_sky_cols(
+            16,
+            8.0,
+            12.0,
+            tau / 1024.0,
+            0.125 + 0.01,
+            1024,
+            Some(false),
+            SkyProjection::Cylindrical,
+        );
+        let mut fresh_changed = PlaneScratch::default();
+        fresh_changed.prepare_sky_cols(
+            16,
+            8.0,
+            12.0,
+            tau / 1024.0,
+            0.125 + 0.01,
+            1024,
+            Some(false),
+            SkyProjection::Cylindrical,
+        );
+        assert_eq!(cached.sky_col, fresh_changed.sky_col);
+        assert_eq!(cached.sky_vfactor, fresh_changed.sky_vfactor);
+    }
+
+    #[test]
+    fn drawseg_grid_skips_non_clipping_non_masked_drawsegs() {
+        let make = |idx: usize, masked: Option<usize>, sil_top: bool, sil_bottom: bool| DrawSeg {
+            x1: 0,
+            x2: 127,
+            col_start: idx * 128,
+            sil_top,
+            sil_bottom,
+            tsil_height: 0.0,
+            bsil_height: 0.0,
+            scale1: 0.0,
+            scale2: 0.0,
+            seg_x1: Fixed::ZERO,
+            seg_y1: Fixed::ZERO,
+            seg_x2: Fixed::ONE,
+            seg_y2: Fixed::ZERO,
+            masked_seg: masked,
+            masked_start: idx * 128,
+            masked_v_anchor: 0.0,
+            masked_light: PreparedScaleLight::Fixed(ShadeRow::Fixed(0)),
+        };
+        let drawsegs = vec![
+            make(0, None, false, false),
+            make(1, None, true, false),
+            make(2, None, false, true),
+            make(3, Some(9), false, false),
+            make(4, None, true, true),
+        ];
+        let mut grid = DrawSegGrid::default();
+        grid.build(128, &drawsegs, false);
+        let mut out = Vec::new();
+        grid.query(0, 127, 128, &mut out);
+        assert_eq!(out, vec![1, 2, 3, 4]);
     }
 
     #[test]
@@ -9233,5 +11515,171 @@ mod tests {
         assert_eq!(verts[2], (24.0, 24.0));
         assert_eq!(verts[3], (100.0, 0.0));
         assert_eq!(lumps.vertexes[2], before);
+    }
+
+    #[test]
+    fn sprite_fast_path_matches_reference_sampling_for_all_variants() {
+        let tables = test_color_tables(&[]);
+        // Post data covers normal palette entries and all translation ranges.
+        let patch: Vec<u8> = vec![
+            0xAA, 0xAA, 0xAA, 0xAA, 0x00, 0x01, 0x72, 0x7E, 0x70, 0x7F, 0xAA, 0xAA,
+        ];
+        let post_data_start = 4usize;
+        let post_len = 6usize;
+        let mut shade_row = [0u32; 256];
+        let mut shade_index_row = [0u8; 256];
+        let mut bright_mask = [0u8; 256];
+        let mut bright_row = [0u32; 256];
+        let mut bright_index_row = [0u8; 256];
+        let mut bright_raw_row = [0u8; 256];
+        let mut sprite_raw_row = [0u8; 256];
+        for i in 0..256 {
+            shade_row[i] = 0x0010_0000 ^ ((i as u32) << 16) ^ ((i as u32) << 8) ^ (255 - i as u32);
+            shade_index_row[i] = (i as u8).wrapping_mul(3).wrapping_add(7);
+            bright_mask[i] = u8::from(i % 3 == 0);
+            bright_row[i] = 0x00F0_0000 ^ ((i as u32) << 8) ^ (i as u32);
+            bright_index_row[i] = (i as u8).wrapping_mul(5).wrapping_add(11);
+            bright_raw_row[i] = (i as u8).wrapping_mul(7).wrapping_add(3);
+            sprite_raw_row[i] = (i as u8).wrapping_mul(11).wrapping_add(1);
+        }
+        let tranmap: Vec<u8> = (0..65536usize)
+            .map(|i| ((i * 13 + (i >> 8) * 7) & 0xFF) as u8)
+            .collect();
+
+        let init_fb = || {
+            let mut fb = Framebuffer::new(4, 8);
+            for i in 0..fb.pixels.len() {
+                fb.pixels[i] = 0x0020_0000 ^ (i as u32 * 0x101);
+                fb.palette_indices[i] = ((i * 37 + 5) & 0xFF) as u8;
+            }
+            fb
+        };
+        let run_reference = |track: bool,
+                             trans_id: u8,
+                             bright: Option<BrightLookup<'_, '_>>,
+                             tm: Option<&[u8]>,
+                             rr: Option<&[u8]>|
+         -> (Vec<u32>, Vec<u8>, u64) {
+            let mut fb = init_fb();
+            let mut writes = 0u64;
+            for sy in 0..8usize {
+                let wz = -(((sy as f64) + 0.5) - 4.0);
+                let row = floor_to_i32(4.0 - wz);
+                if row >= 0 && (row as usize) < post_len {
+                    let raw_px = patch[post_data_start + row as usize];
+                    let pal_px = if trans_id != 0 && (0x70..=0x7F).contains(&raw_px) {
+                        match trans_id {
+                            1 => raw_px - 0x10,
+                            2 => raw_px - 0x30,
+                            3 => raw_px - 0x50,
+                            _ => raw_px,
+                        }
+                    } else {
+                        raw_px
+                    };
+                    let (shaded, shaded_idx) = shade_pixel_index(
+                        raw_px as usize,
+                        pal_px as usize,
+                        &shade_row,
+                        &shade_index_row,
+                        bright,
+                    );
+                    let dst = sy * 4;
+                    let (px, out_idx) = match (tm, rr) {
+                        (Some(tm), Some(rr)) => {
+                            let rr = match bright {
+                                Some(b) if b.mask[raw_px as usize] != 0 => {
+                                    b.raw_row.unwrap_or(rr)
+                                }
+                                _ => rr,
+                            };
+                            boom_blend_translucent(
+                                &tables,
+                                tm,
+                                rr,
+                                fb.palette_indices[dst],
+                                pal_px,
+                            )
+                        }
+                        _ => (shaded, shaded_idx),
+                    };
+                    fb.pixels[dst] = px;
+                    if track {
+                        fb.palette_indices[dst] = out_idx;
+                    }
+                    writes += 1;
+                }
+            }
+            (fb.pixels, fb.palette_indices, writes)
+        };
+
+        for track in [false, true] {
+            for trans_id in 0u8..=4 {
+                for bright_on in [false, true] {
+                    for bright_has_raw in [false, true] {
+                        for translucent in [false, true] {
+                            if translucent && (!track || trans_id != 0) {
+                                continue;
+                            }
+                            let bright_raw: Option<&[u8]> = if bright_has_raw {
+                                Some(bright_raw_row.as_slice())
+                            } else {
+                                None
+                            };
+                            let bright = if bright_on {
+                                Some(BrightLookup {
+                                    mask: &bright_mask,
+                                    row: &bright_row,
+                                    index_row: &bright_index_row,
+                                    raw_row: bright_raw,
+                                })
+                            } else {
+                                None
+                            };
+                            let tm = translucent.then_some(tranmap.as_slice());
+                            let rr: Option<&[u8]> =
+                                translucent.then_some(sprite_raw_row.as_slice());
+                            let mut fb = init_fb();
+                            let writes = draw_sprite_post_fast_dispatch(
+                                &mut fb,
+                                &tables,
+                                &patch,
+                                post_data_start,
+                                post_len,
+                                4.0,
+                                0,
+                                8,
+                                0,
+                                4,
+                                0.0,
+                                4.0,
+                                1.0,
+                                trans_id,
+                                &shade_row,
+                                &shade_index_row,
+                                bright,
+                                tm,
+                                rr,
+                                track,
+                            );
+                            let (pixels, indices, expected_writes) =
+                                run_reference(track, trans_id, bright, tm, rr);
+                            assert_eq!(
+                                writes, expected_writes,
+                                "writes track={track} trans_id={trans_id} bright={bright_on}/{bright_has_raw} translucent={translucent}"
+                            );
+                            assert_eq!(
+                                fb.pixels, pixels,
+                                "pixels track={track} trans_id={trans_id} bright={bright_on}/{bright_has_raw} translucent={translucent}"
+                            );
+                            assert_eq!(
+                                fb.palette_indices, indices,
+                                "indices track={track} trans_id={trans_id} bright={bright_on}/{bright_has_raw} translucent={translucent}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

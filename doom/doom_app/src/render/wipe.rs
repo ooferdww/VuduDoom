@@ -157,7 +157,10 @@ impl ScreenWipe {
         };
         let height = self.height as i32;
         let height_usize = self.height;
+        let width = self.width;
 
+        let mut splits = [0usize; WIPE_COLS];
+        let mut spans = [(0usize, 0usize); WIPE_COLS];
         for i in 0..WIPE_COLS {
             let from = self.prev_y[i];
             let to = self.y[i];
@@ -169,27 +172,33 @@ impl ScreenWipe {
                 (from as f64 + (to - from) as f64 * frac).round() as i32
             }
             .clamp(0, height) as usize;
+            splits[i] = split;
+            spans[i] = (i * width / WIPE_COLS, (i + 1) * width / WIPE_COLS);
+        }
 
-            // Composite this column's scaled native span into `fb`.
-            let x0 = i * self.width / WIPE_COLS;
-            let x1 = (i + 1) * self.width / WIPE_COLS;
-            if x1 <= x0 {
-                continue;
-            }
-            let span = x1 - x0;
-
-            // Top part: revealed `end_pixels` [0..split]
-            for row in 0..split {
-                let idx = row * self.width + x0;
-                fb.pixels[idx..idx + span].copy_from_slice(&self.end_pixels[idx..idx + span]);
-            }
-            // Bottom part: `start_pixels` shifted down by `split`
-            for row in split..height_usize {
-                let src_row = row - split;
-                let dst_idx = row * self.width + x0;
-                let src_idx = src_row * self.width + x0;
-                fb.pixels[dst_idx..dst_idx + span]
-                    .copy_from_slice(&self.start_pixels[src_idx..src_idx + span]);
+        // Row-major composition streams framebuffer rows in order instead of
+        // walking the full target one virtual column at a time. Each
+        // destination pixel takes the same source image row/column as the
+        // original per-column loop.
+        let pixels = &mut fb.pixels;
+        for row in 0..height_usize {
+            let dst_row_base = row * width;
+            for i in 0..WIPE_COLS {
+                let (x0, x1) = spans[i];
+                if x1 <= x0 {
+                    continue;
+                }
+                let split = splits[i];
+                let (src, src_row) = if row < split {
+                    (&self.end_pixels[..], row)
+                } else {
+                    (&self.start_pixels[..], row - split)
+                };
+                let dst_idx = dst_row_base + x0;
+                let src_idx = src_row * width + x0;
+                let span = x1 - x0;
+                pixels[dst_idx..dst_idx + span]
+                    .copy_from_slice(&src[src_idx..src_idx + span]);
             }
         }
     }
@@ -448,5 +457,67 @@ mod tests {
         wipe.composite_melt(&mut mid, 0.25);
         assert_eq!(wipe.m_rnd_index, rnd);
         assert_eq!(wipe.y, y);
+    }
+
+    #[test]
+    fn row_major_melt_matches_reference_column_major_mapping() {
+        for &(w, h) in &[(320usize, 200usize), (321, 199), (640, 400), (1765, 993)] {
+            let start: Vec<u32> = (0..w * h)
+                .map(|i| (i as u32).wrapping_mul(2_654_435_761) ^ 0x1111_2222)
+                .collect();
+            let end: Vec<u32> = (0..w * h)
+                .map(|i| (i as u32).wrapping_mul(2_246_822_519) ^ 0x3333_4444)
+                .collect();
+            let mut wipe = ScreenWipe::new();
+            wipe.init_melt(w, h, &start, &end);
+            for i in 0..WIPE_COLS {
+                let i = i as i32;
+                let span = h as i32 + 20;
+                wipe.prev_y[i as usize] = ((i * 37) % span) - 10;
+                wipe.y[i as usize] = ((i * 53 + 7) % span) - 10;
+            }
+            for &frac in &[0.0_f64, 0.25, 0.5, 0.73, 1.0] {
+                let mut fb = Framebuffer::new(w, h);
+                fb.pixels.fill(0xDEAD_BEEF);
+                wipe.composite_melt(&mut fb, frac);
+
+                let mut expected = vec![0u32; w * h];
+                let height = h as i32;
+                for i in 0..WIPE_COLS {
+                    let from = wipe.prev_y[i];
+                    let to = wipe.y[i];
+                    let split = if frac <= 0.0 {
+                        from
+                    } else if frac >= 1.0 {
+                        to
+                    } else {
+                        (from as f64 + (to - from) as f64 * frac).round() as i32
+                    }
+                    .clamp(0, height) as usize;
+                    let x0 = i * w / WIPE_COLS;
+                    let x1 = (i + 1) * w / WIPE_COLS;
+                    if x1 <= x0 {
+                        continue;
+                    }
+                    let span = x1 - x0;
+                    for row in 0..split {
+                        let idx = row * w + x0;
+                        expected[idx..idx + span]
+                            .copy_from_slice(&end[idx..idx + span]);
+                    }
+                    for row in split..h {
+                        let src_row = row - split;
+                        let dst_idx = row * w + x0;
+                        let src_idx = src_row * w + x0;
+                        expected[dst_idx..dst_idx + span]
+                            .copy_from_slice(&start[src_idx..src_idx + span]);
+                    }
+                }
+                assert_eq!(
+                    fb.pixels, expected,
+                    "melt mismatch at {w}x{h} frac={frac}"
+                );
+            }
+        }
     }
 }

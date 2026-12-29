@@ -1282,6 +1282,54 @@ fn refresh_display_timing(
     }
 }
 
+/// Deterministic per-frame framebuffer hash harness (`VUDU_FB_HASH=1`).
+/// Prints one `FBHASH` line per presented frame so rendered output can be
+/// compared across optimization builds without writing image files.
+fn fb_hash_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        env::var("VUDU_FB_HASH")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
+fn hash_framebuffer(pixels: &[u32], width: usize, height: usize, frame_idx: u64) -> u64 {
+    let mut a = 0xcbf2_9ce4_8422_2325u64
+        ^ frame_idx
+        ^ ((width as u64) << 32)
+        ^ (height as u64);
+    let mut b = 0x9e37_79b9_7f4a_7c15u64.rotate_left(17) ^ (pixels.len() as u64);
+    let mut chunks = pixels.chunks_exact(2);
+    for chunk in &mut chunks {
+        let v = (chunk[0] as u64) | ((chunk[1] as u64) << 32);
+        a = (a ^ v).wrapping_mul(0x0000_0100_0000_01b3);
+        b = (b ^ v.rotate_left(23)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    if let Some(&last) = chunks.remainder().first() {
+        a = (a ^ (last as u64)).wrapping_mul(0x0000_0100_0000_01b3);
+        b = (b ^ (last as u64).rotate_left(41)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    (a ^ b.rotate_left(29)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+}
+
+fn record_fb_hash(pixels: &[u32], width: usize, height: usize, wipe: bool) {
+    if !fb_hash_enabled() {
+        return;
+    }
+    static NEXT_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let idx = NEXT_FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let hash = hash_framebuffer(pixels, width, height, idx);
+    println!(
+        "{} {} {}x{} {:016x}",
+        if wipe { "FBHASHW" } else { "FBHASH" },
+        idx,
+        width,
+        height,
+        hash
+    );
+}
+
 /// Present the framebuffer and record one completed presentation for the FPS
 /// counter. The timestamp is sampled after `present_argb` returns so render
 /// and platform-present cost is included; skipped passes never call this.
@@ -1293,7 +1341,9 @@ fn present_and_record(
     time_origin: Instant,
     fps_window: &mut timing::PresentFpsWindow,
     profile: Option<&mut profile::Profiler>,
+    wipe: bool,
 ) {
+    record_fb_hash(pixels, width, height, wipe);
     window.present_argb(pixels, width, height);
     // Keep the FPS window timestamp sampled immediately after `present_argb`
     // returns; profiling capture happens after this line so the normal
@@ -1472,6 +1522,7 @@ fn run_screen_wipe(
             time_origin,
             fps_window,
             profile.as_deref_mut(),
+            true,
         );
         if let Some(p) = profile.as_deref_mut() {
             let fb2d = fb.take_2d_profile();
@@ -1739,7 +1790,7 @@ fn run_interactive_map(
         start.skill,
     );
     pal.set_gamma(menu.usegamma);
-    let view_border = render::viewport::ViewBorder::load(stack, backdrop_flat);
+    let mut view_border = render::viewport::ViewBorder::load(stack, backdrop_flat);
     let pause_patch = stack.lump_data_by_name("M_PAUSE").map(|b| b.to_vec());
     let wi_render = render::intermission::IntermissionRenderer::load(stack);
     let fin_render = render::finale::FinaleRenderer::load_with_deh(stack, &deh.state);
@@ -2169,7 +2220,7 @@ fn run_interactive_map(
     // `snap_requested` starts set so the first presentation/tic captures the
     // startup level/title state (or any startup loadgame commit) cleanly.
 
-    // Fixed-timestep presentation scheduler (UNCAPPED_AUDIT.md §2).
+    // Fixed-timestep presentation scheduler (UNCAPPED_AUDIT.md Â§2).
     // `time_origin` anchors all monotonic nanosecond deadlines; the simulation
     // accumulator is exact integer `nanoseconds * 35` units and never discards
     // wall-clock debt.
@@ -2191,6 +2242,13 @@ fn run_interactive_map(
     // title/intermission/finale frames between simulation tics. Cleared on
     // every non-eligible render/wipe frame.
     let mut repeated_frame_cache: Option<RepeatedFrameCache> = None;
+    // Persistent outside-view border strips and statusbar band: `true` only
+    // when the current framebuffer still contains those exact cached pixels.
+    // Any later writer that can overlap them clears the corresponding flag.
+    let mut border_region_valid = false;
+    let mut statusbar_region_valid = false;
+    let mut region_fb_identity = 0usize;
+    let mut region_layout_key: Option<(usize, usize, bool, u8)> = None;
     let mut sim_tic_serial: u64 = 0;
     let mut pending_mouse_dx: f64 = 0.0;
     let mut pending_mouse_dy: f64 = 0.0;
@@ -2872,7 +2930,7 @@ fn run_interactive_map(
         }
 
         // ----------------------------------------------------------------
-        // Fixed-timestep clock and frame pacer (UNCAPPED_AUDIT.md §2, §7).
+        // Fixed-timestep clock and frame pacer (UNCAPPED_AUDIT.md Â§2, Â§7).
         // Events are processed once per pass; simulation tics are detached
         // from rendered frames below.
         // ----------------------------------------------------------------
@@ -4034,6 +4092,26 @@ fn run_interactive_map(
             None
         };
         if !reused_frame {
+            // Persistent 2D regions belong to one framebuffer allocation and
+            // layout. Any resize/reallocation/widescreen/screenblocks change
+            // forces a full border/statusbar redraw first.
+            let fb_identity = fb.pixels.as_ptr() as usize;
+            let layout_key = (fb.width, fb.height, fb.widescreen, screenblocks);
+            if fb_identity != region_fb_identity
+                || region_layout_key != Some(layout_key)
+            {
+                border_region_valid = false;
+                statusbar_region_valid = false;
+                region_fb_identity = fb_identity;
+                region_layout_key = Some(layout_key);
+            }
+            // Only the gameplay branch establishes/preserves these regions.
+            // Wipe target frames are redrawn from scratch and then overwritten
+            // by the melt, so never carry resident flags through them.
+            if start_pixels.is_some() || screen != ScreenClass::Gameplay3d {
+                border_region_valid = false;
+                statusbar_region_valid = false;
+            }
             match screen {
                 ScreenClass::Automap => {
                     // Vanilla `D_Display`: automap replaces the 3D viewport with a
@@ -4090,10 +4168,18 @@ fn run_interactive_map(
                     }
                     if screenblocks < 10 {
                         let phase_start = profile.as_ref().map(|p| p.phase_start());
-                        view_border.draw_for_viewport(&mut fb, &tables.pal_u32, screenblocks);
+                        view_border.draw_for_viewport_region(
+                            &mut fb,
+                            &tables.pal_u32,
+                            screenblocks,
+                            border_region_valid,
+                        );
+                        border_region_valid = true;
                         if let Some(p) = profile.as_mut() {
                             p.record_phase(profile::Phase::ViewBorder, phase_start);
                         }
+                    } else {
+                        border_region_valid = false;
                     }
                     let mut vp_stats = profile
                         .as_ref()
@@ -4124,7 +4210,12 @@ fn run_interactive_map(
                     }
                     if screen.shows_statusbar(screenblocks) {
                         let phase_start = profile.as_ref().map(|p| p.phase_start());
-                        sbar.draw(&mut fb, &tables.pal_u32, &body);
+                        let band_rewritten = sbar.draw_region(
+                            &mut fb,
+                            &tables.pal_u32,
+                            &body,
+                            statusbar_region_valid,
+                        );
                         if let Some(p) = profile.as_mut() {
                             p.record_phase(profile::Phase::Statusbar, phase_start);
                         }
@@ -4132,18 +4223,30 @@ fn run_interactive_map(
                         // (`screenblocks == 10`), the screenblocks bottom border
                         // forms the upper part of the statusbar side wings; the
                         // centered STBAR content drawn above stays untouched.
+                        // If the cached band was left intact, its prior wing
+                        // overlay is still present and must not be redrawn.
                         let phase_start = profile.as_ref().map(|p| p.phase_start());
-                        view_border.draw_statusbar_wing_border(
-                            &mut fb,
-                            &tables.pal_u32,
-                            screenblocks,
-                        );
+                        if band_rewritten {
+                            view_border.draw_statusbar_wing_border(
+                                &mut fb,
+                                &tables.pal_u32,
+                                screenblocks,
+                            );
+                        }
+                        statusbar_region_valid = true;
                         if let Some(p) = profile.as_mut() {
                             p.record_phase(profile::Phase::StatusbarWings, phase_start);
                         }
+                    } else {
+                        statusbar_region_valid = false;
                     }
                     let phase_start = profile.as_ref().map(|p| p.phase_start());
                     hud.draw(&mut fb, &tables.pal_u32, false);
+                    if hud.has_visible_message() {
+                        // The gameplay message starts at the target's top-left
+                        // and can overlap the reduced-size view border strips.
+                        border_region_valid = false;
+                    }
                     if let Some(p) = profile.as_mut() {
                         p.record_phase(profile::Phase::Hud, phase_start);
                     }
@@ -4202,6 +4305,8 @@ fn run_interactive_map(
         }
 
         if let Some(start) = start_pixels {
+            border_region_valid = false;
+            statusbar_region_valid = false;
             // The next frame (including black bars for 4:3 screens) is the end
             // image; the melt spans the entire presentation target.
             let end = fb.pixels.clone();
@@ -4288,6 +4393,7 @@ fn run_interactive_map(
                 time_origin,
                 &mut fps_window,
                 profile.as_mut(),
+                false,
             );
             if let Some(p) = profile.as_mut() {
                 let fb2d = fb.take_2d_profile();
@@ -4302,12 +4408,19 @@ fn run_interactive_map(
             // every screen class; they never clear the background behind them.
             let menu_start = profile.as_ref().map(|p| p.phase_start());
             menu.draw(&mut fb, &tables.pal_u32);
+            if menu_active {
+                // Menus/modal messages can overlap both the border and the
+                // statusbar band (e.g. full-screen HELP pages).
+                border_region_valid = false;
+                statusbar_region_valid = false;
+            }
             if let Some(p) = profile.as_mut() {
                 p.record_phase(profile::Phase::MenuOverlay, menu_start);
             }
             if cfg.show_fps {
                 let fps_start = profile.as_ref().map(|p| p.phase_start());
                 hud.draw_fps_overlay(&mut fb, &tables.pal_u32, fps_window.fps());
+                border_region_valid = false;
                 if let Some(p) = profile.as_mut() {
                     p.record_phase(profile::Phase::FpsOverlay, fps_start);
                 }
@@ -4331,6 +4444,7 @@ fn run_interactive_map(
                 time_origin,
                 &mut fps_window,
                 profile.as_mut(),
+                false,
             );
             // Dynamic resolution observes only eligible gameplay 3D frames:
             // no menu overlay, pause, wipe, static/reused frame, or unfocused

@@ -173,6 +173,7 @@ const VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR: u32 = 0x1;
 const VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR: u32 = 0x2;
 const VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR: u32 = 0x4;
 const VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR: u32 = 0x8;
+const VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR: u32 = 0x1;
 
 const VK_FORMAT_B8G8R8A8_UNORM: i32 = 44;
 const VK_FORMAT_B8G8R8A8_SRGB: i32 = 50;
@@ -193,12 +194,14 @@ const VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT: u32 = 0x1;
 const VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT: u32 = 0x80;
 const VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT: u32 = 0x400;
 const VK_PIPELINE_STAGE_TRANSFER_BIT: u32 = 0x1000;
+const VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT: u32 = 0x2000;
 const VK_ACCESS_SHADER_READ_BIT: u32 = 0x20;
 const VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT: u32 = 0x400;
 const VK_ACCESS_TRANSFER_WRITE_BIT: u32 = 0x1000;
 const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 0x1;
 const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 0x2;
 const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: u32 = 0x4;
+const VK_MEMORY_PROPERTY_HOST_CACHED_BIT: u32 = 0x8;
 const VK_COMMAND_BUFFER_LEVEL_PRIMARY: i32 = 0;
 const VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: u32 = 0x1;
 const VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT: u32 = 0x2;
@@ -1776,6 +1779,46 @@ fn find_memory_type(
     fallback
 }
 
+/// Pick host-visible memory for the CPU-written staging buffer.
+///
+/// On discrete GPUs the first host-visible type is usually device-local BAR
+/// memory (small, write-combined), making the per-frame multi-megabyte upload
+/// much slower than cached system RAM. Prefer `HOST_CACHED` non-device-local
+/// memory; preserve `HOST_COHERENT` only when the chosen type actually has it.
+fn find_staging_memory_type(
+    props: &VkPhysicalDeviceMemoryProperties,
+    type_bits: u32,
+) -> Option<(u32, bool)> {
+    let mut best: Option<(u32, bool, u8)> = None;
+    let count = props.memory_type_count.min(MAX_MEMORY_TYPES as u32) as usize;
+    for i in 0..count {
+        if type_bits & (1u32 << i) == 0 {
+            continue;
+        }
+        let flags = props.memory_types[i].property_flags;
+        if flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT == 0 {
+            continue;
+        }
+        let cached = flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT != 0;
+        let coherent = flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT != 0;
+        let device_local = flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT != 0;
+        let rank = match (cached, coherent, device_local) {
+            (true, true, false) => 0,
+            (true, false, false) => 1,
+            (true, true, true) => 2,
+            (true, false, true) => 3,
+            (false, true, false) => 4,
+            (false, false, false) => 5,
+            (false, true, true) => 6,
+            (false, false, true) => 7,
+        };
+        if best.map_or(true, |(_, _, r)| rank < r) {
+            best = Some((i as u32, coherent, rank));
+        }
+    }
+    best.map(|(idx, coherent, _)| (idx, coherent))
+}
+
 pub struct VulkanPresenter {
     _library: VulkanLibrary,
     instance: VkInstance,
@@ -1792,6 +1835,10 @@ pub struct VulkanPresenter {
     swapchain_format: i32,
     swapchain_color_space: i32,
     swapchain_extent: VkExtent2D,
+    /// Swapchain images can be uploaded directly with `vkCmdCopyBufferToImage`
+    /// for exact full-target identity frames (UNORM format, opaque composite
+    /// alpha, and `TRANSFER_DST` usage supported by the surface).
+    swapchain_direct_upload: bool,
     present_mode: i32,
     /// Desired vsync state; FIFO when true, legacy non-blocking modes when off.
     vsync: bool,
@@ -1823,6 +1870,10 @@ pub struct VulkanPresenter {
     sampler_nearest: VkSampler,
     sampler_smooth: VkSampler,
     render_pass: VkRenderPass,
+    /// Same attachment format/subpass as `render_pass` but with
+    /// `LOAD_OP_DONT_CARE`; used when the fullscreen triangle covers the
+    /// entire target and the load/clear is redundant.
+    render_pass_full: VkRenderPass,
     render_pass_format: i32,
     pipeline_nearest: VkPipeline,
     pipeline_smooth: VkPipeline,
@@ -2028,6 +2079,7 @@ impl VulkanPresenter {
                 width: 0,
                 height: 0,
             },
+            swapchain_direct_upload: false,
             present_mode: 0,
             vsync: false,
             images: Vec::new(),
@@ -2054,6 +2106,7 @@ impl VulkanPresenter {
             sampler_nearest: 0,
             sampler_smooth: 0,
             render_pass: 0,
+            render_pass_full: 0,
             render_pass_format: 0,
             pipeline_nearest: 0,
             pipeline_smooth: 0,
@@ -2509,10 +2562,18 @@ impl VulkanPresenter {
                     ptr::null(),
                 );
             }
+            if self.render_pass_full != 0 {
+                (self.device_fns.destroy_render_pass)(
+                    self.device,
+                    self.render_pass_full,
+                    ptr::null(),
+                );
+            }
         }
         self.pipeline_nearest = 0;
         self.pipeline_smooth = 0;
         self.render_pass = 0;
+        self.render_pass_full = 0;
         self.render_pass_format = 0;
     }
 
@@ -2521,7 +2582,7 @@ impl VulkanPresenter {
             return true;
         }
         self.destroy_render_pass_objects();
-        let attachment = VkAttachmentDescription {
+        let mut attachment = VkAttachmentDescription {
             flags: 0,
             format,
             samples: VK_SAMPLE_COUNT_1_BIT,
@@ -2579,7 +2640,36 @@ impl VulkanPresenter {
         {
             return false;
         }
+        // Full-target draws overwrite every pixel, so a second compatible
+        // render pass skips the redundant full-target clear. Load/store ops
+        // are not part of render-pass compatibility, so the same pipelines
+        // and framebuffers remain valid for both variants.
+        attachment.load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        let render_pass_info_full = VkRenderPassCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            attachment_count: 1,
+            p_attachments: &attachment,
+            subpass_count: 1,
+            p_subpasses: &subpass,
+            dependency_count: 1,
+            p_dependencies: &dependency,
+        };
+        let mut render_pass_full: VkRenderPass = 0;
+        if (self.device_fns.create_render_pass)(
+            self.device,
+            &render_pass_info_full,
+            ptr::null(),
+            &mut render_pass_full,
+        ) != VK_SUCCESS
+            || render_pass_full == 0
+        {
+            (self.device_fns.destroy_render_pass)(self.device, render_pass, ptr::null());
+            return false;
+        }
         self.render_pass = render_pass;
+        self.render_pass_full = render_pass_full;
         self.render_pass_format = format;
         let Some(pipeline_nearest) =
             self.create_presentation_pipeline(self.fragment_shader_nearest)
@@ -2869,6 +2959,7 @@ impl VulkanPresenter {
                 );
                 self.swapchain = 0;
             }
+            self.swapchain_direct_upload = false;
             for semaphore in self.render_finished.drain(..) {
                 if semaphore != 0 {
                     (self.device_fns.destroy_semaphore)(self.device, semaphore, ptr::null());
@@ -2974,6 +3065,14 @@ impl VulkanPresenter {
             return Err(GpuPresentResult::Failed);
         };
 
+        let supports_transfer_dst =
+            caps.supported_usage_flags & VK_IMAGE_USAGE_TRANSFER_DST_BIT != 0;
+        let swapchain_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+            | if supports_transfer_dst {
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT
+            } else {
+                0
+            };
         let swapchain_info = VkSwapchainCreateInfoKhr {
             s_type: VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
             p_next: ptr::null(),
@@ -2984,7 +3083,7 @@ impl VulkanPresenter {
             image_color_space: color_space,
             image_extent: extent,
             image_array_layers: 1,
-            image_usage: VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+            image_usage: swapchain_usage,
             image_sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
             queue_family_index_count: 0,
             p_queue_family_indices: ptr::null(),
@@ -3153,6 +3252,10 @@ impl VulkanPresenter {
         self.swapchain_format = format;
         self.swapchain_color_space = color_space;
         self.swapchain_extent = extent;
+        self.swapchain_direct_upload = supports_transfer_dst
+            && format == VK_FORMAT_B8G8R8A8_UNORM
+            && composite_alpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
+            && (caps.current_transform as u32) & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR != 0;
         self.present_mode = present_mode;
         self.needs_recreate = false;
         Ok(())
@@ -3218,12 +3321,9 @@ impl VulkanPresenter {
             self.staging_buffer,
             &mut requirements,
         );
-        let Some((memory_type_index, coherent)) = find_memory_type(
-            &self.memory_props,
-            requirements.memory_type_bits,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
-            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-        ) else {
+        let Some((memory_type_index, coherent)) =
+            find_staging_memory_type(&self.memory_props, requirements.memory_type_bits)
+        else {
             self.destroy_staging();
             return Err(GpuPresentResult::Failed);
         };
@@ -3330,6 +3430,7 @@ impl VulkanPresenter {
                 || self.swapchain == 0
                 || self.images.is_empty()
                 || self.render_pass == 0
+                || self.render_pass_full == 0
                 || self.pipeline_nearest == 0
                 || self.pipeline_smooth == 0
                 || self.framebuffers.len() != self.images.len()
@@ -3403,7 +3504,6 @@ impl VulkanPresenter {
                     return GpuPresentResult::Failed;
                 }
             }
-
             if (self.device_fns.reset_command_buffer)(self.command_buffer, 0) != VK_SUCCESS {
                 return GpuPresentResult::Failed;
             }
@@ -3418,6 +3518,14 @@ impl VulkanPresenter {
             {
                 return GpuPresentResult::Failed;
             }
+            let full_target_rect = rect.x == 0
+                && rect.y == 0
+                && rect.width == target_width
+                && rect.height == target_height;
+            let direct_upload = self.swapchain_direct_upload
+                && src_width == target_width
+                && src_height == target_height
+                && full_target_rect;
             let subresource_range = VkImageSubresourceRange {
                 aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
                 base_mip_level: 0,
@@ -3425,6 +3533,86 @@ impl VulkanPresenter {
                 base_array_layer: 0,
                 layer_count: 1,
             };
+            if direct_upload {
+                // Full-target identity frame: copy the mapped staging buffer
+                // straight into the acquired swapchain image. The raw BGRA
+                // bytes are identical to what the scaling shader path uploads
+                // and outputs, without src_image, render pass, or draw.
+                let target_image = self.images[image_slot];
+                let to_transfer = VkImageMemoryBarrier {
+                    s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                    p_next: ptr::null(),
+                    src_access_mask: 0,
+                    dst_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                    old_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+                    new_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                    dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                    image: target_image,
+                    subresource_range,
+                };
+                (self.device_fns.cmd_pipeline_barrier)(
+                    self.command_buffer,
+                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0,
+                    0,
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    1,
+                    &to_transfer,
+                );
+                let copy_region = VkBufferImageCopy {
+                    buffer_offset: 0,
+                    buffer_row_length: 0,
+                    buffer_image_height: 0,
+                    image_subresource: VkImageSubresourceLayers {
+                        aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                    image_offset: VkOffset3D { x: 0, y: 0, z: 0 },
+                    image_extent: VkExtent3D {
+                        width: target_width as u32,
+                        height: target_height as u32,
+                        depth: 1,
+                    },
+                };
+                (self.device_fns.cmd_copy_buffer_to_image)(
+                    self.command_buffer,
+                    self.staging_buffer,
+                    target_image,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    1,
+                    &copy_region,
+                );
+                let to_present = VkImageMemoryBarrier {
+                    s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                    p_next: ptr::null(),
+                    src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                    dst_access_mask: 0,
+                    old_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    new_layout: VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                    src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                    dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                    image: target_image,
+                    subresource_range,
+                };
+                (self.device_fns.cmd_pipeline_barrier)(
+                    self.command_buffer,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                    0,
+                    0,
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    1,
+                    &to_present,
+                );
+            } else {
             let to_transfer = VkImageMemoryBarrier {
                 s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                 p_next: ptr::null(),
@@ -3509,7 +3697,11 @@ impl VulkanPresenter {
             let render_pass_begin = VkRenderPassBeginInfo {
                 s_type: VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
                 p_next: ptr::null(),
-                render_pass: self.render_pass,
+                render_pass: if full_target_rect {
+                    self.render_pass_full
+                } else {
+                    self.render_pass
+                },
                 framebuffer: self.framebuffers[image_slot],
                 render_area,
                 clear_value_count: 1,
@@ -3575,12 +3767,16 @@ impl VulkanPresenter {
             );
             (self.device_fns.cmd_draw)(self.command_buffer, 3, 1, 0, 0);
             (self.device_fns.cmd_end_render_pass)(self.command_buffer);
+            }
             if (self.device_fns.end_command_buffer)(self.command_buffer) != VK_SUCCESS {
                 return GpuPresentResult::Failed;
             }
-
             let wait_semaphores = [self.acquire_semaphore];
-            let wait_stages = [VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT];
+            let wait_stages = [if direct_upload {
+                VK_PIPELINE_STAGE_TRANSFER_BIT
+            } else {
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+            }];
             let signal_semaphores = [self.render_finished[image_slot]];
             let command_buffers = [self.command_buffer];
             let submit_info = VkSubmitInfo {

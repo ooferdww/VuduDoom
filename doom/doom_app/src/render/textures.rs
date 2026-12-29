@@ -1210,22 +1210,22 @@ impl TextureAtlas {
             return None;
         }
         let key = normalize_name(raw_name);
-        if let Some(idx) = self.texture_index.get(&key) {
-            let idx = idx as usize;
-            if let Some(anim_idx) = self.texture_anim.get(idx).copied().flatten() {
-                let anim = &self.anims[anim_idx];
-                let step = (level_time.max(0) as usize) / anim.speed;
-                let pic = anim.basepic + ((step + idx) % anim.numpics);
-                if let Some(&id) = self.texture_rec_to_id.get(pic) {
-                    if let Some(tex) = self.textures.get(id as usize) {
-                        if let Some(&resolved) = self.texture_names.get(pic) {
-                            return Some((resolved, tex));
-                        }
+        let idx = self.texture_index.get(&key)? as usize;
+        if let Some(anim_idx) = self.texture_anim.get(idx).copied().flatten() {
+            let anim = &self.anims[anim_idx];
+            let step = (level_time.max(0) as usize) / anim.speed;
+            let pic = anim.basepic + ((step + idx) % anim.numpics);
+            if let Some(&id) = self.texture_rec_to_id.get(pic) {
+                if let Some(tex) = self.textures.get(id as usize) {
+                    if let Some(&resolved) = self.texture_names.get(pic) {
+                        return Some((resolved, tex));
                     }
                 }
             }
         }
-        let id = self.texture_ids.get(&key)? as usize;
+        // `texture_index` and `texture_rec_to_id` are parallel record arrays,
+        // so the non-animated path needs no second name lookup in `texture_ids`.
+        let id = *self.texture_rec_to_id.get(idx)? as usize;
         self.textures.get(id).map(|tex| (key, tex))
     }
 

@@ -424,4 +424,5 @@ impl NativeWindow {
             Self::Win32(w) => w.take_present_profile(),
         }
     }
+
 }

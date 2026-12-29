@@ -495,6 +495,13 @@ impl HudMessenger {
         );
     }
 
+    /// Whether `draw(..., false)` would write the gameplay message overlay.
+    /// The caller uses this to invalidate persistent border pixels when a
+    /// message can overlap the reduced-screenborder region.
+    pub fn has_visible_message(&self) -> bool {
+        self.message_on && !self.message.is_empty()
+    }
+
     /// Draw the active message at `(HU_MSGX, HU_MSGY)` anchored at the target's
     /// top-left gameplay edge (outside the centered 4:3 content box) and, while
     /// the automap is active, the map title at `(HU_TITLEX, HU_TITLEY)` at the
