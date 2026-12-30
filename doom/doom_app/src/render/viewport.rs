@@ -18,7 +18,9 @@ use doom_wad::stack::WadStack;
 
 use crate::config::{LightingMode, SkyProjection};
 use crate::render::interp::{f64_to_fixed, rad_to_bam, RenderFrameState};
-use crate::render::textures::{normalize_name, wrap_texture_v, TextureAtlas, WallTexture};
+use crate::render::textures::{
+    normalize_name, wrap_texture_v, DecodedPatch, TextureAtlas, WallTexture,
+};
 use crate::render::{
     ColorTables, ContentRect, FrameLayout, Framebuffer, ShadeRow, BLACK_PIXEL, VIRTUAL_HEIGHT,
     VIRTUAL_VIEW_HEIGHT, VIRTUAL_WIDTH,
@@ -480,6 +482,9 @@ impl WallBatch {
 /// Sixteen truecolor pixels fill one 64-byte cache line, mirroring DSDA's
 /// 4-column 8-bit quad flush while matching our 32-bit framebuffer.
 const WALL_GROUP_COLS: usize = 16;
+/// A two-sided wall column can queue an upper and a lower tier, so reserve
+/// two entries per buffered column.
+const WALL_GROUP_MAX_ENTRIES: usize = WALL_GROUP_COLS * 2;
 
 /// One-pixel column sources used for missing (`tex=None`) and zero-sized
 /// textures. Sampling them through the normal pow2 path yields the same
@@ -487,11 +492,14 @@ const WALL_GROUP_COLS: usize = 16;
 static MISSING_WALL_COL: [u8; 1] = [84];
 static ZERO_WALL_COL: [u8; 1] = [0];
 
-/// One deferred wall column with all context needed to sample it exactly like
+/// One deferred wall tier with all context needed to sample it exactly like
 /// `draw_tex_col_impl`. Columns are only grouped while their screen x values
-/// are contiguous, so `start_x + slot` is the destination column.
+/// are contiguous, so `start_x + dst_col` is the destination column; upper and
+/// lower tiers of a two-sided wall share the same `dst_col` and stay in draw
+/// order.
 #[derive(Clone, Copy)]
 struct WallColDraw<'a> {
+    dst_col: usize,
     y0: i32,
     y1: i32,
     inv_focal: f64,
@@ -507,6 +515,7 @@ struct WallColDraw<'a> {
 impl<'a> WallColDraw<'a> {
     fn empty() -> Self {
         Self {
+            dst_col: 0,
             y0: 0,
             y1: 0,
             inv_focal: 0.0,
@@ -522,8 +531,9 @@ impl<'a> WallColDraw<'a> {
 }
 
 struct WallGroup<'a> {
-    cols: [WallColDraw<'a>; WALL_GROUP_COLS],
+    cols: [WallColDraw<'a>; WALL_GROUP_MAX_ENTRIES],
     len: usize,
+    col_count: usize,
     start_x: usize,
     next_x: usize,
 }
@@ -531,8 +541,9 @@ struct WallGroup<'a> {
 impl<'a> WallGroup<'a> {
     fn new() -> Self {
         Self {
-            cols: [WallColDraw::empty(); WALL_GROUP_COLS],
+            cols: [WallColDraw::empty(); WALL_GROUP_MAX_ENTRIES],
             len: 0,
+            col_count: 0,
             start_x: 0,
             next_x: 0,
         }
@@ -546,6 +557,7 @@ impl<'a> WallGroup<'a> {
     #[inline]
     fn reset(&mut self) {
         self.len = 0;
+        self.col_count = 0;
     }
 }
 
@@ -595,7 +607,7 @@ fn sample_group_pixel<const BRIGHT: bool, const TRACK: bool, const POW2: bool>(
 /// filling adjacent framebuffer pixels in one cache line.
 #[allow(clippy::too_many_arguments)]
 fn draw_wall_group_entries<const BRIGHT: bool, const TRACK: bool, const ALL_POW2: bool>(
-    cols: &[WallColDraw<'_>; WALL_GROUP_COLS],
+    cols: &[WallColDraw<'_>],
     n: usize,
     start_dst_x: usize,
     view_y: usize,
@@ -657,6 +669,7 @@ fn draw_wall_group_entries<const BRIGHT: bool, const TRACK: bool, const ALL_POW2
             if c.y1 <= block_y || c.y0 >= block_end {
                 continue;
             }
+            let dst_col = c.dst_col;
             let inv_focal = c.inv_focal;
             let v_anchor = c.v_anchor;
             let col = c.col;
@@ -691,15 +704,15 @@ fn draw_wall_group_entries<const BRIGHT: bool, const TRACK: bool, const ALL_POW2
                     );
                     // SAFETY: active column and full block are inside fb bounds.
                     unsafe {
-                        *p0.add(i) = px0;
-                        *p1.add(i) = px1;
-                        *p2.add(i) = px2;
-                        *p3.add(i) = px3;
+                        *p0.add(dst_col) = px0;
+                        *p1.add(dst_col) = px1;
+                        *p2.add(dst_col) = px2;
+                        *p3.add(dst_col) = px3;
                         if TRACK {
-                            *q0.add(i) = ix0;
-                            *q1.add(i) = ix1;
-                            *q2.add(i) = ix2;
-                            *q3.add(i) = ix3;
+                            *q0.add(dst_col) = ix0;
+                            *q1.add(dst_col) = ix1;
+                            *q2.add(dst_col) = ix2;
+                            *q3.add(dst_col) = ix3;
                         }
                     }
                 } else {
@@ -715,9 +728,9 @@ fn draw_wall_group_entries<const BRIGHT: bool, const TRACK: bool, const ALL_POW2
                         );
                         // SAFETY: active row and column are inside fb bounds.
                         unsafe {
-                            *pk.add(i) = px;
+                            *pk.add(dst_col) = px;
                             if TRACK {
-                                *qk.add(i) = ix;
+                                *qk.add(dst_col) = ix;
                             }
                         }
                     }
@@ -738,15 +751,15 @@ fn draw_wall_group_entries<const BRIGHT: bool, const TRACK: bool, const ALL_POW2
                     );
                     // SAFETY: active column and full block are inside fb bounds.
                     unsafe {
-                        *p0.add(i) = px0;
-                        *p1.add(i) = px1;
-                        *p2.add(i) = px2;
-                        *p3.add(i) = px3;
+                        *p0.add(dst_col) = px0;
+                        *p1.add(dst_col) = px1;
+                        *p2.add(dst_col) = px2;
+                        *p3.add(dst_col) = px3;
                         if TRACK {
-                            *q0.add(i) = ix0;
-                            *q1.add(i) = ix1;
-                            *q2.add(i) = ix2;
-                            *q3.add(i) = ix3;
+                            *q0.add(dst_col) = ix0;
+                            *q1.add(dst_col) = ix1;
+                            *q2.add(dst_col) = ix2;
+                            *q3.add(dst_col) = ix3;
                         }
                     }
                 } else {
@@ -762,9 +775,9 @@ fn draw_wall_group_entries<const BRIGHT: bool, const TRACK: bool, const ALL_POW2
                         );
                         // SAFETY: active row and column are inside fb bounds.
                         unsafe {
-                            *pk.add(i) = px;
+                            *pk.add(dst_col) = px;
                             if TRACK {
-                                *qk.add(i) = ix;
+                                *qk.add(dst_col) = ix;
                             }
                         }
                     }
@@ -779,6 +792,11 @@ fn draw_wall_group_entries<const BRIGHT: bool, const TRACK: bool, const ALL_POW2
         let remaining = (max_y - block_y) as usize;
         for i in 0..n {
             let c = &cols[i];
+            // A column clipped above `block_y` must not write into this block,
+            // and `c.y1 - block_y` would otherwise cast negative to usize.
+            if c.y1 <= block_y || c.y0 >= max_y {
+                continue;
+            }
             let k0 = if c.y0 > block_y {
                 (c.y0 - block_y) as usize
             } else {
@@ -799,7 +817,7 @@ fn draw_wall_group_entries<const BRIGHT: bool, const TRACK: bool, const ALL_POW2
             let row = c.row;
             let index_row = if TRACK { c.index_row } else { &ZERO_INDEX_ROW };
             let bright = if BRIGHT { c.bright } else { None };
-            for k in k0..k1.min(remaining) {
+            for k in k0..k1 {
                 let zk = ((block_y + k as i32) as f64) + 0.5 - half_h;
                 let (px, ix) = if ALL_POW2 || c.pow2 {
                     let mask = height - 1;
@@ -811,9 +829,9 @@ fn draw_wall_group_entries<const BRIGHT: bool, const TRACK: bool, const ALL_POW2
                         inv_focal, v_anchor, vz, zk, col, height, row, index_row, bright,
                     )
                 };
-                let off = base0 + k * stride + i;
+                let off = base0 + k * stride + c.dst_col;
                 // SAFETY: block_y + k < max_y is inside the clipped fb rows and
-                // `start_dst_x + i` is inside fb_width.
+                // `start_dst_x + c.dst_col` is inside fb_width.
                 unsafe {
                     *pixels.add(off) = px;
                     if TRACK {
@@ -841,7 +859,7 @@ struct WallBatchScratch {
 const WALL_BATCH_PATH: bool = false;
 
 /// Enable the cross-segment 16-column row-major wall write group.
-const WALL_GROUP_PATH: bool = false;
+const WALL_GROUP_PATH: bool = true;
 /// Temporary measurement switch: skip wall pixel writes.
 const WALL_DRAW_SKIP: bool = false;
 
@@ -1952,13 +1970,30 @@ fn fuzz_cell_size(screen_height: usize) -> usize {
     ((screen_height + 100) / 200).max(1)
 }
 
-/// PrBoom `R_ResetFuzzCol` (`prboom2/src/r_draw.c:644-649`): advance the
-/// persistent fuzz phase by the number of cells in the previous column so a
-/// sprite whose drawn cell count is a multiple of `FUZZTABLE` still animates.
-#[inline]
-fn reset_fuzz_col(fuzzpos: &mut usize, col_height: i32, cell_size: usize) {
-    if col_height > 0 {
-        *fuzzpos = (*fuzzpos + (col_height as usize) / cell_size.max(1)) % FUZZ_TABLE.len();
+/// Serial PrBoom-style scaled-fuzz state shared by all fuzzy world sprites,
+/// psprites, and frames. Fuzz cells are screen-aligned and both `pos` and
+/// `colheight` evolve in global sprite draw order, so this state is never
+/// cloned per strip/worker: any future parallel renderer must keep fuzz in one
+/// serial pass in the same global order (`RUM_AUDIT1.md` §5).
+#[derive(Clone, Copy, Debug, Default)]
+struct FuzzState {
+    /// Current index into `FUZZ_TABLE`.
+    pos: usize,
+    /// Last drawn sprite column height in pixels (PrBoom global `colheight`).
+    colheight: i32,
+}
+
+impl FuzzState {
+    /// PrBoom `R_ResetFuzzCol` (`prboom2/src/r_draw.c:644-649`): advance the
+    /// persistent fuzz phase by the number of cells in the previous column so
+    /// a sprite whose drawn cell count is a multiple of `FUZZTABLE` still
+    /// animates.
+    #[inline]
+    fn reset_col(&mut self, cell_size: usize) {
+        if self.colheight > 0 {
+            self.pos =
+                (self.pos + (self.colheight as usize) / cell_size.max(1)) % FUZZ_TABLE.len();
+        }
     }
 }
 
@@ -1977,7 +2012,7 @@ fn fill_fuzz_cell(
     x1_local: i32,
     y0_local: i32,
     y1_local: i32,
-    fuzzpos: &mut usize,
+    fuzz: &mut FuzzState,
 ) {
     let lx0 = x0_local.max(0);
     let lx1 = x1_local.min(view.width as i32);
@@ -1999,7 +2034,7 @@ fn fill_fuzz_cell(
     // pixels into the fuzz.
     let view_y0 = view.y as i32;
     let view_y1 = (view.y + view.height) as i32;
-    let offset = FUZZ_TABLE[*fuzzpos % FUZZ_TABLE.len()];
+    let offset = FUZZ_TABLE[fuzz.pos % FUZZ_TABLE.len()];
     let src_x = abs_x0.clamp(0, fb.width as i32 - 1) as usize;
     let src_y = (abs_y0 + offset).clamp(view_y0, (view_y1 - 1).max(view_y0)) as usize;
     let bg = fb.pixels[src_y * fb.width + src_x];
@@ -2024,7 +2059,7 @@ fn fill_fuzz_cell(
             }
         }
     }
-    *fuzzpos = (*fuzzpos + 1) % FUZZ_TABLE.len();
+    fuzz.pos = (fuzz.pos + 1) % FUZZ_TABLE.len();
 }
 
 /// Fill the visible vertical run `[y0, y1)` of a fuzz cell column, snapping
@@ -2042,7 +2077,7 @@ fn fill_fuzz_run(
     y0_local: i32,
     y1_local: i32,
     cell_height: usize,
-    fuzzpos: &mut usize,
+    fuzz: &mut FuzzState,
 ) {
     let cell = cell_height.max(1) as i32;
     let mut y = y0_local.max(0);
@@ -2060,7 +2095,7 @@ fn fill_fuzz_run(
             x1_local,
             y,
             cell_y1,
-            fuzzpos,
+            fuzz,
         );
         y = cell_y1;
     }
@@ -3913,7 +3948,7 @@ impl VisplaneHash {
 }
 
 /// Persistent renderer state reused across frames (eliminates per-frame `Vec` allocations and
-/// preserves Vanilla's global `fuzzpos` across frames and passes).
+/// preserves Vanilla's global serial fuzz phase across frames and passes).
 pub struct ViewportRenderer {
     visplanes: Vec<Visplane>,
     visplane_hash: VisplaneHash,
@@ -3931,16 +3966,15 @@ pub struct ViewportRenderer {
     /// monotonically front-to-back, so closed runs can be skipped without
     /// touching `ceiling_clip`/`floor_clip` state.
     open_cols: Vec<u64>,
-    sprite_vis: Vec<ProjectedSprite>,
+    sprite_vis: Vec<SpriteCandidate>,
     sprite_cliptop: Vec<i32>,
     sprite_clipbot: Vec<i32>,
     touched_sectors_scratch: Vec<usize>,
     line_candidates_scratch: Vec<usize>,
     visited_sectors: Vec<bool>,
-    fuzzpos: usize,
-    /// Last drawn sprite column height in pixels (PrBoom global `colheight`),
-    /// used by `R_ResetFuzzCol` to keep scaled fuzz animating across frames.
-    fuzz_colheight: i32,
+    /// Serial fuzz phase; persists across frames and is advanced only in
+    /// global sprite/psprite draw order.
+    fuzz: FuzzState,
     /// Render-side `ML_MAPPED` equivalent: lines that have been visibly rendered.
     mapped_lines: Vec<bool>,
     /// Lazily built per-flat mip pyramids for the optional anisotropic filter.
@@ -3975,8 +4009,7 @@ impl ViewportRenderer {
             touched_sectors_scratch: Vec::new(),
             line_candidates_scratch: Vec::new(),
             visited_sectors: Vec::new(),
-            fuzzpos: 0,
-            fuzz_colheight: 0,
+            fuzz: FuzzState::default(),
             mapped_lines: Vec::new(),
             flat_mips: HashMap::new(),
             flat_mips_palette: None,
@@ -4154,7 +4187,7 @@ enum SpriteSrc {
 }
 
 /// (source, tz, tx, world_x, world_y, world_z)
-type ProjectedSprite = (SpriteSrc, f64, f64, f64, f64, f64);
+type SpriteCandidate = (SpriteSrc, f64, f64, f64, f64, f64);
 
 /// Stable insertion rank of a sprite source (`draw_things` appends things,
 /// missiles, puffs and teleport fogs in ascending index order). Used as the
@@ -4168,6 +4201,155 @@ fn sprite_src_order(src: SpriteSrc) -> (u8, usize) {
         SpriteSrc::Puff(i) => (2, i),
         SpriteSrc::TeleportFog(i) => (3, i),
     }
+}
+
+/// One sprite after the global visibility sort and all strip-independent
+/// projection/sector/lighting/clip-setup work (`§4` of `RUM_AUDIT1.md`).
+///
+/// Nothing here depends on a column strip's drawseg state, so one list can be
+/// shared by strip workers: each worker clips `x1..=x2` to its own columns and
+/// runs the drawseg silhouette pass against its local drawsegs. Borrowed
+/// fields point into render-long-lived tables/atlas maps, not into the
+/// per-frame mutable renderer arenas.
+#[derive(Clone, Copy)]
+struct PreparedSprite<'a> {
+    wx_fx: Fixed,
+    wy_fy: Fixed,
+    wz: f64,
+    scale_x: f64,
+    scale_y: f64,
+    inv_scale_x: f64,
+    inv_scale_y: f64,
+    screen_x: f64,
+    left_offset: i32,
+    top_world_z: f64,
+    width: i32,
+    /// Global render-column span, already clamped to `0..render_width`.
+    x1: i32,
+    x2: i32,
+    /// Precomputed Boom `R_DrawSprite` heightsec clip updates merged into
+    /// `cliptop`/`clipbot` after drawseg silhouette clipping. `None` means no
+    /// heightsec clip for that edge.
+    heightsec_top: Option<i32>,
+    heightsec_bottom: Option<i32>,
+    trans_id: u32,
+    fuzzy: bool,
+    flip: bool,
+    patch: &'a [u8],
+    decoded: &'a DecodedPatch,
+    shade_row: &'a [u32; 256],
+    shade_index_row: &'a [u8; 256],
+    bright: Option<BrightLookup<'a, 'a>>,
+    sprite_tranmap: Option<&'a [u8]>,
+    sprite_raw_row: Option<&'a [u8]>,
+}
+
+/// Resolve Boom `R_DrawSprite` heightsec clipping (`boom202/R_THINGS.C:843-876`)
+/// once during sprite projection. The returned top/bottom values are merged
+/// into per-column clip arrays because the source sector/heightsec state is
+/// strip-independent.
+#[allow(clippy::too_many_arguments)]
+fn boom_heightsec_clip_bounds(
+    level: &Level,
+    view_heightsec: Option<usize>,
+    center_sec: usize,
+    wz: f64,
+    top_world_z: f64,
+    scale_y: f64,
+    vz: f64,
+    half_h: f64,
+    view_h: i32,
+) -> (Option<i32>, Option<i32>) {
+    let Some(hs) = level.sectors[center_sec].heightsec else {
+        return (None, None);
+    };
+    let Some(hs_sec) = level.sectors.get(hs) else {
+        return (None, None);
+    };
+    let view_floor = view_heightsec
+        .and_then(|p| level.sectors.get(p))
+        .map(|s| fixed_to_f64(s.floor_height));
+    let view_ceil = view_heightsec
+        .and_then(|p| level.sectors.get(p))
+        .map(|s| fixed_to_f64(s.ceiling_height));
+    boom_heightsec_clip_math(
+        fixed_to_f64(hs_sec.floor_height),
+        fixed_to_f64(hs_sec.ceiling_height),
+        view_floor,
+        view_ceil,
+        wz,
+        top_world_z,
+        scale_y,
+        vz,
+        half_h,
+        view_h,
+    )
+}
+
+/// Pure Boom `R_DrawSprite` heightsec clip math (`boom202/R_THINGS.C:843-876`),
+/// split out of `boom_heightsec_clip_bounds` so the fake-floor/fake-ceiling
+/// branches and their max/min merge are unit-testable without a full `Level`.
+#[allow(clippy::too_many_arguments)]
+fn boom_heightsec_clip_math(
+    hs_floor: f64,
+    hs_ceil: f64,
+    view_floor: Option<f64>,
+    view_ceil: Option<f64>,
+    wz: f64,
+    top_world_z: f64,
+    scale_y: f64,
+    vz: f64,
+    half_h: f64,
+    view_h: i32,
+) -> (Option<i32>, Option<i32>) {
+    let mut clip_top: Option<i32> = None;
+    let mut clip_bottom: Option<i32> = None;
+    if hs_floor > wz {
+        let limit = hs_floor - vz;
+        let h_raw = half_h - limit * scale_y;
+        if h_raw >= 0.0 {
+            let h = floor_to_i32(h_raw);
+            if h < view_h {
+                let bottom_clip =
+                    limit <= 0.0 || view_floor.is_some_and(|f| vz > f);
+                if bottom_clip {
+                    clip_bottom = Some(match clip_bottom {
+                        Some(old) => old.min(h),
+                        None => h,
+                    });
+                } else {
+                    let ct = h + 1;
+                    clip_top = Some(match clip_top {
+                        Some(old) => old.max(ct),
+                        None => ct,
+                    });
+                }
+            }
+        }
+    }
+    if hs_ceil < top_world_z {
+        let limit = hs_ceil - vz;
+        let h_raw = half_h - limit * scale_y;
+        if h_raw >= 0.0 {
+            let h = floor_to_i32(h_raw);
+            if h < view_h {
+                let bottom_clip = view_ceil.is_some_and(|c| vz >= c);
+                if bottom_clip {
+                    clip_bottom = Some(match clip_bottom {
+                        Some(old) => old.min(h),
+                        None => h,
+                    });
+                } else {
+                    let ct = h + 1;
+                    clip_top = Some(match clip_top {
+                        Some(old) => old.max(ct),
+                        None => ct,
+                    });
+                }
+            }
+        }
+    }
+    (clip_top, clip_bottom)
 }
 
 /// Build render-only vertex coordinates with `P_RemoveSlimeTrails`
@@ -4386,6 +4568,29 @@ impl RenderMap {
     }
 }
 
+/// Marker in `drawseg_masked_u` for a clipped column or one whose masked mid
+/// has already been drawn. Masked columns are consumed exactly once in global
+/// back-to-front order across sprite-behind passes and `R_DrawMasked`, so this
+/// per-column state must stay private to the serial pass (never shared across
+/// strip workers).
+const MASKED_COL_DRAWN: i32 = i32::MIN;
+
+/// Consume a masked-mid column's texture U coordinate exactly once. Returns
+/// `None` if the column was clipped or already drawn by an earlier sprite-
+/// behind pass. Masked columns are drawn serially in global back-to-front
+/// order; a strip worker must keep its own copy of the marker array.
+#[inline]
+fn take_masked_u(mask: &mut [i32], idx: usize) -> Option<i32> {
+    let slot = &mut mask[idx];
+    if *slot == MASKED_COL_DRAWN {
+        None
+    } else {
+        let u = *slot;
+        *slot = MASKED_COL_DRAWN;
+        Some(u)
+    }
+}
+
 /// Vanilla `drawseg_t` (`r_defs.h`) for per-column sprite clipping and masked mid-textures.
 /// Per-column values live in `ViewportRenderer`'s reusable arenas at
 /// `col_start + (x - x1)` (clipping/mask columns indexed at `masked_start`).
@@ -4408,7 +4613,7 @@ struct DrawSeg {
     seg_y2: Fixed,
     /// `Some(seg_idx)` when this two-sided seg has a masked mid-texture (`R_RenderMaskedSegRange`).
     masked_seg: Option<usize>,
-    /// Start in `drawseg_masked_u` (`i32::MIN` = clipped or already drawn).
+    /// Start in `drawseg_masked_u` (`MASKED_COL_DRAWN` = clipped or already drawn).
     masked_start: usize,
     /// Precomputed masked-mid vertical anchor and light state shared by every
     /// sprite-behind pass and the final `R_DrawMasked` pass.
@@ -4514,14 +4719,14 @@ struct RenderCtx<'a> {
     sprite_ds_candidates: &'a mut Vec<u32>,
     drawseg_cols: &'a mut Vec<DrawSegCol>,
     drawseg_masked_u: &'a mut Vec<i32>,
-    sprite_vis: &'a mut Vec<ProjectedSprite>,
+    sprite_vis: &'a mut Vec<SpriteCandidate>,
     sprite_cliptop: &'a mut Vec<i32>,
     sprite_clipbot: &'a mut Vec<i32>,
     touched_sectors_scratch: &'a mut Vec<usize>,
     line_candidates_scratch: &'a mut Vec<usize>,
     visited_sectors: &'a mut Vec<bool>,
-    fuzzpos: &'a mut usize,
-    fuzz_colheight: &'a mut i32,
+    /// Serial fuzz phase shared with psprites; see `FuzzState`.
+    fuzz: &'a mut FuzzState,
     mapped_lines: &'a mut Vec<bool>,
     flat_mips: &'a mut HashMap<[u8; 8], FlatMips>,
     wall_batch: &'a mut WallBatchScratch,
@@ -6454,7 +6659,7 @@ impl<'a> RenderCtx<'a> {
         self.drawseg_cols.resize(col_start + ds_len, default_col);
         let masked_start = if has_masked {
             let start = self.drawseg_masked_u.len();
-            self.drawseg_masked_u.resize(start + ds_len, i32::MIN);
+            self.drawseg_masked_u.resize(start + ds_len, MASKED_COL_DRAWN);
             start
         } else {
             0
@@ -6760,7 +6965,7 @@ impl<'a> RenderCtx<'a> {
                         col.top = view_h;
                         col.bot = 0;
                         if has_masked {
-                            self.drawseg_masked_u[masked_start + ds_col] = i32::MIN;
+                            self.drawseg_masked_u[masked_start + ds_col] = MASKED_COL_DRAWN;
                         }
                     } else {
                         let new_cclip = if has_upper {
@@ -6960,8 +7165,10 @@ impl<'a> RenderCtx<'a> {
         }
     }
 
-    /// Queue one wall tier column into the row-major group, flushing whenever
-    /// the group reaches 16 columns or a column gap breaks contiguity.
+    /// Queue one wall tier into the row-major group, flushing whenever the
+    /// group reaches 16 adjacent columns or a gap/non-adjacent revisit breaks
+    /// contiguity. Consecutive upper/lower tiers for the same column share one
+    /// group slot column, so common two-sided walls still batch row-major.
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn record_wall_tier(
@@ -6977,11 +7184,22 @@ impl<'a> RenderCtx<'a> {
         bright_mask: Option<&'a [u8; 256]>,
     ) {
         let mut was_empty = self.wall_group.is_empty();
-        if self.wall_group.len == WALL_GROUP_COLS
-            || (!was_empty && x != self.wall_group.next_x)
-        {
-            self.flush_wall_group();
-            was_empty = true;
+        if !was_empty {
+            // Same column: the previous tier in this group was recorded at
+            // `x`, so `next_x == x + 1` and `x` is again the current column.
+            let same_col = x + 1 == self.wall_group.next_x;
+            if same_col {
+                if self.wall_group.len == WALL_GROUP_MAX_ENTRIES {
+                    self.flush_wall_group();
+                    was_empty = true;
+                }
+            } else if x != self.wall_group.next_x
+                || self.wall_group.col_count == WALL_GROUP_COLS
+                || self.wall_group.len == WALL_GROUP_MAX_ENTRIES
+            {
+                self.flush_wall_group();
+                was_empty = true;
+            }
         }
         let view = self.view;
         let fb_width = self.fb.width;
@@ -7022,13 +7240,24 @@ impl<'a> RenderCtx<'a> {
                 Some(_) => (&ZERO_WALL_COL, 1, true),
                 None => (&MISSING_WALL_COL, 1, true),
             };
+            let same_col = !was_empty && x + 1 == self.wall_group.next_x;
+            debug_assert!(was_empty || same_col || x == self.wall_group.next_x);
+            debug_assert!(
+                same_col
+                    || self.wall_group.col_count < WALL_GROUP_COLS
+                    || self.wall_group.len == 0
+            );
             if was_empty {
                 self.wall_group.start_x = x;
-            } else {
-                debug_assert_eq!(x, self.wall_group.next_x);
             }
+            let dst_col = if same_col {
+                self.wall_group.col_count - 1
+            } else {
+                self.wall_group.col_count
+            };
             let idx = self.wall_group.len;
             self.wall_group.cols[idx] = WallColDraw {
+                dst_col,
                 y0: y0c,
                 y1: y1_write,
                 inv_focal,
@@ -7041,6 +7270,9 @@ impl<'a> RenderCtx<'a> {
                 bright,
             };
             self.wall_group.len = idx + 1;
+            if !same_col {
+                self.wall_group.col_count += 1;
+            }
             self.wall_group.next_x = x + 1;
         }
     }
@@ -7061,10 +7293,10 @@ impl<'a> RenderCtx<'a> {
         let vz = self.vz;
         let half_h = (view.height as f64) * 0.5;
         let track = self.track_palette_indices;
-        let cols = &self.wall_group.cols;
+        let cols = &self.wall_group.cols[..n];
         let mut any_bright = false;
         let mut all_pow2 = true;
-        for c in &cols[..n] {
+        for c in cols {
             if c.bright.is_some() {
                 any_bright = true;
             }
@@ -7594,13 +7826,11 @@ impl<'a> RenderCtx<'a> {
                 // Boom translucency, so only the shaded pixel row is needed.
                 for x in rx1..=rx2 {
                     let ds_col = (x - ds_x1) as usize;
-                    let u = self.drawseg_masked_u[masked_start + ds_col];
-                    if u == i32::MIN {
+                    let Some(u) = take_masked_u(self.drawseg_masked_u, masked_start + ds_col) else {
                         continue;
-                    }
+                    };
                     let ds_col_state = self.drawseg_cols[col_start + ds_col];
                     let dist = ds_col_state.dist;
-                    self.drawseg_masked_u[masked_start + ds_col] = i32::MIN;
                     let ct = ds_col_state.top.max(0);
                     let cb = ds_col_state.bot.min(view.height as i32);
                     if ct >= cb {
@@ -7676,13 +7906,11 @@ impl<'a> RenderCtx<'a> {
                 // palette-index tracking is active.
                 for x in rx1..=rx2 {
                     let ds_col = (x - ds_x1) as usize;
-                    let u = self.drawseg_masked_u[masked_start + ds_col];
-                    if u == i32::MIN {
+                    let Some(u) = take_masked_u(self.drawseg_masked_u, masked_start + ds_col) else {
                         continue;
-                    }
+                    };
                     let ds_col_state = self.drawseg_cols[col_start + ds_col];
                     let dist = ds_col_state.dist;
-                    self.drawseg_masked_u[masked_start + ds_col] = i32::MIN;
                     let ct = ds_col_state.top.max(0);
                     let cb = ds_col_state.bot.min(view.height as i32);
                     if ct >= cb {
@@ -7833,13 +8061,11 @@ impl<'a> RenderCtx<'a> {
                 // the shaded pixel and the exact source palette index.
                 for x in rx1..=rx2 {
                     let ds_col = (x - ds_x1) as usize;
-                    let u = self.drawseg_masked_u[masked_start + ds_col];
-                    if u == i32::MIN {
+                    let Some(u) = take_masked_u(self.drawseg_masked_u, masked_start + ds_col) else {
                         continue;
-                    }
+                    };
                     let ds_col_state = self.drawseg_cols[col_start + ds_col];
                     let dist = ds_col_state.dist;
-                    self.drawseg_masked_u[masked_start + ds_col] = i32::MIN;
                     let ct = ds_col_state.top.max(0);
                     let cb = ds_col_state.bot.min(view.height as i32);
                     if ct >= cb {
@@ -7919,10 +8145,9 @@ impl<'a> RenderCtx<'a> {
         } else {
             for x in rx1..=rx2 {
                 let ds_col = (x - ds_x1) as usize;
-                    let u = self.drawseg_masked_u[masked_start + ds_col];
-                if u == i32::MIN {
+                let Some(u) = take_masked_u(self.drawseg_masked_u, masked_start + ds_col) else {
                     continue;
-                }
+                };
                 let ds_col_state = self.drawseg_cols[col_start + ds_col];
                 let dist = ds_col_state.dist;
                 let ct = ds_col_state.top.max(0);
@@ -8109,8 +8334,6 @@ impl<'a> RenderCtx<'a> {
                         }
                     }
                 }
-                // Mark column as drawn (Vanilla `maskedtexturecol[dc_x] = MAXSHORT`)
-                    self.drawseg_masked_u[masked_start + ds_col] = i32::MIN;
             }
         }
         if let Some(s) = self.stats.as_deref_mut() {
@@ -8129,19 +8352,359 @@ impl<'a> RenderCtx<'a> {
         }
     }
 
-    /// Back-to-front sprite pass (`R_ProjectSprite` / `R_DrawMasked`) for map things, missiles, and puffs.
-    fn draw_things(&mut self) {
-        const CLIP_UNSET: i32 = -2;
+    /// Project the already-sorted sprite candidates once into a shared,
+    /// strip-independent list (`RUM_AUDIT1.md` §4). All visibility, sector
+    /// association, lighting, patch-resolution and Boom heightsec clip work
+    /// happens here after the global BSP/visited-sector pass; per-strip draw
+    /// code only clips columns and resolves drawseg silhouettes.
+    fn project_sprites(
+        &mut self,
+        vis: &[SpriteCandidate],
+        touched: &mut Vec<usize>,
+        line_candidates: &mut Vec<usize>,
+    ) -> Vec<PreparedSprite<'a>> {
+        const ANG45: u32 = 0x2000_0000;
         let half_w = (self.render_width as f64) * 0.5;
-        let half_h = (self.view.height as f64) * 0.5;
         let focal_x = self.focal_x_render;
         let focal_y = self.focal_y;
         let view_colormap = self.view_colormap;
         let is_boom = self.is_boom;
         let general_translucency = self.level.boom.general_translucency;
         let track_indices = self.track_palette_indices;
-        let brightmaps = self.brightmaps;
         let fixed_colormap = self.fixed_colormap;
+        let render_width = self.render_width;
+        let tables = self.tables;
+        let atlas = self.atlas;
+        let level = self.level;
+        let frame = self.frame;
+        let brightmaps = self.brightmaps;
+        let vx = self.vx;
+        let vy = self.vy;
+        let vz = self.vz;
+        let half_h = (self.view.height as f64) * 0.5;
+        let view_h = self.view.height as i32;
+        let view_heightsec = self.view_heightsec;
+
+        let mut prepared = Vec::with_capacity(vis.len());
+        for &(src, tz, tx, wx, wy, wz) in vis.iter() {
+            let (radius, fullbright, fuzzy, trans_id, translucent, patch_opt, bright_mask) =
+                match src {
+                    SpriteSrc::Thing(ti) => {
+                        let th = level.things[ti];
+                        let thing_angle = frame
+                            .thing(ti)
+                            .map(|t| t.angle)
+                            .unwrap_or(th.angle);
+                        let dir_bam = rad_to_bam((wy - vy).atan2(wx - vx));
+                        let rot = (dir_bam
+                            .wrapping_sub(thing_angle)
+                            .wrapping_add((ANG45 / 2).wrapping_mul(9))
+                            >> 29) as usize;
+                        let frame_idx = (th.frame & doom_sim::things::FF_FRAMEMASK) as u8;
+                        let fb = (th.frame & doom_sim::things::FF_FULLBRIGHT) != 0;
+                        let is_fuzzy = (th.flags & doom_sim::things::MF_SHADOW) != 0;
+                        let trans = (th.flags & doom_sim::info::MF_TRANSLATION) >> 26;
+                        let is_translucent = is_boom
+                            && general_translucency
+                            && (th.flags & doom_sim::info::MF_TRANSLUCENT) != 0;
+                        let patch_opt =
+                            atlas.get_sprite_decoded(th.sprite, frame_idx, rot);
+                        let bright_mask = brightmaps
+                            .and_then(|bm| bm.state_or_sprite_mask(th.state as usize, th.sprite));
+                        (
+                            th.radius,
+                            fb,
+                            is_fuzzy,
+                            trans,
+                            is_translucent,
+                            patch_opt,
+                            bright_mask,
+                        )
+                    }
+                    SpriteSrc::Missile(mi) => {
+                        let m = level.missiles[mi];
+                        let (spr, frame_idx, fb) = m.sprite_frame();
+                        let is_translucent = is_boom
+                            && general_translucency
+                            && matches!(
+                                m.kind,
+                                doom_sim::weapons::MissileKind::Plasma
+                                    | doom_sim::weapons::MissileKind::Bfg
+                            );
+                        let rot_spr = if !m.exploding {
+                            match &spr {
+                                b"MISL" => Some(doom_sim::info::SpriteNum::SPR_MISL),
+                                b"FATB" => Some(doom_sim::info::SpriteNum::SPR_FATB),
+                                b"MANF" => Some(doom_sim::info::SpriteNum::SPR_MANF),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        let patch_opt = if let Some(spr_num) = rot_spr {
+                            let dir_bam = rad_to_bam((wy - vy).atan2(wx - vx));
+                            let rot = (dir_bam
+                                .wrapping_sub(m.angle)
+                                .wrapping_add((ANG45 / 2).wrapping_mul(9))
+                                >> 29) as usize;
+                            atlas.get_sprite_decoded(spr_num, frame_idx, rot)
+                        } else {
+                            atlas
+                                .get_fx_sprite_decoded(spr, frame_idx)
+                                .map(|(raw, decoded)| (raw, decoded, false))
+                        };
+                        let bright_mask = brightmaps.and_then(|bm| match rot_spr {
+                            Some(spr_num) => bm.sprite_mask(spr_num),
+                            None => bm.fx_sprite_mask(&spr),
+                        });
+                        (
+                            m.radius,
+                            fb,
+                            false,
+                            0,
+                            is_translucent,
+                            patch_opt,
+                            bright_mask,
+                        )
+                    }
+                    SpriteSrc::Puff(pi) => {
+                        let p = level.puffs[pi];
+                        let fb = p.frame == 0;
+                        let is_translucent = is_boom && general_translucency;
+                        (
+                            Fixed::from_int(16),
+                            fb,
+                            false,
+                            0,
+                            is_translucent,
+                            atlas
+                                .get_fx_sprite_decoded(*b"PUFF", p.frame)
+                                .map(|(raw, decoded)| (raw, decoded, false)),
+                            brightmaps.and_then(|bm| bm.fx_sprite_mask(b"PUFF")),
+                        )
+                    }
+                    SpriteSrc::TeleportFog(fi) => {
+                        let f = level.teleport_fogs[fi];
+                        let frame_idx = doom_sim::weapons::TFOG_FRAMES
+                            .get(f.step as usize)
+                            .copied()
+                            .unwrap_or(0);
+                        let is_translucent = is_boom && general_translucency;
+                        (
+                            Fixed::from_int(16),
+                            true,
+                            false,
+                            0,
+                            is_translucent,
+                            atlas
+                                .get_fx_sprite_decoded(*b"TFOG", frame_idx)
+                                .map(|(raw, decoded)| (raw, decoded, false)),
+                            brightmaps.and_then(|bm| bm.fx_sprite_mask(b"TFOG")),
+                        )
+                    }
+                };
+            let Some((patch, decoded, flip)) = patch_opt else {
+                continue;
+            };
+            if patch.len() < 8 {
+                continue;
+            }
+            let width = decoded.width;
+            let left_offset = decoded.left_offset;
+            let top_offset = decoded.top_offset;
+            if width <= 0 {
+                continue;
+            }
+
+            // Vanilla `R_ProjectSprite` (`doom_og/r_things.c:535-543`):
+            // `spriteoffset[lump]` is not altered on flip; only column iteration is reversed.
+            let scale_x = focal_x / tz;
+            let scale_y = focal_y / tz;
+            let screen_x = half_w + tx * scale_x;
+            let sprite_left = screen_x - (left_offset as f64) * scale_x;
+            let sprite_right = screen_x + ((width - left_offset) as f64) * scale_x;
+            let Some((x1, x2_excl)) = pixel_span(sprite_left, sprite_right, render_width as i32)
+            else {
+                continue;
+            };
+            let x2 = x2_excl - 1;
+
+            let th_z = wz;
+            let top_world_z = th_z + (top_offset as f64);
+            // Render-only sector association from the sprite's AABB: the sprite
+            // is visible when any touched sector was visited (avoids ledge/lift
+            // flicker as the center crosses a subsector boundary). Prefer the
+            // center sector for lighting when it is visible, otherwise use the
+            // first visited touched sector. No sim fields are modified.
+            let wx_fx = f64_to_fixed(wx);
+            let wy_fy = f64_to_fixed(wy);
+            let center_ss = level.point_in_subsector(wx_fx, wy_fy);
+            let center_sec = level
+                .subsectors
+                .get(center_ss)
+                .map(|s| s.sector)
+                .unwrap_or(0);
+            if is_boom {
+                // Boom `R_ProjectSprite`: exclude things totally separated from
+                // the viewer by water/fake ceilings.
+                if let Some(hs) = level.sectors[center_sec].heightsec {
+                    let Some(hs_sec) = level.sectors.get(hs) else {
+                        continue;
+                    };
+                    let hs_floor = fixed_to_f64(hs_sec.floor_height);
+                    let hs_ceil = fixed_to_f64(hs_sec.ceiling_height);
+                    let phs_below_floor = self.view_heightsec.is_some_and(|p| {
+                        level
+                            .sectors
+                            .get(p)
+                            .is_some_and(|s| vz < fixed_to_f64(s.floor_height))
+                    });
+                    let below = if phs_below_floor {
+                        wz >= hs_floor
+                    } else {
+                        top_world_z < hs_floor
+                    };
+                    if below {
+                        continue;
+                    }
+                    let phs_above_ceil = self.view_heightsec.is_some_and(|p| {
+                        level
+                            .sectors
+                            .get(p)
+                            .is_some_and(|s| vz > fixed_to_f64(s.ceiling_height))
+                    });
+                    let above = if phs_above_ceil {
+                        top_world_z < hs_ceil && vz >= hs_ceil
+                    } else {
+                        wz >= hs_ceil
+                    };
+                    if above {
+                        continue;
+                    }
+                }
+                // Boom `R_AddSprites` adds a sector's things only when that
+                // sector's subsector was actually visited.
+                if !self.visited_sectors.get(center_sec).copied().unwrap_or(false) {
+                    continue;
+                }
+            }
+            let sec_idx = if is_boom {
+                center_sec
+            } else {
+                self.touched_sectors_for_box(
+                    wx_fx,
+                    wy_fy,
+                    radius,
+                    center_ss,
+                    touched,
+                    line_candidates,
+                );
+                let mut light_sec = None;
+                for &s in touched.iter() {
+                    if self.visited_sectors.get(s).copied().unwrap_or(false) {
+                        if s == center_sec {
+                            light_sec = Some(s);
+                            break;
+                        }
+                        if light_sec.is_none() {
+                            light_sec = Some(s);
+                        }
+                    }
+                }
+                let Some(sec_idx) = light_sec else {
+                    continue;
+                };
+                sec_idx
+            };
+            let shade = if fullbright && fixed_colormap.is_none() {
+                ShadeRow::Fixed(0)
+            } else {
+                self.scalelight(level.sectors[sec_idx].light_level, tz, 0)
+            };
+            let shade_row = tables.row_for_colormap(view_colormap, shade);
+            let shade_index_row: &[u8; 256] = if track_indices {
+                tables.index_row_for_colormap(view_colormap, shade)
+            } else {
+                &ZERO_INDEX_ROW
+            };
+            let bright = if fullbright && fixed_colormap.is_none() {
+                None
+            } else {
+                make_bright_lookup(
+                    tables,
+                    view_colormap,
+                    fixed_colormap,
+                    track_indices,
+                    bright_mask,
+                )
+            };
+            let use_translucent = translucent && trans_id == 0 && track_indices;
+            let sprite_tranmap = if use_translucent {
+                atlas.boom_tranmap(0)
+            } else {
+                None
+            };
+            let sprite_raw_row = if sprite_tranmap.is_some() {
+                tables.raw_colormap_row(view_colormap, shade)
+            } else {
+                None
+            };
+
+            let ix1 = x1.max(0);
+            let ix2 = x2.min((render_width as i32) - 1);
+            if ix1 > ix2 {
+                continue;
+            }
+            let (heightsec_top, heightsec_bottom) = if is_boom {
+                boom_heightsec_clip_bounds(
+                    level,
+                    view_heightsec,
+                    center_sec,
+                    wz,
+                    top_world_z,
+                    scale_y,
+                    vz,
+                    half_h,
+                    view_h,
+                )
+            } else {
+                (None, None)
+            };
+            prepared.push(PreparedSprite {
+                wx_fx,
+                wy_fy,
+                wz,
+                scale_x,
+                scale_y,
+                inv_scale_x: 1.0 / scale_x,
+                inv_scale_y: 1.0 / scale_y,
+                screen_x,
+                left_offset,
+                top_world_z,
+                width,
+                x1: ix1,
+                x2: ix2,
+                heightsec_top,
+                heightsec_bottom,
+                trans_id,
+                fuzzy,
+                flip,
+                patch,
+                decoded,
+                shade_row,
+                shade_index_row,
+                bright,
+                sprite_tranmap,
+                sprite_raw_row,
+            });
+        }
+        prepared
+    }
+
+    /// Back-to-front sprite pass (`R_ProjectSprite` / `R_DrawMasked`) for map things, missiles, and puffs.
+    fn draw_things(&mut self) {
+        const CLIP_UNSET: i32 = -2;
+        let half_h = (self.view.height as f64) * 0.5;
         let mut active_things = 0u64;
 
         // Reusable per-frame scratch lists/columns (capacity retained across frames).
@@ -8254,293 +8817,54 @@ impl<'a> RenderCtx<'a> {
         });
         let projected_things = vis.len() as u64;
 
-        const ANG45: u32 = 0x2000_0000;
+        // Project all visible sprites once after the global BSP/visited-sector
+        // pass. The strip-independent prepared list is the shared input any
+        // future strip workers clip/draw from (`RUM_AUDIT1.md` §4).
+        let prepared = self.project_sprites(&vis, &mut touched, &mut line_candidates);
         let fuzz_cell_h = fuzz_cell_size(self.fuzz_ref_height);
         let fuzz_cell_w = fuzz_cell_h.max(1usize << self.detail_shift);
-        let mut fuzzpos = *self.fuzzpos;
-        let mut fuzz_colheight = *self.fuzz_colheight;
+        // Work on a local copy so `self.fb` can be mutated freely; this is
+        // still the one serial fuzz phase, committed back after the pass.
+        let mut fuzz = *self.fuzz;
         let mut drawn_sprites = 0u64;
         let mut drawseg_tests = 0u64;
         let mut sprite_writes_total = 0u64;
-        if !vis.is_empty() {
+        if !prepared.is_empty() {
             clip_grid.build(self.render_width, self.drawsegs, false);
         }
+        let tables = self.tables;
+        let view_colormap = self.view_colormap;
+        let track_indices = self.track_palette_indices;
 
-        for &(src, tz, tx, wx, wy, wz) in vis.iter() {
-            let (radius, fullbright, fuzzy, trans_id, translucent, patch_opt, bright_mask) =
-                match src {
-                SpriteSrc::Thing(ti) => {
-                    let th = self.level.things[ti];
-                    let thing_angle = self
-                        .frame
-                        .thing(ti)
-                        .map(|t| t.angle)
-                        .unwrap_or(th.angle);
-                    let dir_bam = rad_to_bam((wy - self.vy).atan2(wx - self.vx));
-                    let rot = (dir_bam
-                        .wrapping_sub(thing_angle)
-                        .wrapping_add((ANG45 / 2).wrapping_mul(9))
-                        >> 29) as usize;
-                    let frame = (th.frame & doom_sim::things::FF_FRAMEMASK) as u8;
-                    let fb = (th.frame & doom_sim::things::FF_FULLBRIGHT) != 0;
-                    let is_fuzzy = (th.flags & doom_sim::things::MF_SHADOW) != 0;
-                    let trans = (th.flags & doom_sim::info::MF_TRANSLATION) >> 26;
-                    let is_translucent = is_boom
-                        && general_translucency
-                        && (th.flags & doom_sim::info::MF_TRANSLUCENT) != 0;
-                    let patch_opt = self.atlas.get_sprite_decoded(th.sprite, frame, rot);
-                    let bright_mask = brightmaps
-                        .and_then(|bm| bm.state_or_sprite_mask(th.state as usize, th.sprite));
-                    (
-                        th.radius,
-                        fb,
-                        is_fuzzy,
-                        trans,
-                        is_translucent,
-                        patch_opt,
-                        bright_mask,
-                    )
-                }
-                SpriteSrc::Missile(mi) => {
-                    let m = self.level.missiles[mi];
-                    let (spr, frame, fb) = m.sprite_frame();
-                    let is_translucent = is_boom
-                        && general_translucency
-                        && matches!(
-                            m.kind,
-                            doom_sim::weapons::MissileKind::Plasma
-                                | doom_sim::weapons::MissileKind::Bfg
-                        );
-                    let rot_spr = if !m.exploding {
-                        match &spr {
-                            b"MISL" => Some(doom_sim::info::SpriteNum::SPR_MISL),
-                            b"FATB" => Some(doom_sim::info::SpriteNum::SPR_FATB),
-                            b"MANF" => Some(doom_sim::info::SpriteNum::SPR_MANF),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    };
-                    let patch_opt = if let Some(spr_num) = rot_spr {
-                        let dir_bam = rad_to_bam((wy - self.vy).atan2(wx - self.vx));
-                        let rot = (dir_bam
-                            .wrapping_sub(m.angle)
-                            .wrapping_add((ANG45 / 2).wrapping_mul(9))
-                            >> 29) as usize;
-                        self.atlas.get_sprite_decoded(spr_num, frame, rot)
-                    } else {
-                        self.atlas
-                            .get_fx_sprite_decoded(spr, frame)
-                            .map(|(raw, decoded)| (raw, decoded, false))
-                    };
-                    let bright_mask = brightmaps.and_then(|bm| match rot_spr {
-                        Some(spr_num) => bm.sprite_mask(spr_num),
-                        None => bm.fx_sprite_mask(&spr),
-                    });
-                    (
-                        m.radius,
-                        fb,
-                        false,
-                        0,
-                        is_translucent,
-                        patch_opt,
-                        bright_mask,
-                    )
-                }
-                SpriteSrc::Puff(pi) => {
-                    let p = self.level.puffs[pi];
-                    let fb = p.frame == 0;
-                    let is_translucent = is_boom && general_translucency;
-                    (
-                        Fixed::from_int(16),
-                        fb,
-                        false,
-                        0,
-                        is_translucent,
-                        self.atlas
-                            .get_fx_sprite_decoded(*b"PUFF", p.frame)
-                            .map(|(raw, decoded)| (raw, decoded, false)),
-                        brightmaps.and_then(|bm| bm.fx_sprite_mask(b"PUFF")),
-                    )
-                }
-                SpriteSrc::TeleportFog(fi) => {
-                    let f = self.level.teleport_fogs[fi];
-                    let frame = doom_sim::weapons::TFOG_FRAMES
-                        .get(f.step as usize)
-                        .copied()
-                        .unwrap_or(0);
-                    let is_translucent = is_boom && general_translucency;
-                    (
-                        Fixed::from_int(16),
-                        true,
-                        false,
-                        0,
-                        is_translucent,
-                        self.atlas
-                            .get_fx_sprite_decoded(*b"TFOG", frame)
-                            .map(|(raw, decoded)| (raw, decoded, false)),
-                        brightmaps.and_then(|bm| bm.fx_sprite_mask(b"TFOG")),
-                    )
-                }
-            };
-            let Some((patch, decoded, flip)) = patch_opt else {
-                continue;
-            };
-            if patch.len() < 8 {
-                continue;
-            }
-            let width = decoded.width;
-            let left_offset = decoded.left_offset;
-            let top_offset = decoded.top_offset;
-            if width <= 0 {
-                continue;
-            }
-
-            // Vanilla `R_ProjectSprite` (`doom_og/r_things.c:535-543`):
-            // `spriteoffset[lump]` is not altered on flip; only column iteration is reversed.
-            let scale_x = focal_x / tz;
-            let scale_y = focal_y / tz;
-            let screen_x = half_w + tx * scale_x;
-            let sprite_left = screen_x - (left_offset as f64) * scale_x;
-            let sprite_right = screen_x + ((width - left_offset) as f64) * scale_x;
-            let Some((x1, x2_excl)) = pixel_span(sprite_left, sprite_right, self.render_width as i32)
-            else {
-                continue;
-            };
-            let x2 = x2_excl - 1;
-
-            let th_z = wz;
-            let top_world_z = th_z + (top_offset as f64);
-            // Render-only sector association from the sprite's AABB: the sprite
-            // is visible when any touched sector was visited (avoids ledge/lift
-            // flicker as the center crosses a subsector boundary). Prefer the
-            // center sector for lighting when it is visible, otherwise use the
-            // first visited touched sector. No sim fields are modified.
-            let wx_fx = f64_to_fixed(wx);
-            let wy_fy = f64_to_fixed(wy);
-            let center_ss = self.level.point_in_subsector(wx_fx, wy_fy);
-            let center_sec = self
-                .level
-                .subsectors
-                .get(center_ss)
-                .map(|s| s.sector)
-                .unwrap_or(0);
-            if is_boom {
-                // Boom `R_ProjectSprite`: exclude things totally separated from
-                // the viewer by water/fake ceilings.
-                if let Some(hs) = self.level.sectors[center_sec].heightsec {
-                    let Some(hs_sec) = self.level.sectors.get(hs) else {
-                        continue;
-                    };
-                    let hs_floor = fixed_to_f64(hs_sec.floor_height);
-                    let hs_ceil = fixed_to_f64(hs_sec.ceiling_height);
-                    let phs_below_floor = self.view_heightsec.is_some_and(|p| {
-                        self.level
-                            .sectors
-                            .get(p)
-                            .is_some_and(|s| self.vz < fixed_to_f64(s.floor_height))
-                    });
-                    let below = if phs_below_floor {
-                        wz >= hs_floor
-                    } else {
-                        top_world_z < hs_floor
-                    };
-                    if below {
-                        continue;
-                    }
-                    let phs_above_ceil = self.view_heightsec.is_some_and(|p| {
-                        self.level
-                            .sectors
-                            .get(p)
-                            .is_some_and(|s| self.vz > fixed_to_f64(s.ceiling_height))
-                    });
-                    let above = if phs_above_ceil {
-                        top_world_z < hs_ceil && self.vz >= hs_ceil
-                    } else {
-                        wz >= hs_ceil
-                    };
-                    if above {
-                        continue;
-                    }
-                }
-                // Boom `R_AddSprites` adds a sector's things only when that
-                // sector's subsector was actually visited.
-                if !self.visited_sectors.get(center_sec).copied().unwrap_or(false) {
-                    continue;
-                }
-            }
-            let sec_idx = if is_boom {
-                center_sec
-            } else {
-                self.touched_sectors_for_box(
-                    wx_fx,
-                    wy_fy,
-                    radius,
-                    center_ss,
-                    &mut touched,
-                    &mut line_candidates,
-                );
-                let mut light_sec = None;
-                for &s in &touched {
-                    if self.visited_sectors.get(s).copied().unwrap_or(false) {
-                        if s == center_sec {
-                            light_sec = Some(s);
-                            break;
-                        }
-                        if light_sec.is_none() {
-                            light_sec = Some(s);
-                        }
-                    }
-                }
-                let Some(sec_idx) = light_sec else {
-                    continue;
-                };
-                sec_idx
-            };
-            let shade = if fullbright && fixed_colormap.is_none() {
-                ShadeRow::Fixed(0)
-            } else {
-                self.scalelight(self.level.sectors[sec_idx].light_level, tz, 0)
-            };
-            let tables = self.tables;
-            let shade_row = tables.row_for_colormap(view_colormap, shade);
-            let shade_index_row: &[u8; 256] = if track_indices {
-                tables.index_row_for_colormap(view_colormap, shade)
-            } else {
-                &ZERO_INDEX_ROW
-            };
-            let bright = if fullbright && fixed_colormap.is_none() {
-                None
-            } else {
-                make_bright_lookup(
-                    tables,
-                    view_colormap,
-                    fixed_colormap,
-                    track_indices,
-                    bright_mask,
-                )
-            };
-            let use_translucent = translucent && trans_id == 0 && track_indices;
-            let sprite_tranmap = if use_translucent {
-                self.atlas.boom_tranmap(0)
-            } else {
-                None
-            };
-            let sprite_raw_row = if sprite_tranmap.is_some() {
-                tables.raw_colormap_row(view_colormap, shade)
-            } else {
-                None
-            };
-
-            let ix1 = x1.max(0);
-            let ix2 = x2.min((self.render_width as i32) - 1);
-            if ix1 > ix2 {
-                continue;
-            }
+        for spr in prepared.iter() {
+            let PreparedSprite {
+                wx_fx,
+                wy_fy,
+                wz,
+                scale_x,
+                scale_y,
+                inv_scale_x,
+                inv_scale_y,
+                screen_x,
+                left_offset,
+                top_world_z,
+                width,
+                x1: ix1,
+                x2: ix2,
+                heightsec_top,
+                heightsec_bottom,
+                trans_id,
+                fuzzy,
+                flip,
+                patch,
+                decoded,
+                shade_row,
+                shade_index_row,
+                bright,
+                sprite_tranmap,
+                sprite_raw_row,
+            } = *spr;
             let mut sprite_writes = 0u64;
-            let inv_scale_x = 1.0 / scale_x;
-            let inv_scale_y = 1.0 / scale_y;
-
             let view_h = self.view.height as i32;
             // Clip the sprite against closer drawsegs far-to-near, keeping the
             // first silhouette clip per column and rendering behind-sprite
@@ -8583,7 +8907,7 @@ impl<'a> RenderCtx<'a> {
                     continue;
                 }
                 let clip_top = ds.sil_top && top_world_z > ds.tsil_height;
-                let clip_bot = ds.sil_bottom && th_z < ds.bsil_height;
+                let clip_bot = ds.sil_bottom && wz < ds.bsil_height;
                 if !clip_top && !clip_bot {
                     continue;
                 }
@@ -8616,70 +8940,19 @@ impl<'a> RenderCtx<'a> {
                 }
             }
 
-            // Boom `R_DrawSprite` heightsec clipping (`boom202/R_THINGS.C:843-876`).
-            if is_boom {
-                if let Some(hs) = self.level.sectors[center_sec].heightsec {
-                    if let Some(hs_sec) = self.level.sectors.get(hs) {
-                        let phs = self.view_heightsec;
-                        let hs_floor = fixed_to_f64(hs_sec.floor_height);
-                        if hs_floor > wz {
-                            let limit = hs_floor - self.vz;
-                            let h_raw = half_h - limit * scale_y;
-                            if h_raw >= 0.0 {
-                                let h = floor_to_i32(h_raw);
-                                if h < view_h {
-                                    let bottom_clip = limit <= 0.0
-                                        || phs.is_some_and(|p| {
-                                            self.level.sectors.get(p).is_some_and(|s| {
-                                                self.vz > fixed_to_f64(s.floor_height)
-                                            })
-                                        });
-                                    if bottom_clip {
-                                        for slot in clipbot.iter_mut().take(span_len) {
-                                            if *slot == CLIP_UNSET || h < *slot {
-                                                *slot = h;
-                                            }
-                                        }
-                                    } else {
-                                        let ct = h + 1;
-                                        for slot in cliptop.iter_mut().take(span_len) {
-                                            if *slot == CLIP_UNSET || ct > *slot {
-                                                *slot = ct;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        let hs_ceil = fixed_to_f64(hs_sec.ceiling_height);
-                        if hs_ceil < top_world_z {
-                            let limit = hs_ceil - self.vz;
-                            let h_raw = half_h - limit * scale_y;
-                            if h_raw >= 0.0 {
-                                let h = floor_to_i32(h_raw);
-                                if h < view_h {
-                                    let bottom_clip = phs.is_some_and(|p| {
-                                        self.level.sectors.get(p).is_some_and(|s| {
-                                            self.vz >= fixed_to_f64(s.ceiling_height)
-                                        })
-                                    });
-                                    if bottom_clip {
-                                        for slot in clipbot.iter_mut().take(span_len) {
-                                            if *slot == CLIP_UNSET || h < *slot {
-                                                *slot = h;
-                                            }
-                                        }
-                                    } else {
-                                        let ct = h + 1;
-                                        for slot in cliptop.iter_mut().take(span_len) {
-                                            if *slot == CLIP_UNSET || ct > *slot {
-                                                *slot = ct;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+            // Boom `R_DrawSprite` heightsec clipping was resolved once during
+            // projection; merge those bounds into this sprite's clip arrays.
+            if let Some(ct) = heightsec_top {
+                for slot in cliptop.iter_mut().take(span_len) {
+                    if *slot == CLIP_UNSET || ct > *slot {
+                        *slot = ct;
+                    }
+                }
+            }
+            if let Some(h) = heightsec_bottom {
+                for slot in clipbot.iter_mut().take(span_len) {
+                    if *slot == CLIP_UNSET || h < *slot {
+                        *slot = h;
                     }
                 }
             }
@@ -8703,7 +8976,7 @@ impl<'a> RenderCtx<'a> {
                 // aligned cell is filled using that column's post geometry and
                 // sampled at the cell's left edge (which can extend one cell
                 // left of a clipped sprite bound, like PrBoom).
-                reset_fuzz_col(&mut fuzzpos, fuzz_colheight, fuzz_cell_h);
+                fuzz.reset_col(fuzz_cell_h);
                 let view_x = self.view.x as i32;
                 let abs_start = view_x + (ix1 << self.detail_shift);
                 let abs_end = view_x + ((ix2 + 1) << self.detail_shift);
@@ -8713,7 +8986,7 @@ impl<'a> RenderCtx<'a> {
                     let cell_end = cell_start + cell;
                     let right_x = cell_end - 1;
                     if cell_start >= abs_start && cell_start < abs_end {
-                        reset_fuzz_col(&mut fuzzpos, fuzz_colheight, fuzz_cell_h);
+                        fuzz.reset_col(fuzz_cell_h);
                     }
                     if right_x >= abs_start && right_x < abs_end {
                         let local_x = right_x - view_x;
@@ -8769,7 +9042,7 @@ impl<'a> RenderCtx<'a> {
                                                         cy0,
                                                         cy1,
                                                         fuzz_cell_h,
-                                                        &mut fuzzpos,
+                                                        &mut fuzz,
                                                     );
                                                     let fuzz_w = (cell_x_end - cell_x_start).max(0) as u64;
                                                     let fuzz_h = (cy1 - cy0).max(0) as u64;
@@ -8778,7 +9051,7 @@ impl<'a> RenderCtx<'a> {
                                                 }
                                             }
                                             if drew_cell {
-                                                fuzz_colheight = col_height;
+                                                fuzz.colheight = col_height;
                                             }
                                         }
                                     }
@@ -9011,15 +9284,14 @@ impl<'a> RenderCtx<'a> {
                         }
                     }
                 }
-                fuzz_colheight = col_height;
+                fuzz.colheight = col_height;
             }
             if sprite_writes > 0 {
                 drawn_sprites += 1;
                 sprite_writes_total += sprite_writes;
             }
         }
-        *self.fuzzpos = fuzzpos;
-        *self.fuzz_colheight = fuzz_colheight;
+        *self.fuzz = fuzz;
         *self.sprite_vis = vis;
         *self.touched_sectors_scratch = touched;
         *self.line_candidates_scratch = line_candidates;
@@ -9054,8 +9326,7 @@ fn draw_psprite(
     view_colormap: usize,
     bright_mask: Option<&[u8; 256]>,
     fuzzy: bool,
-    fuzzpos: &mut usize,
-    fuzz_colheight: &mut i32,
+    fuzz: &mut FuzzState,
 ) {
     let Some((patch, decoded)) = atlas.get_psprite_decoded(frame.sprite, frame.frame) else {
         return;
@@ -9075,10 +9346,17 @@ fn draw_psprite(
     // centered weapon) so the weapon does not stretch on widescreen displays.
     // Vanilla `pspritescale = viewwidth / SCREENWIDTH` also shrinks the weapon
     // with reduced `screenblocks` 3..=9 views; the virtual view-width fraction
-    // equals `view.width / target_width` on the full-width stage grid.
+    // is relative to the active stage width (full target only for Hor+
+    // widescreen, otherwise the 4:3-safe content width), matching
+    // `view_projection` so Widescreen OFF does not shrink the weapon.
     // In the virtual 320x200 space the base is `BASEYCENTER` (100) with
     // PrBoom's high-res fix (no vanilla `+FRACUNIT/2` bias).
-    let view_scale = view.width as f64 / layout.target_width.max(1) as f64;
+    let stage_w = if layout.hor_plus() {
+        layout.target_width.max(1)
+    } else {
+        layout.content.width.max(1)
+    } as f64;
+    let view_scale = view.width as f64 / stage_w;
     let scale_x =
         (layout.content.width as f64) / (VIRTUAL_WIDTH as f64) * view_scale;
     let inv_scale_x = 1.0 / scale_x;
@@ -9120,7 +9398,7 @@ fn draw_psprite(
         // Psprites use the same PrBoom scaled-fuzz cell grid as world
         // sprites: screen-aligned cells flushed on their rightmost native
         // column and filled from that column's posts across the full cell.
-        reset_fuzz_col(fuzzpos, *fuzz_colheight, fuzz_cell_h);
+        fuzz.reset_col(fuzz_cell_h);
         let abs_view_x0 = view.x as i32;
         let abs_view_x1 = (view.x + view.width) as i32;
         let sprite_abs_start = abs_view_x0 + (sprite_col0 << detail_shift);
@@ -9132,7 +9410,7 @@ fn draw_psprite(
             let cell_end = cell_start + cell;
             let right_x = cell_end - 1;
             if cell_start >= sprite_abs_start && cell_start < sprite_abs_end {
-                reset_fuzz_col(fuzzpos, *fuzz_colheight, fuzz_cell_h);
+                fuzz.reset_col(fuzz_cell_h);
             }
             if right_x >= abs_view_x0
                 && right_x < abs_view_x1
@@ -9178,13 +9456,13 @@ fn draw_psprite(
                                         cy0,
                                         cy1,
                                         fuzz_cell_h,
-                                        fuzzpos,
+                                        fuzz,
                                     );
                                     drew_cell = true;
                                 }
                             }
                             if drew_cell {
-                                *fuzz_colheight = col_height;
+                                fuzz.colheight = col_height;
                             }
                         }
                     }
@@ -9239,7 +9517,7 @@ fn draw_psprite(
                 }
             }
         }
-        *fuzz_colheight = col_height;
+        fuzz.colheight = col_height;
     }
 }
 
@@ -9257,8 +9535,7 @@ fn draw_player_sprites(
     fixed_colormap: Option<usize>,
     view_colormap: usize,
     brightmaps: Option<&crate::render::brightmaps::BrightmapSet>,
-    fuzzpos: &mut usize,
-    fuzz_colheight: &mut i32,
+    fuzz: &mut FuzzState,
 ) {
     let body_fx = f64_to_fixed(frame.view_x);
     let body_fy = f64_to_fixed(frame.view_y);
@@ -9299,8 +9576,7 @@ fn draw_player_sprites(
             view_colormap,
             weapon_bright_mask,
             fuzzy,
-            fuzzpos,
-            fuzz_colheight,
+            fuzz,
         );
     }
     if let Some(frame) = body.weapons.flash_frame(&level.tables) {
@@ -9319,8 +9595,7 @@ fn draw_player_sprites(
             view_colormap,
             flash_bright_mask,
             fuzzy,
-            fuzzpos,
-            fuzz_colheight,
+            fuzz,
         );
     }
 }
@@ -9634,8 +9909,7 @@ pub fn render_viewport(
         touched_sectors_scratch: &mut renderer.touched_sectors_scratch,
         line_candidates_scratch: &mut renderer.line_candidates_scratch,
         visited_sectors: &mut renderer.visited_sectors,
-        fuzzpos: &mut renderer.fuzzpos,
-        fuzz_colheight: &mut renderer.fuzz_colheight,
+        fuzz: &mut renderer.fuzz,
         mapped_lines: &mut renderer.mapped_lines,
         flat_mips: &mut renderer.flat_mips,
         wall_batch: &mut renderer.wall_batch,
@@ -9685,8 +9959,7 @@ pub fn render_viewport(
         fixed_colormap,
         view_colormap,
         ctx_brightmaps,
-        ctx.fuzzpos,
-        ctx.fuzz_colheight,
+        ctx.fuzz,
     );
     let psprites_ns = elapsed_ns(psprites_start);
 
@@ -9726,6 +9999,225 @@ mod tests {
         }
         let pal = Palette::from_playpal(&playpal);
         ColorTables::build(&pal, colormap, 0)
+    }
+
+    #[test]
+    fn boom_heightsec_clip_math_matches_reference_rules() {
+        // Fake floor below the view and above the sprite, with the player in
+        // or above the fake sector: ordinary top clip is `h + 1`.
+        assert_eq!(
+            boom_heightsec_clip_math(
+                64.0, 128.0, None, None, 0.0, 128.0, 1.0, 32.0, 100.0, 200
+            ),
+            (Some(69), None)
+        );
+        // Player below the fake floor targets the bottom clip instead.
+        assert_eq!(
+            boom_heightsec_clip_math(
+                64.0, 128.0, Some(31.0), None, 0.0, 128.0, 1.0, 32.0, 100.0, 200
+            ),
+            (None, Some(68))
+        );
+        // `limit <= 0` forces the bottom-clip branch even without a player
+        // sector, matching Boom's `limit <= 0` condition.
+        assert_eq!(
+            boom_heightsec_clip_math(
+                32.0, 128.0, None, None, 0.0, 128.0, 1.0, 32.0, 100.0, 200
+            ),
+            (None, Some(100))
+        );
+
+        // Fake ceiling above the sprite: ordinary top clip, or bottom clip
+        // when the player is at/above the fake ceiling.
+        assert_eq!(
+            boom_heightsec_clip_math(
+                0.0, 96.0, None, None, 0.0, 128.0, 1.0, 32.0, 100.0, 200
+            ),
+            (Some(37), None)
+        );
+        assert_eq!(
+            boom_heightsec_clip_math(
+                0.0, 96.0, None, Some(32.0), 0.0, 128.0, 1.0, 32.0, 100.0, 200
+            ),
+            (None, Some(36))
+        );
+
+        // Both fake floor and fake ceiling can contribute: the floor gives a
+        // bottom bound and the ceiling a top bound.
+        assert_eq!(
+            boom_heightsec_clip_math(
+                64.0, 128.0, Some(31.0), Some(40.0), 0.0, 200.0, 1.0, 32.0, 100.0, 200
+            ),
+            (Some(5), Some(68))
+        );
+        // Same-edge merges use max for top (floor 85, ceiling 53 -> 85) and
+        // min for bottom (floor 68, ceiling 4 -> 4).
+        assert_eq!(
+            boom_heightsec_clip_math(
+                64.0, 128.0, None, None, 0.0, 200.0, 0.5, 32.0, 100.0, 200
+            ),
+            (Some(85), None)
+        );
+        assert_eq!(
+            boom_heightsec_clip_math(
+                64.0, 128.0, Some(31.0), Some(32.0), 0.0, 200.0, 1.0, 32.0, 100.0, 200
+            ),
+            (None, Some(4))
+        );
+
+        // Out-of-view projected bounds are ignored exactly like the
+        // `h_raw >= 0` and `h < view_h` guards.
+        assert_eq!(
+            boom_heightsec_clip_math(
+                516.0, 0.0, None, None, 0.0, 0.0, 1.0, 32.0, 100.0, 200
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            boom_heightsec_clip_math(
+                1.0, 0.0, None, None, 0.0, 0.0, 1.0, 32.0, 100.0, 50
+            ),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn masked_columns_are_consumed_once() {
+        let mut mask = [12i32, MASKED_COL_DRAWN, -5];
+        assert_eq!(take_masked_u(&mut mask, 0), Some(12));
+        assert_eq!(mask[0], MASKED_COL_DRAWN);
+        assert_eq!(take_masked_u(&mut mask, 0), None);
+        assert_eq!(take_masked_u(&mut mask, 1), None);
+        assert_eq!(take_masked_u(&mut mask, 2), Some(-5));
+        assert_eq!(take_masked_u(&mut mask, 2), None);
+        assert_eq!(mask, [MASKED_COL_DRAWN; 3]);
+    }
+
+    #[test]
+    fn wall_group_writer_matches_direct_column_order() {
+        let identity: Vec<u8> = (0..33 * 256).map(|i| (i % 256) as u8).collect();
+        let tables = test_color_tables(&identity);
+        let row = &tables.pal_u32;
+        let index_row = &IDENTITY_INDEX_ROW;
+        let mut fb = Framebuffer::new(16, 14);
+        fb.pixels.fill(0xDEAD_BEEF);
+        fb.palette_indices.fill(0xEE);
+        let mut expected_pixels = fb.pixels.clone();
+        let mut expected_indices = fb.palette_indices.clone();
+        let view_y = 1usize;
+        let half_h = 6.0f64;
+        let vz = 42.0f64;
+
+        let pow2_tex = WallTexture {
+            width: 2,
+            height: 4,
+            columns: vec![10, 20, 30, 40, 110, 120, 130, 140],
+            opaque: vec![true; 8],
+            opaque_spans: Vec::new(),
+            column_span_offsets: Vec::new(),
+        };
+        let wrap_tex = WallTexture {
+            width: 1,
+            height: 3,
+            columns: vec![50, 150, 250],
+            opaque: vec![true; 3],
+            opaque_spans: Vec::new(),
+            column_span_offsets: Vec::new(),
+        };
+        let pow2_col = &pow2_tex.columns[pow2_tex.height..2 * pow2_tex.height];
+        let wrap_col = &wrap_tex.columns[..wrap_tex.height];
+        let entries = [
+            WallColDraw {
+                dst_col: 0,
+                y0: 0,
+                y1: 7,
+                inv_focal: 0.75,
+                v_anchor: 12.25,
+                col: pow2_col,
+                height: pow2_tex.height,
+                pow2: true,
+                row,
+                index_row,
+                bright: None,
+            },
+            // Overlapping lower tier in the same column: must retain entry
+            // order for rows where both tiers write.
+            WallColDraw {
+                dst_col: 0,
+                y0: 5,
+                y1: 11,
+                inv_focal: 1.3,
+                v_anchor: 2.5,
+                col: wrap_col,
+                height: wrap_tex.height,
+                pow2: false,
+                row,
+                index_row,
+                bright: None,
+            },
+            // Max y is 11 so the final partial block starts at row 8; entries
+            // ending before row 8 (like `dst_col: 2` below) must be skipped
+            // instead of overwriting rows 8..11 with a negative slice length.
+            WallColDraw {
+                dst_col: 1,
+                y0: 1,
+                y1: 11,
+                inv_focal: 0.5,
+                v_anchor: 8.0,
+                col: wrap_col,
+                height: wrap_tex.height,
+                pow2: false,
+                row,
+                index_row,
+                bright: None,
+            },
+            WallColDraw {
+                dst_col: 2,
+                y0: 2,
+                y1: 6,
+                inv_focal: 2.0,
+                v_anchor: 3.0,
+                col: &MISSING_WALL_COL,
+                height: 1,
+                pow2: true,
+                row,
+                index_row,
+                bright: None,
+            },
+        ];
+        let start_dst_x = 3usize;
+        let fb_width = fb.width;
+        draw_wall_group_entries::<false, true, false>(
+            &entries,
+            entries.len(),
+            start_dst_x,
+            view_y,
+            fb_width,
+            fb.pixels.as_mut_ptr(),
+            fb.palette_indices.as_mut_ptr(),
+            vz,
+            half_h,
+        );
+
+        for e in &entries {
+            let x = start_dst_x + e.dst_col;
+            for y in e.y0..e.y1 {
+                let z = (y as f64) + 0.5 - half_h;
+                let world_z = vz - z * e.inv_focal;
+                let v = floor_to_i32(e.v_anchor - world_z);
+                let ty = if e.pow2 {
+                    ((v as u32) as usize) & (e.height - 1)
+                } else {
+                    wrap_texture_v(v, e.height)
+                };
+                let src = e.col[ty] as usize;
+                let dst = (view_y + y as usize) * fb_width + x;
+                expected_pixels[dst] = e.row[src];
+                expected_indices[dst] = e.index_row[src];
+            }
+        }
+        assert_eq!(fb.pixels, expected_pixels);
+        assert_eq!(fb.palette_indices, expected_indices);
     }
 
     #[test]
@@ -10177,15 +10669,21 @@ mod tests {
         assert_eq!(fuzz_cell_size(600), 3);
         assert_eq!(fuzz_cell_size(1080), 5);
 
-        let mut pos = 3usize;
-        reset_fuzz_col(&mut pos, 25, 1);
-        assert_eq!(pos, 28);
-        reset_fuzz_col(&mut pos, 10, 4);
-        assert_eq!(pos, 30);
-        reset_fuzz_col(&mut pos, 0, 4);
-        assert_eq!(pos, 30);
-        reset_fuzz_col(&mut pos, 300, 0); // max(1) guard
-        assert_eq!(pos, 30);
+        let mut fuzz = FuzzState {
+            pos: 3,
+            colheight: 25,
+        };
+        fuzz.reset_col(1);
+        assert_eq!(fuzz.pos, 28);
+        fuzz.colheight = 10;
+        fuzz.reset_col(4);
+        assert_eq!(fuzz.pos, 30);
+        fuzz.colheight = 0;
+        fuzz.reset_col(4);
+        assert_eq!(fuzz.pos, 30);
+        fuzz.colheight = 300;
+        fuzz.reset_col(0); // max(1) guard
+        assert_eq!(fuzz.pos, 30);
     }
 
     #[test]
@@ -10210,8 +10708,8 @@ mod tests {
             }
         }
         // Out-of-view coordinates must be clipped, never leak into the border.
-        let mut fuzzpos = 0usize;
-        fill_fuzz_run(&mut fb, &tables, 0, false, view, -4, 40, -2, 30, 4, &mut fuzzpos);
+        let mut fuzz = FuzzState::default();
+        fill_fuzz_run(&mut fb, &tables, 0, false, view, -4, 40, -2, 30, 4, &mut fuzz);
         for y in 0..fb.height {
             for x in 0..fb.width {
                 let inside = x >= 64 && x < 96 && y >= 48 && y < 68;
@@ -10226,7 +10724,7 @@ mod tests {
         }
         // Cells outside the view are skipped without consuming fuzz phase; the
         // 20-row view with cell 4 produces 5 cells within [48, 68).
-        assert_eq!(fuzzpos, 5);
+        assert_eq!(fuzz.pos, 5);
 
         // Deterministic cell contents: sample at cell start, Ã‚Â±1 row offset.
         let view2 = ViewRect {
@@ -10241,14 +10739,14 @@ mod tests {
                 fb2.pixels[y * 40 + x] = pal_u32[((x + y) % 40) as usize];
             }
         }
-        let mut pos = 0usize;
+        let mut fuzz = FuzzState::default();
         // Cell 1 samples row 4 at x 10 before any writes; cell 2 samples row 3
         // at x 10 after cell 1 has written its shaded sample across that row.
         let original_row4_x10 = fb2.pixels[4 * 40 + 10];
         let expected1 = tables.fuzz_shade(original_row4_x10);
         let expected2 = tables.fuzz_shade(expected1);
-        fill_fuzz_run(&mut fb2, &tables, 0, false, view2, 10, 12, 3, 5, 2, &mut pos);
-        assert_eq!(pos, 2);
+        fill_fuzz_run(&mut fb2, &tables, 0, false, view2, 10, 12, 3, 5, 2, &mut fuzz);
+        assert_eq!(fuzz.pos, 2);
         assert_eq!(fb2.pixels[3 * 40 + 10], expected1);
         assert_eq!(fb2.pixels[3 * 40 + 11], expected1);
         assert_eq!(fb2.pixels[4 * 40 + 10], expected2);
@@ -10529,8 +11027,7 @@ mod tests {
         assert_eq!((layout.content.x, layout.content.y), (0, 0));
         assert_eq!((layout.content.width, layout.content.height), (640, 480));
         let view = ViewRect::from_layout(layout, 11);
-        let mut fuzzpos = 0usize;
-        let mut fuzz_colheight = 0i32;
+        let mut fuzz = FuzzState::default();
         draw_psprite(
             &mut fb,
             &tables,
@@ -10550,8 +11047,7 @@ mod tests {
             0,
             None,
             false,
-            &mut fuzzpos,
-            &mut fuzz_colheight,
+            &mut fuzz,
         );
         // 4:3 content 640x480: scale_x = 2, scale_y = 2.4. The 2x2 patch at
         // virtual x=100 anchors at native x=320+(100-160)*2=200 (4 columns),
@@ -10571,8 +11067,7 @@ mod tests {
         assert_eq!(wide_layout.content.x, 240);
         assert_eq!(wide_layout.content.width, 1440);
         let wide_view = ViewRect::from_layout(wide_layout, 11);
-        let mut fuzzpos = 0usize;
-        let mut fuzz_colheight = 0i32;
+        let mut fuzz = FuzzState::default();
         draw_psprite(
             &mut wide_fb,
             &tables,
@@ -10592,8 +11087,7 @@ mod tests {
             0,
             None,
             false,
-            &mut fuzzpos,
-            &mut fuzz_colheight,
+            &mut fuzz,
         );
         // scale_x = 1440/320 = 4.5, center_x = 960:
         // left edge = 960 + (100 - 160) * 4.5 = 690, width 2*4.5 = 9 px.
@@ -10623,8 +11117,7 @@ mod tests {
         let small_view = ViewRect::from_layout(wide_layout, 7);
         assert_eq!((small_view.x, small_view.y), (288, 151));
         assert_eq!((small_view.width, small_view.height), (1344, 605));
-        let mut fuzzpos = 0usize;
-        let mut fuzz_colheight = 0i32;
+        let mut fuzz = FuzzState::default();
         draw_psprite(
             &mut small_fb,
             &tables,
@@ -10644,8 +11137,7 @@ mod tests {
             0,
             None,
             false,
-            &mut fuzzpos,
-            &mut fuzz_colheight,
+            &mut fuzz,
         );
         let mut lit = Vec::new();
         for y in 0..1080 {
@@ -10665,6 +11157,111 @@ mod tests {
         assert_eq!((min_x, max_x), (771, 776));
         // Pixel-center vertical rule: top edge at local 302.5 includes row
         // 302 (center 302.5), shifting the old ceil baseline by one row.
+        assert_eq!((min_y, max_y), (453, 460));
+    }
+
+    #[test]
+    fn psprite_widescreen_off_keeps_4x3_content_scale() {
+        let sprite = *b"WEAP";
+        let frame = 0u8;
+        let identity: Vec<u8> = (0..33 * 256).map(|i| (i % 256) as u8).collect();
+        let tables = test_color_tables(&identity);
+        let mut atlas = TextureAtlas::test_atlas(identity);
+        let patch = test_solid_patch(2, 2, 0, 0, 7);
+        atlas.insert_psprite_for_test(sprite, frame, patch);
+
+        // 16:9 target with Widescreen OFF: the 3D stage is the centered 4:3
+        // content (1440 wide), so a full-view psprite must keep the 4:3
+        // content scale (4.5x5.4) instead of shrinking by 1440/1920.
+        let mut fb = Framebuffer::with_size_and_widescreen(1920, 1080, false);
+        let layout = fb.layout();
+        assert_eq!(layout.content.x, 240);
+        assert_eq!(layout.content.width, 1440);
+        let view = ViewRect::from_layout(layout, 11);
+        assert_eq!((view.x, view.width), (240, 1440));
+        let mut fuzz = FuzzState::default();
+        draw_psprite(
+            &mut fb,
+            &tables,
+            &atlas,
+            layout,
+            view,
+            0,
+            PspriteFrame {
+                sprite,
+                frame,
+                fullbright: true,
+            },
+            100.0,
+            100.0,
+            ShadeRow::Fixed(0),
+            None,
+            0,
+            None,
+            false,
+            &mut fuzz,
+        );
+        let mut lit = Vec::new();
+        for y in 0..1080 {
+            for x in 0..1920 {
+                if fb.pixels[y * 1920 + x] == tables.pal_u32[7] {
+                    lit.push((x, y));
+                }
+            }
+        }
+        assert!(!lit.is_empty());
+        let min_x = lit.iter().map(|p| p.0).min().unwrap();
+        let max_x = lit.iter().map(|p| p.0).max().unwrap();
+        let min_y = lit.iter().map(|p| p.1).min().unwrap();
+        let max_y = lit.iter().map(|p| p.1).max().unwrap();
+        // Same 4:3 content scale and absolute center as Widescreen ON:
+        // left edge = 720 + (100 - 160) * 4.5 = 450 local (+240 = 690),
+        // width 2 * 4.5 = 9 px; top at center 540, height 10.8 -> [540, 551).
+        assert_eq!((min_x, max_x), (690, 698));
+        assert_eq!((min_y, max_y), (540, 550));
+
+        // Reduced screenblocks (7): the view-width fraction must be relative
+        // to the 4:3 content stage (224/320 = 0.7), not to the 1920 target.
+        let mut small_fb = Framebuffer::with_size_and_widescreen(1920, 1080, false);
+        let small_view = ViewRect::from_layout(layout, 7);
+        assert_eq!((small_view.x, small_view.y), (456, 151));
+        assert_eq!((small_view.width, small_view.height), (1008, 605));
+        let mut fuzz = FuzzState::default();
+        draw_psprite(
+            &mut small_fb,
+            &tables,
+            &atlas,
+            layout,
+            small_view,
+            0,
+            PspriteFrame {
+                sprite,
+                frame,
+                fullbright: true,
+            },
+            100.0,
+            100.0,
+            ShadeRow::Fixed(0),
+            None,
+            0,
+            None,
+            false,
+            &mut fuzz,
+        );
+        let mut lit = Vec::new();
+        for y in 0..1080 {
+            for x in 0..1920 {
+                if small_fb.pixels[y * 1920 + x] == tables.pal_u32[7] {
+                    lit.push((x, y));
+                }
+            }
+        }
+        assert!(!lit.is_empty());
+        let min_x = lit.iter().map(|p| p.0).min().unwrap();
+        let max_x = lit.iter().map(|p| p.0).max().unwrap();
+        let min_y = lit.iter().map(|p| p.1).min().unwrap();
+        let max_y = lit.iter().map(|p| p.1).max().unwrap();
+        assert_eq!((min_x, max_x), (771, 776));
         assert_eq!((min_y, max_y), (453, 460));
     }
 
