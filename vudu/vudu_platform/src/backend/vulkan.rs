@@ -3650,12 +3650,7 @@ impl VulkanPresenter {
             let descriptor_smooth = self.frames[slot].descriptor_smooth;
             let fence = self.frames[slot].fence;
 
-            let byte_len = required * 4;
-            ptr::copy_nonoverlapping(
-                pixels.as_ptr() as *const u8,
-                staging_mapped as *mut u8,
-                byte_len,
-            );
+            super::copy_pixels_streaming(&pixels[..required], staging_mapped as *mut u8);
             if !staging_coherent {
                 let range = VkMappedMemoryRange {
                     s_type: VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,

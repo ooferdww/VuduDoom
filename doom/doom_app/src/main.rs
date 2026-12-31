@@ -4893,6 +4893,7 @@ fn main() {
 
     let mut cfg = config::DoomConfig::load(&config_path);
     let profile_config = profile::ProfileConfig::from_env();
+    render::simd::set_simd_override(profile_config.simd_override);
 
     if let Some(demo_name) = playdemo_arg {
         if args.len() != 1 {

@@ -14,6 +14,7 @@ use std::time::Instant;
 
 use vudu_platform::{PresentPath, PresentProfile};
 
+use crate::render::simd::SimdLevel;
 use crate::render::viewport::ViewportStats;
 use crate::render::Framebuffer2dStats;
 
@@ -155,6 +156,7 @@ pub struct ProfileConfig {
     pub force_res: Option<(usize, usize)>,
     pub force_flash: Option<usize>,
     pub label: String,
+    pub simd_override: Option<SimdLevel>,
 }
 
 impl ProfileConfig {
@@ -169,10 +171,29 @@ impl ProfileConfig {
             force_res: None,
             force_flash: None,
             label: String::new(),
+            simd_override: None,
         }
     }
 
     pub fn from_env() -> Self {
+        // `VUDU_SIMD` is a renderer ISA-tier override parsed once at startup
+        // alongside profiling. "auto"/"max"/empty selects the detected tier;
+        // unknown values warn and fall back to auto.
+        let simd_override = env::var("VUDU_SIMD")
+            .ok()
+            .and_then(|raw| {
+                let t = raw.trim();
+                if t.is_empty() || t.eq_ignore_ascii_case("auto") || t.eq_ignore_ascii_case("max")
+                {
+                    None
+                } else {
+                    let parsed = SimdLevel::parse(t);
+                    if parsed.is_none() {
+                        eprintln!("VUDU_SIMD: ignoring unknown level '{}'", raw);
+                    }
+                    parsed
+                }
+            });
         let enabled = env::var("VUDU_PROFILE")
             .map(|v| {
                 let t = v.trim();
@@ -180,7 +201,10 @@ impl ProfileConfig {
             })
             .unwrap_or(false);
         if !enabled {
-            return Self::disabled();
+            return Self {
+                simd_override,
+                ..Self::disabled()
+            };
         }
         let state_raw = env::var("VUDU_PROFILE_STATE").unwrap_or_else(|_| "all".to_string());
         let (state_mask, state_label) = parse_state_filter(&state_raw);
@@ -208,6 +232,7 @@ impl ProfileConfig {
             force_res,
             force_flash,
             label,
+            simd_override,
         }
     }
 }

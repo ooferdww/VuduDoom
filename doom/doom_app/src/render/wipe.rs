@@ -1,4 +1,4 @@
-use crate::render::{Framebuffer, VIRTUAL_WIDTH};
+use crate::render::{simd, Framebuffer, VIRTUAL_WIDTH};
 
 /// Vanilla Doom `rndtable[256]` (`doom_og/m_random.c`), used exclusively by
 /// `M_Random()` for visual effects like the melt screen wipe.
@@ -192,6 +192,7 @@ impl ScreenWipe {
         // that all sample `end_pixels` on the current row (`row < split`) are
         // also merged into one slice copy.
         let pixels = &mut fb.pixels;
+        let copy_pixels = simd::dispatch().copy_pixels;
         let active_runs = &runs[..run_count];
         for row in 0..height_usize {
             let dst_row_base = row * width;
@@ -209,14 +210,26 @@ impl ScreenWipe {
                     }
                     let dst_idx = dst_row_base + x0;
                     let span = x1 - x0;
-                    pixels[dst_idx..dst_idx + span]
-                        .copy_from_slice(&self.end_pixels[dst_idx..dst_idx + span]);
+                    // SAFETY: non-overlapping source/destination spans of
+                    // identical length.
+                    unsafe {
+                        copy_pixels(
+                            &mut pixels[dst_idx..dst_idx + span],
+                            &self.end_pixels[dst_idx..dst_idx + span],
+                        );
+                    }
                 } else {
                     let dst_idx = dst_row_base + x0;
                     let src_idx = (row - split) * width + x0;
                     let span = x1 - x0;
-                    pixels[dst_idx..dst_idx + span]
-                        .copy_from_slice(&self.start_pixels[src_idx..src_idx + span]);
+                    // SAFETY: non-overlapping source/destination spans of
+                    // identical length.
+                    unsafe {
+                        copy_pixels(
+                            &mut pixels[dst_idx..dst_idx + span],
+                            &self.start_pixels[src_idx..src_idx + span],
+                        );
+                    }
                 }
             }
         }
@@ -536,6 +549,40 @@ mod tests {
                     fb.pixels, expected,
                     "melt mismatch at {w}x{h} frac={frac}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn composite_melt_matches_every_simd_tier() {
+        use crate::render::simd;
+        let (w, h) = (641usize, 401usize);
+        let start: Vec<u32> = (0..w * h)
+            .map(|i| 0x0001_0000 | (i as u32 & 0xFFFF))
+            .collect();
+        let end: Vec<u32> = (0..w * h)
+            .map(|i| 0x0002_0000 | ((i as u32 * 7) & 0xFFFF))
+            .collect();
+        let mut expected: Option<Vec<u32>> = None;
+        for level in simd::supported_levels() {
+            let mut wipe = ScreenWipe::new();
+            wipe.init_melt(w, h, &start, &end);
+            for i in 0..WIPE_COLS {
+                let span = h as i32 + 20;
+                let i = i as i32;
+                wipe.prev_y[i as usize] = ((i * 37) % span) - 10;
+                wipe.y[i as usize] = ((i * 53 + 7) % span) - 10;
+            }
+            let mut fb = Framebuffer::new(w, h);
+            let _guard = simd::set_test_level(level);
+            wipe.composite_melt(&mut fb, 0.37);
+            match &expected {
+                None => expected = Some(fb.pixels),
+                Some(want) => assert_eq!(
+                    fb.pixels, *want,
+                    "melt tier mismatch level={}",
+                    level.name()
+                ),
             }
         }
     }

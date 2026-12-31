@@ -18,6 +18,7 @@ use doom_wad::stack::WadStack;
 
 use crate::config::{LightingMode, SkyProjection};
 use crate::render::interp::{f64_to_fixed, rad_to_bam, RenderFrameState};
+use crate::render::simd;
 use crate::render::textures::{
     normalize_name, wrap_texture_v, DecodedPatch, TextureAtlas, WallTexture,
 };
@@ -63,7 +64,9 @@ fn signed_v_dda_params(base_v: f64, y0: i32, half_h: f64, inv_scale: f64) -> (i6
     let v0 = base_v + z0 * inv_scale;
     (
         floor_to_i64(v0 * TWO_POW_32),
-        floor_to_i64(inv_scale * TWO_POW_32 + 0.5),
+        // Exact: multiplying by 2^32 only shifts the exponent, so the fused
+        // multiply-add is bit-identical to a separate multiply + add.
+        floor_to_i64(inv_scale.mul_add(TWO_POW_32, 0.5)),
     )
 }
 
@@ -164,7 +167,7 @@ fn ceil_to_i32(value: f64) -> i32 {
 /// `mask` indexes the source texture palette index; `row`/`index_row` are the
 /// active colormap's unshaded row 0 (`ShadeRow::Fixed(0)`).
 #[derive(Clone, Copy)]
-struct BrightLookup<'t, 'm> {
+pub(crate) struct BrightLookup<'t, 'm> {
     mask: &'m [u8; 256],
     row: &'t [u32; 256],
     index_row: &'t [u8; 256],
@@ -315,6 +318,68 @@ static DUMMY_BRIGHT: BrightLookup<'static, 'static> = BrightLookup {
     raw_row: None,
 };
 
+/// Function-pointer signatures for SIMD-dispatched viewport kernels.
+pub(crate) type PlaneSpanMarkedFn = unsafe fn(&[u32]) -> bool;
+pub(crate) type VisplaneSkipFn = unsafe fn(&[u32], usize, usize, u32) -> usize;
+pub(crate) type SkyRunFn = unsafe fn(
+    usize,
+    usize,
+    f64,
+    f64,
+    usize,
+    &[f64],
+    &[u32],
+    &[u8],
+    usize,
+    usize,
+    &mut [u32],
+    &mut [u8],
+    &[u32; 256],
+    &[u8; 256],
+);
+
+/// Scalar per-pixel sky tail used after each SIMD chunk loop.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn render_sky_run_tail<const TRACK: bool, const CYL: bool, const POW2: bool>(
+    xs: usize,
+    mut off: usize,
+    len: usize,
+    sky_delta: f64,
+    sky_mid: f64,
+    sky_y: usize,
+    sky_vfactor: &[f64],
+    sky_col_offset: &[u32],
+    columns: &[u8],
+    sky_height: usize,
+    sky_height_mask: usize,
+    dst: &mut [u32],
+    dst_idx: &mut [u8],
+    color_row: &[u32; 256],
+    index_row: &[u8; 256],
+) {
+    while off < len {
+        let x = xs + off;
+        let sy = if CYL {
+            let v = sky_row_at_delta(sky_delta, sky_mid, *sky_vfactor.get_unchecked(x));
+            if POW2 {
+                ((v as u32) as usize) & sky_height_mask
+            } else {
+                wrap_texture_v(v, sky_height)
+            }
+        } else {
+            sky_y
+        };
+        let col_base = *sky_col_offset.get_unchecked(x) as usize;
+        let src = *columns.get_unchecked(col_base + sy);
+        *dst.get_unchecked_mut(off) = *color_row.get_unchecked(src as usize);
+        if TRACK {
+            *dst_idx.get_unchecked_mut(off) = *index_row.get_unchecked(src as usize);
+        }
+        off += 1;
+    }
+}
+
 /// Sample one contiguous row window of a sky plane with all per-plane loop
 /// invariants (cylindrical projection, power-of-two texture wrap, and
 /// palette-index tracking) monomorphized. Every f64 formula is unchanged from
@@ -337,13 +402,50 @@ fn render_sky_run<const TRACK: bool, const CYL: bool, const POW2: bool>(
     color_row: &[u32; 256],
     index_row: &[u8; 256],
 ) {
+    let idx = ((TRACK as usize) << 2) | ((CYL as usize) << 1) | (POW2 as usize);
+    // SAFETY: callers bound `xs..xs+len` to the prepared sky tables,
+    // `columns`, and `dst`/`dst_idx`; the selected tier is host-supported.
+    unsafe {
+        (simd::dispatch().sky_run[idx])(
+            xs,
+            len,
+            sky_delta,
+            sky_mid,
+            sky_y,
+            sky_vfactor,
+            sky_col_offset,
+            columns,
+            sky_height,
+            sky_height_mask,
+            dst,
+            dst_idx,
+            color_row,
+            index_row,
+        )
+    };
+}
+
+/// Scalar reference sky span kernel.
+pub(crate) unsafe fn render_sky_run_scalar<const TRACK: bool, const CYL: bool, const POW2: bool>(
+    xs: usize,
+    len: usize,
+    sky_delta: f64,
+    sky_mid: f64,
+    sky_y: usize,
+    sky_vfactor: &[f64],
+    sky_col_offset: &[u32],
+    columns: &[u8],
+    sky_height: usize,
+    sky_height_mask: usize,
+    dst: &mut [u32],
+    dst_idx: &mut [u8],
+    color_row: &[u32; 256],
+    index_row: &[u8; 256],
+) {
     let mut off = 0usize;
     let chunks_end = len & !3usize;
     while off < chunks_end {
         let x0 = xs + off;
-        // SAFETY: `xs..xs+len` is bounded to prepared sky column tables and
-        // `dst`/`dst_idx` length; `sy` is wrapped into `0..sky_height` and
-        // `sky_col_offset[x]` is `col_idx * sky_height` within `columns`.
         unsafe {
             let (sy0, sy1, sy2, sy3) = if CYL {
                 let v0 = sky_row_at_delta(sky_delta, sky_mid, *sky_vfactor.get_unchecked(x0));
@@ -385,34 +487,522 @@ fn render_sky_run<const TRACK: bool, const CYL: bool, const POW2: bool>(
         }
         off += 4;
     }
-    while off < len {
-        let x = xs + off;
-        // SAFETY: same bounds as the unrolled loop above.
-        unsafe {
-            let sy = if CYL {
-                let v = sky_row_at_delta(
-                    sky_delta,
-                    sky_mid,
-                    *sky_vfactor.get_unchecked(x),
-                );
+    unsafe {
+        render_sky_run_tail::<TRACK, CYL, POW2>(
+            xs,
+            off,
+            len,
+            sky_delta,
+            sky_mid,
+            sky_y,
+            sky_vfactor,
+            sky_col_offset,
+            columns,
+            sky_height,
+            sky_height_mask,
+            dst,
+            dst_idx,
+            color_row,
+            index_row,
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn floor_i32x2_sse2(v: std::arch::x86_64::__m128d) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::*;
+    let t = _mm_cvttpd_epi32(v);
+    let td = _mm_cvtepi32_pd(t);
+    let adjust = _mm_and_pd(_mm_cmpgt_pd(td, v), _mm_set1_pd(1.0));
+    _mm_sub_epi32(t, _mm_cvttpd_epi32(adjust))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+pub(crate) unsafe fn render_sky_run_sse2<
+    const TRACK: bool,
+    const CYL: bool,
+    const POW2: bool,
+>(
+    xs: usize,
+    len: usize,
+    sky_delta: f64,
+    sky_mid: f64,
+    sky_y: usize,
+    sky_vfactor: &[f64],
+    sky_col_offset: &[u32],
+    columns: &[u8],
+    sky_height: usize,
+    sky_height_mask: usize,
+    dst: &mut [u32],
+    dst_idx: &mut [u8],
+    color_row: &[u32; 256],
+    index_row: &[u8; 256],
+) {
+    use std::arch::x86_64::*;
+    let chunks_end = len & !3usize;
+    let v_mid = _mm_set1_pd(sky_mid);
+    let v_delta = _mm_set1_pd(sky_delta);
+    let mask2 = _mm_set1_epi32(sky_height_mask as i32);
+    let sky_y2 = _mm_set1_epi32(sky_y as i32);
+    let dst_ptr = dst.as_mut_ptr();
+    let idx_ptr = dst_idx.as_mut_ptr();
+    macro_rules! process2 {
+        ($off:expr) => {{
+            let x = xs + $off;
+            let (a0, a1) = if CYL {
+                let vf = _mm_loadu_pd(sky_vfactor.as_ptr().add(x));
+                let t = _mm_add_pd(v_mid, _mm_mul_pd(v_delta, vf));
+                let sy = floor_i32x2_sse2(t);
                 if POW2 {
-                    ((v as u32) as usize) & sky_height_mask
+                    let sy_m = _mm_and_si128(sy, mask2);
+                    let offs =
+                        _mm_loadl_epi64(sky_col_offset.as_ptr().add(x) as *const __m128i);
+                    let addr = _mm_add_epi32(offs, sy_m);
+                    (
+                        _mm_cvtsi128_si32(addr) as u32,
+                        _mm_cvtsi128_si32(_mm_srli_si128::<4>(addr)) as u32,
+                    )
                 } else {
-                    wrap_texture_v(v, sky_height)
+                    let s0 = _mm_cvtsi128_si32(sy);
+                    let s1 = _mm_cvtsi128_si32(_mm_srli_si128::<4>(sy));
+                    let o0 = *sky_col_offset.get_unchecked(x) as usize;
+                    let o1 = *sky_col_offset.get_unchecked(x + 1) as usize;
+                    (
+                        (o0 + wrap_texture_v(s0, sky_height)) as u32,
+                        (o1 + wrap_texture_v(s1, sky_height)) as u32,
+                    )
                 }
             } else {
-                sky_y
+                let offs = _mm_loadl_epi64(sky_col_offset.as_ptr().add(x) as *const __m128i);
+                let addr = _mm_add_epi32(offs, sky_y2);
+                (
+                    _mm_cvtsi128_si32(addr) as u32,
+                    _mm_cvtsi128_si32(_mm_srli_si128::<4>(addr)) as u32,
+                )
             };
-            let col_base = *sky_col_offset.get_unchecked(x) as usize;
-            let src = *columns.get_unchecked(col_base + sy);
-            *dst.get_unchecked_mut(off) = *color_row.get_unchecked(src as usize);
-            if TRACK {
-                *dst_idx.get_unchecked_mut(off) =
-                    *index_row.get_unchecked(src as usize);
-            }
-        }
-        off += 1;
+            let s0 = *columns.get_unchecked(a0 as usize) as usize;
+            let s1 = *columns.get_unchecked(a1 as usize) as usize;
+            let p0 = *color_row.get_unchecked(s0);
+            let p1 = *color_row.get_unchecked(s1);
+            let i0 = if TRACK { *index_row.get_unchecked(s0) } else { 0 };
+            let i1 = if TRACK { *index_row.get_unchecked(s1) } else { 0 };
+            (p0, p1, i0, i1)
+        }};
     }
+    let mut off = 0usize;
+    while off < chunks_end {
+        let (p0, p1, i0, i1) = process2!(off);
+        let (p2, p3, i2, i3) = process2!(off + 2);
+        let pix = _mm_set_epi32(p3 as i32, p2 as i32, p1 as i32, p0 as i32);
+        _mm_storeu_si128(dst_ptr.add(off) as *mut __m128i, pix);
+        if TRACK {
+            let packed = u32::from_le_bytes([i0, i1, i2, i3]);
+            std::ptr::write_unaligned(idx_ptr.add(off) as *mut u32, packed);
+        }
+        off += 4;
+    }
+    render_sky_run_tail::<TRACK, CYL, POW2>(
+        xs,
+        off,
+        len,
+        sky_delta,
+        sky_mid,
+        sky_y,
+        sky_vfactor,
+        sky_col_offset,
+        columns,
+        sky_height,
+        sky_height_mask,
+        dst,
+        dst_idx,
+        color_row,
+        index_row,
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+pub(crate) unsafe fn render_sky_run_sse41<
+    const TRACK: bool,
+    const CYL: bool,
+    const POW2: bool,
+>(
+    xs: usize,
+    len: usize,
+    sky_delta: f64,
+    sky_mid: f64,
+    sky_y: usize,
+    sky_vfactor: &[f64],
+    sky_col_offset: &[u32],
+    columns: &[u8],
+    sky_height: usize,
+    sky_height_mask: usize,
+    dst: &mut [u32],
+    dst_idx: &mut [u8],
+    color_row: &[u32; 256],
+    index_row: &[u8; 256],
+) {
+    use std::arch::x86_64::*;
+    let chunks_end = len & !3usize;
+    let v_mid = _mm_set1_pd(sky_mid);
+    let v_delta = _mm_set1_pd(sky_delta);
+    let mask2 = _mm_set1_epi32(sky_height_mask as i32);
+    let sky_y2 = _mm_set1_epi32(sky_y as i32);
+    let dst_ptr = dst.as_mut_ptr();
+    let idx_ptr = dst_idx.as_mut_ptr();
+    macro_rules! process2 {
+        ($off:expr) => {{
+            let x = xs + $off;
+            let (a0, a1) = if CYL {
+                let vf = _mm_loadu_pd(sky_vfactor.as_ptr().add(x));
+                let t = _mm_add_pd(v_mid, _mm_mul_pd(v_delta, vf));
+                let sy = _mm_cvttpd_epi32(_mm_floor_pd(t));
+                if POW2 {
+                    let sy_m = _mm_and_si128(sy, mask2);
+                    let offs =
+                        _mm_loadl_epi64(sky_col_offset.as_ptr().add(x) as *const __m128i);
+                    let addr = _mm_add_epi32(offs, sy_m);
+                    (
+                        _mm_cvtsi128_si32(addr) as u32,
+                        _mm_cvtsi128_si32(_mm_srli_si128::<4>(addr)) as u32,
+                    )
+                } else {
+                    let s0 = _mm_cvtsi128_si32(sy);
+                    let s1 = _mm_cvtsi128_si32(_mm_srli_si128::<4>(sy));
+                    let o0 = *sky_col_offset.get_unchecked(x) as usize;
+                    let o1 = *sky_col_offset.get_unchecked(x + 1) as usize;
+                    (
+                        (o0 + wrap_texture_v(s0, sky_height)) as u32,
+                        (o1 + wrap_texture_v(s1, sky_height)) as u32,
+                    )
+                }
+            } else {
+                let offs = _mm_loadl_epi64(sky_col_offset.as_ptr().add(x) as *const __m128i);
+                let addr = _mm_add_epi32(offs, sky_y2);
+                (
+                    _mm_cvtsi128_si32(addr) as u32,
+                    _mm_cvtsi128_si32(_mm_srli_si128::<4>(addr)) as u32,
+                )
+            };
+            let s0 = *columns.get_unchecked(a0 as usize) as usize;
+            let s1 = *columns.get_unchecked(a1 as usize) as usize;
+            let p0 = *color_row.get_unchecked(s0);
+            let p1 = *color_row.get_unchecked(s1);
+            let i0 = if TRACK { *index_row.get_unchecked(s0) } else { 0 };
+            let i1 = if TRACK { *index_row.get_unchecked(s1) } else { 0 };
+            (p0, p1, i0, i1)
+        }};
+    }
+    let mut off = 0usize;
+    while off < chunks_end {
+        let (p0, p1, i0, i1) = process2!(off);
+        let (p2, p3, i2, i3) = process2!(off + 2);
+        let pix = _mm_set_epi32(p3 as i32, p2 as i32, p1 as i32, p0 as i32);
+        _mm_storeu_si128(dst_ptr.add(off) as *mut __m128i, pix);
+        if TRACK {
+            let packed = u32::from_le_bytes([i0, i1, i2, i3]);
+            std::ptr::write_unaligned(idx_ptr.add(off) as *mut u32, packed);
+        }
+        off += 4;
+    }
+    render_sky_run_tail::<TRACK, CYL, POW2>(
+        xs,
+        off,
+        len,
+        sky_delta,
+        sky_mid,
+        sky_y,
+        sky_vfactor,
+        sky_col_offset,
+        columns,
+        sky_height,
+        sky_height_mask,
+        dst,
+        dst_idx,
+        color_row,
+        index_row,
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+pub(crate) unsafe fn render_sky_run_avx<
+    const TRACK: bool,
+    const CYL: bool,
+    const POW2: bool,
+>(
+    xs: usize,
+    len: usize,
+    sky_delta: f64,
+    sky_mid: f64,
+    sky_y: usize,
+    sky_vfactor: &[f64],
+    sky_col_offset: &[u32],
+    columns: &[u8],
+    sky_height: usize,
+    sky_height_mask: usize,
+    dst: &mut [u32],
+    dst_idx: &mut [u8],
+    color_row: &[u32; 256],
+    index_row: &[u8; 256],
+) {
+    use std::arch::x86_64::*;
+    let chunks_end = len & !3usize;
+    let v_mid = _mm256_set1_pd(sky_mid);
+    let v_delta = _mm256_set1_pd(sky_delta);
+    let mask4 = _mm_set1_epi32(sky_height_mask as i32);
+    let sky_y4 = _mm_set1_epi32(sky_y as i32);
+    let dst_ptr = dst.as_mut_ptr();
+    let idx_ptr = dst_idx.as_mut_ptr();
+    let mut off = 0usize;
+    while off < chunks_end {
+        let x = xs + off;
+        let mut addr = [0u32; 4];
+        if CYL {
+            let vf = _mm256_loadu_pd(sky_vfactor.as_ptr().add(x));
+            let t = _mm256_add_pd(v_mid, _mm256_mul_pd(v_delta, vf));
+            let sy = _mm256_cvttpd_epi32(_mm256_floor_pd(t));
+            if POW2 {
+                let sy_m = _mm_and_si128(sy, mask4);
+                let offs = _mm_loadu_si128(sky_col_offset.as_ptr().add(x) as *const __m128i);
+                let a = _mm_add_epi32(offs, sy_m);
+                _mm_storeu_si128(addr.as_mut_ptr() as *mut __m128i, a);
+            } else {
+                let mut sv = [0i32; 4];
+                _mm_storeu_si128(sv.as_mut_ptr() as *mut __m128i, sy);
+                for k in 0..4 {
+                    let base = *sky_col_offset.get_unchecked(x + k) as usize;
+                    addr[k] = (base + wrap_texture_v(sv[k], sky_height)) as u32;
+                }
+            }
+        } else {
+            let offs = _mm_loadu_si128(sky_col_offset.as_ptr().add(x) as *const __m128i);
+            let a = _mm_add_epi32(offs, sky_y4);
+            _mm_storeu_si128(addr.as_mut_ptr() as *mut __m128i, a);
+        }
+        let s0 = *columns.get_unchecked(addr[0] as usize) as usize;
+        let s1 = *columns.get_unchecked(addr[1] as usize) as usize;
+        let s2 = *columns.get_unchecked(addr[2] as usize) as usize;
+        let s3 = *columns.get_unchecked(addr[3] as usize) as usize;
+        let pix = _mm_set_epi32(
+            *color_row.get_unchecked(s3) as i32,
+            *color_row.get_unchecked(s2) as i32,
+            *color_row.get_unchecked(s1) as i32,
+            *color_row.get_unchecked(s0) as i32,
+        );
+        _mm_storeu_si128(dst_ptr.add(off) as *mut __m128i, pix);
+        if TRACK {
+            let packed = u32::from_le_bytes([
+                *index_row.get_unchecked(s0),
+                *index_row.get_unchecked(s1),
+                *index_row.get_unchecked(s2),
+                *index_row.get_unchecked(s3),
+            ]);
+            std::ptr::write_unaligned(idx_ptr.add(off) as *mut u32, packed);
+        }
+        off += 4;
+    }
+    render_sky_run_tail::<TRACK, CYL, POW2>(
+        xs,
+        off,
+        len,
+        sky_delta,
+        sky_mid,
+        sky_y,
+        sky_vfactor,
+        sky_col_offset,
+        columns,
+        sky_height,
+        sky_height_mask,
+        dst,
+        dst_idx,
+        color_row,
+        index_row,
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,sse4.1")]
+pub(crate) unsafe fn render_sky_run_avx2<
+    const TRACK: bool,
+    const CYL: bool,
+    const POW2: bool,
+>(
+    xs: usize,
+    len: usize,
+    sky_delta: f64,
+    sky_mid: f64,
+    sky_y: usize,
+    sky_vfactor: &[f64],
+    sky_col_offset: &[u32],
+    columns: &[u8],
+    sky_height: usize,
+    sky_height_mask: usize,
+    dst: &mut [u32],
+    dst_idx: &mut [u8],
+    color_row: &[u32; 256],
+    index_row: &[u8; 256],
+) {
+    use std::arch::x86_64::*;
+    let chunks_end = len & !7usize;
+    let v_mid = _mm256_set1_pd(sky_mid);
+    let v_delta = _mm256_set1_pd(sky_delta);
+    let mask8 = _mm256_set1_epi32(sky_height_mask as i32);
+    let mask4 = _mm_set1_epi32(sky_height_mask as i32);
+    let sky_y8 = _mm256_set1_epi32(sky_y as i32);
+    let sky_y4 = _mm_set1_epi32(sky_y as i32);
+    let dst_ptr = dst.as_mut_ptr();
+    let idx_ptr = dst_idx.as_mut_ptr();
+    macro_rules! extract4 {
+        ($v:expr) => {{
+            (
+                _mm_cvtsi128_si32($v) as u32,
+                _mm_extract_epi32::<1>($v) as u32,
+                _mm_extract_epi32::<2>($v) as u32,
+                _mm_extract_epi32::<3>($v) as u32,
+            )
+        }};
+    }
+    let mut off = 0usize;
+    while off < chunks_end {
+        let x = xs + off;
+        let (lo, hi) = if CYL {
+            let vf0 = _mm256_loadu_pd(sky_vfactor.as_ptr().add(x));
+            let vf1 = _mm256_loadu_pd(sky_vfactor.as_ptr().add(x + 4));
+            let t0 = _mm256_add_pd(v_mid, _mm256_mul_pd(v_delta, vf0));
+            let t1 = _mm256_add_pd(v_mid, _mm256_mul_pd(v_delta, vf1));
+            let sy0 = _mm256_cvttpd_epi32(_mm256_floor_pd(t0));
+            let sy1 = _mm256_cvttpd_epi32(_mm256_floor_pd(t1));
+            if POW2 {
+                let sy = _mm256_set_m128i(sy1, sy0);
+                let sy_m = _mm256_and_si256(sy, mask8);
+                let offs =
+                    _mm256_loadu_si256(sky_col_offset.as_ptr().add(x) as *const __m256i);
+                let a = _mm256_add_epi32(offs, sy_m);
+                (
+                    _mm256_castsi256_si128(a),
+                    _mm256_extracti128_si256::<1>(a),
+                )
+            } else {
+                let mut sv = [0i32; 8];
+                _mm_storeu_si128(sv.as_mut_ptr() as *mut __m128i, sy0);
+                _mm_storeu_si128(sv.as_mut_ptr().add(4) as *mut __m128i, sy1);
+                let mut addr = [0u32; 8];
+                for k in 0..8 {
+                    let base = *sky_col_offset.get_unchecked(x + k) as usize;
+                    addr[k] = (base + wrap_texture_v(sv[k], sky_height)) as u32;
+                }
+                (
+                    _mm_loadu_si128(addr.as_ptr() as *const __m128i),
+                    _mm_loadu_si128(addr.as_ptr().add(4) as *const __m128i),
+                )
+            }
+        } else {
+            let offs = _mm256_loadu_si256(sky_col_offset.as_ptr().add(x) as *const __m256i);
+            let a = _mm256_add_epi32(offs, sky_y8);
+            (
+                _mm256_castsi256_si128(a),
+                _mm256_extracti128_si256::<1>(a),
+            )
+        };
+        let (a0, a1, a2, a3) = extract4!(lo);
+        let (a4, a5, a6, a7) = extract4!(hi);
+        let s0 = *columns.get_unchecked(a0 as usize) as usize;
+        let s1 = *columns.get_unchecked(a1 as usize) as usize;
+        let s2 = *columns.get_unchecked(a2 as usize) as usize;
+        let s3 = *columns.get_unchecked(a3 as usize) as usize;
+        let s4 = *columns.get_unchecked(a4 as usize) as usize;
+        let s5 = *columns.get_unchecked(a5 as usize) as usize;
+        let s6 = *columns.get_unchecked(a6 as usize) as usize;
+        let s7 = *columns.get_unchecked(a7 as usize) as usize;
+        let pix0 = _mm_set_epi32(
+            *color_row.get_unchecked(s3) as i32,
+            *color_row.get_unchecked(s2) as i32,
+            *color_row.get_unchecked(s1) as i32,
+            *color_row.get_unchecked(s0) as i32,
+        );
+        let pix1 = _mm_set_epi32(
+            *color_row.get_unchecked(s7) as i32,
+            *color_row.get_unchecked(s6) as i32,
+            *color_row.get_unchecked(s5) as i32,
+            *color_row.get_unchecked(s4) as i32,
+        );
+        let pix = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(pix0), pix1);
+        _mm256_storeu_si256(dst_ptr.add(off) as *mut __m256i, pix);
+        if TRACK {
+            let low = u32::from_le_bytes([
+                *index_row.get_unchecked(s0),
+                *index_row.get_unchecked(s1),
+                *index_row.get_unchecked(s2),
+                *index_row.get_unchecked(s3),
+            ]);
+            let high = u32::from_le_bytes([
+                *index_row.get_unchecked(s4),
+                *index_row.get_unchecked(s5),
+                *index_row.get_unchecked(s6),
+                *index_row.get_unchecked(s7),
+            ]);
+            std::ptr::write_unaligned(idx_ptr.add(off) as *mut u32, low);
+            std::ptr::write_unaligned(idx_ptr.add(off + 4) as *mut u32, high);
+        }
+        off += 8;
+    }
+    // Vectorize a 4..7 pixel remainder for the pow2/linear hot paths.
+    if off + 4 <= len && (!CYL || POW2) {
+        let x = xs + off;
+        let a = if CYL {
+            let vf = _mm256_loadu_pd(sky_vfactor.as_ptr().add(x));
+            let t = _mm256_add_pd(v_mid, _mm256_mul_pd(v_delta, vf));
+            let sy = _mm256_cvttpd_epi32(_mm256_floor_pd(t));
+            let sy_m = _mm_and_si128(sy, mask4);
+            let offs = _mm_loadu_si128(sky_col_offset.as_ptr().add(x) as *const __m128i);
+            _mm_add_epi32(offs, sy_m)
+        } else {
+            let offs = _mm_loadu_si128(sky_col_offset.as_ptr().add(x) as *const __m128i);
+            _mm_add_epi32(offs, sky_y4)
+        };
+        let (a0, a1, a2, a3) = extract4!(a);
+        let s0 = *columns.get_unchecked(a0 as usize) as usize;
+        let s1 = *columns.get_unchecked(a1 as usize) as usize;
+        let s2 = *columns.get_unchecked(a2 as usize) as usize;
+        let s3 = *columns.get_unchecked(a3 as usize) as usize;
+        let pix = _mm_set_epi32(
+            *color_row.get_unchecked(s3) as i32,
+            *color_row.get_unchecked(s2) as i32,
+            *color_row.get_unchecked(s1) as i32,
+            *color_row.get_unchecked(s0) as i32,
+        );
+        _mm_storeu_si128(dst_ptr.add(off) as *mut __m128i, pix);
+        if TRACK {
+            let packed = u32::from_le_bytes([
+                *index_row.get_unchecked(s0),
+                *index_row.get_unchecked(s1),
+                *index_row.get_unchecked(s2),
+                *index_row.get_unchecked(s3),
+            ]);
+            std::ptr::write_unaligned(idx_ptr.add(off) as *mut u32, packed);
+        }
+        off += 4;
+    }
+    render_sky_run_tail::<TRACK, CYL, POW2>(
+        xs,
+        off,
+        len,
+        sky_delta,
+        sky_mid,
+        sky_y,
+        sky_vfactor,
+        sky_col_offset,
+        columns,
+        sky_height,
+        sky_height_mask,
+        dst,
+        dst_idx,
+        color_row,
+        index_row,
+    );
 }
 
 #[inline(always)]
@@ -637,37 +1227,18 @@ const WALL_GROUP_COLS: usize = 16;
 static MISSING_WALL_COL: [u8; 1] = [84];
 static ZERO_WALL_COL: [u8; 1] = [0];
 
-/// One deferred wall tier with all hot per-column sampling data packed into
-/// 48 bytes. `v_fixed` and `v_step` store precomputed 32.32 fixed-point DDA
-/// coordinates (pre-reduced modulo `height << 32` for non-power-of-two
-/// textures). `index_rows` and `brights` live in parallel arrays on
-/// `WallGroup` so non-tracking / non-brightmap frames never write or load them.
-#[derive(Clone, Copy)]
-struct WallColDraw<'a> {
-    v_fixed: u64,
-    v_step: u64,
-    col_ptr: *const u8,
-    row: &'a [u32; 256],
-    y0: i32,
-    y1: i32,
-    height: u32,
-    dst_col: u8,
-    pow2: bool,
-}
-
-impl<'a> WallColDraw<'a> {
-    fn empty() -> Self {
-        Self {
-            v_fixed: 0,
-            v_step: 0,
-            col_ptr: ZERO_WALL_COL.as_ptr(),
-            row: &ZERO_U32_ROW,
-            y0: 0,
-            y1: 0,
-            height: 1,
-            dst_col: 0,
-            pow2: true,
-        }
+/// Precomputed wrap/mask constants for one `WallGroup` column.
+/// - `height_mask`: `height - 1` for pow2 textures, `u32::MAX` otherwise.
+/// - `h_fixed`: `height << 32` for non-pow2 textures, `0` for pow2.
+/// - `h_minus1`: `h_fixed - 1` for non-pow2, `i64::MAX` for pow2 (so the
+///   signed `vf > h_minus1` wrap test is always false on the pow2 path).
+#[inline(always)]
+fn wall_group_wrap_constants(height: usize, pow2: bool) -> (u64, u64, u64) {
+    if pow2 {
+        ((height - 1) as u64, 0, i64::MAX as u64)
+    } else {
+        let h = (height as u64) << 32;
+        (u32::MAX as u64, h, h - 1)
     }
 }
 
@@ -698,7 +1269,9 @@ fn wall_v_dda_params(
     let v0 = v_base + z0 * inv_focal;
     if pow2 {
         let v_fixed = floor_to_i64(v0 * TWO_POW_32) as u64;
-        let v_step = floor_to_i64(inv_focal * TWO_POW_32 + 0.5) as u64;
+        // Exact fused step: `2^32` only shifts the exponent, so the product is
+        // exact and FMA == separate multiply + add bit-for-bit.
+        let v_step = floor_to_i64(inv_focal.mul_add(TWO_POW_32, 0.5)) as u64;
         (v_fixed, v_step)
     } else {
         let h_f = height as f64;
@@ -729,7 +1302,7 @@ fn wall_v_dda_params(
         } else {
             rem_euclid_slow(inv_focal, h_f)
         };
-        let mut v_step = floor_to_i64(step_mod * TWO_POW_32 + 0.5).max(0) as u64;
+        let mut v_step = floor_to_i64(step_mod.mul_add(TWO_POW_32, 0.5)).max(0) as u64;
         if v_step >= h_fixed {
             v_step -= h_fixed;
         }
@@ -737,17 +1310,31 @@ fn wall_v_dda_params(
     }
 }
 
+/// Deferred wall tier group stored as SoA columns so the horizontal
+/// interior-block kernel can load four columns' DDA coordinates at once.
+/// `v_fixed`/`v_step` are precomputed 32.32 fixed-point DDA coordinates.
 struct WallGroup<'a> {
-    cols: [WallColDraw<'a>; WALL_GROUP_COLS],
+    v_fixed: [u64; WALL_GROUP_COLS],
+    v_step: [u64; WALL_GROUP_COLS],
+    col_ptr: [*const u8; WALL_GROUP_COLS],
+    rows: [&'a [u32; 256]; WALL_GROUP_COLS],
     index_rows: [&'a [u8; 256]; WALL_GROUP_COLS],
     brights: [Option<BrightLookup<'a, 'a>>; WALL_GROUP_COLS],
+    y0: [i32; WALL_GROUP_COLS],
+    y1: [i32; WALL_GROUP_COLS],
+    height: [u32; WALL_GROUP_COLS],
+    height_mask: [u64; WALL_GROUP_COLS],
+    h_fixed: [u64; WALL_GROUP_COLS],
+    h_minus1: [u64; WALL_GROUP_COLS],
+    pow2: [bool; WALL_GROUP_COLS],
+    dst_col: [u8; WALL_GROUP_COLS],
     len: usize,
     start_x: usize,
     next_x: usize,
     min_y: i32,
     max_y: i32,
     /// Uniform interior bounds `[inner_min_y, inner_max_y)` covered by every
-    /// column in `cols[..len]` (`inner_min_y = max(c.y0)`, `inner_max_y = min(c.y1)`).
+    /// column in `0..len`.
     inner_min_y: i32,
     inner_max_y: i32,
     any_bright: bool,
@@ -757,9 +1344,20 @@ struct WallGroup<'a> {
 impl<'a> WallGroup<'a> {
     fn new() -> Self {
         Self {
-            cols: [WallColDraw::empty(); WALL_GROUP_COLS],
+            v_fixed: [0; WALL_GROUP_COLS],
+            v_step: [0; WALL_GROUP_COLS],
+            col_ptr: [ZERO_WALL_COL.as_ptr(); WALL_GROUP_COLS],
+            rows: [&ZERO_U32_ROW; WALL_GROUP_COLS],
             index_rows: [&ZERO_INDEX_ROW; WALL_GROUP_COLS],
             brights: [None; WALL_GROUP_COLS],
+            y0: [0; WALL_GROUP_COLS],
+            y1: [0; WALL_GROUP_COLS],
+            height: [1; WALL_GROUP_COLS],
+            height_mask: [0; WALL_GROUP_COLS],
+            h_fixed: [0; WALL_GROUP_COLS],
+            h_minus1: [i64::MAX as u64; WALL_GROUP_COLS],
+            pow2: [true; WALL_GROUP_COLS],
+            dst_col: [0; WALL_GROUP_COLS],
             len: 0,
             start_x: 0,
             next_x: 0,
@@ -816,6 +1414,289 @@ fn shade_col_texel<const BRIGHT: bool, const TRACK: bool>(
     (row[src], if TRACK { index_row[src] } else { 0 })
 }
 
+impl<'a> WallGroup<'a> {
+    /// Sample columns `k0..k1` of a full 4-row block for one column using the
+    /// scalar fixed-point DDA. Writes to `p[k]`/`q[k]` at this column's
+    /// `dst_col`.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_col_rows<const BRIGHT: bool, const TRACK: bool, const ALL_POW2: bool>(
+        &mut self,
+        i: usize,
+        k0: usize,
+        k1: usize,
+        p: &[*mut u32; 4],
+        q: &[*mut u8; 4],
+    ) {
+        if k0 >= k1 {
+            return;
+        }
+        let dst = self.dst_col[i] as usize;
+        let col_ptr = self.col_ptr[i];
+        let height = self.height[i] as usize;
+        let row = self.rows[i];
+        let index_row = if TRACK {
+            self.index_rows[i]
+        } else {
+            &ZERO_INDEX_ROW
+        };
+        let bright = if BRIGHT { self.brights[i] } else { None };
+        let mut vf = self.v_fixed[i];
+        let step = self.v_step[i];
+        if ALL_POW2 || self.pow2[i] {
+            let mask = height - 1;
+            for k in k0..k1 {
+                let (px, ix) = shade_col_texel::<BRIGHT, TRACK>(
+                    col_ptr,
+                    ((vf >> 32) as usize) & mask,
+                    row,
+                    index_row,
+                    bright,
+                );
+                vf = vf.wrapping_add(step);
+                // SAFETY: active row k and column dst are inside fb bounds.
+                unsafe {
+                    *p[k].add(dst) = px;
+                    if TRACK {
+                        *q[k].add(dst) = ix;
+                    }
+                }
+            }
+        } else {
+            let h_fixed = (height as u64) << 32;
+            for k in k0..k1 {
+                let (px, ix) = shade_col_texel::<BRIGHT, TRACK>(
+                    col_ptr,
+                    (vf >> 32) as usize,
+                    row,
+                    index_row,
+                    bright,
+                );
+                vf += step;
+                if vf >= h_fixed {
+                    vf -= h_fixed;
+                }
+                // SAFETY: active row k and column dst are inside fb bounds.
+                unsafe {
+                    *p[k].add(dst) = px;
+                    if TRACK {
+                        *q[k].add(dst) = ix;
+                    }
+                }
+            }
+        }
+        self.v_fixed[i] = vf;
+    }
+
+    /// AVX2 horizontal interior-block kernel: processes 4 adjacent columns per
+    /// `u64x4` DDA vector across the four rows, issuing 16-byte pixel stores
+    /// (and packed 4-byte index stores when tracking).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,sse4.1")]
+    unsafe fn draw_interior_chunks_avx2<const BRIGHT: bool, const TRACK: bool>(
+        &mut self,
+        chunks: usize,
+        p: [*mut u32; 4],
+        q: [*mut u8; 4],
+    ) {
+        use std::arch::x86_64::*;
+        let mut i = 0usize;
+        while i < chunks {
+            // SAFETY: chunks <= n <= WALL_GROUP_COLS and i + 4 <= chunks.
+            let mut v = _mm256_loadu_si256(self.v_fixed.as_ptr().add(i) as *const __m256i);
+            let step =
+                _mm256_loadu_si256(self.v_step.as_ptr().add(i) as *const __m256i);
+            let mask =
+                _mm256_loadu_si256(self.height_mask.as_ptr().add(i) as *const __m256i);
+            let hf =
+                _mm256_loadu_si256(self.h_fixed.as_ptr().add(i) as *const __m256i);
+            let hm =
+                _mm256_loadu_si256(self.h_minus1.as_ptr().add(i) as *const __m256i);
+            let mut col_ptrs = [ZERO_WALL_COL.as_ptr(); 4];
+            let mut row_refs = [&ZERO_U32_ROW; 4];
+            let mut idx_row_refs = [&ZERO_INDEX_ROW; 4];
+            let mut bright_refs = [None; 4];
+            for j in 0..4usize {
+                let col = i + j;
+                col_ptrs[j] = self.col_ptr[col];
+                row_refs[j] = self.rows[col];
+                idx_row_refs[j] = if TRACK {
+                    self.index_rows[col]
+                } else {
+                    &ZERO_INDEX_ROW
+                };
+                bright_refs[j] = if BRIGHT { self.brights[col] } else { None };
+            }
+            for k in 0..4usize {
+                let idx64 = _mm256_and_si256(_mm256_srli_epi64::<32>(v), mask);
+                let lo = _mm256_castsi256_si128(idx64);
+                let hi = _mm256_extracti128_si256::<1>(idx64);
+                let a = _mm_shuffle_epi32::<0x88>(lo);
+                let b = _mm_shuffle_epi32::<0x88>(hi);
+                let four = _mm_unpacklo_epi64(a, b);
+                let idx = [
+                    _mm_cvtsi128_si32(four) as u32,
+                    _mm_extract_epi32::<1>(four) as u32,
+                    _mm_extract_epi32::<2>(four) as u32,
+                    _mm_extract_epi32::<3>(four) as u32,
+                ];
+                let mut pxs = [0u32; 4];
+                let mut ixs = [0u8; 4];
+                for j in 0..4usize {
+                    let (px, ix) = shade_col_texel::<BRIGHT, TRACK>(
+                        col_ptrs[j],
+                        idx[j] as usize,
+                        row_refs[j],
+                        idx_row_refs[j],
+                        bright_refs[j],
+                    );
+                    pxs[j] = px;
+                    if TRACK {
+                        ixs[j] = ix;
+                    }
+                }
+                let pix = _mm_set_epi32(
+                    pxs[3] as i32,
+                    pxs[2] as i32,
+                    pxs[1] as i32,
+                    pxs[0] as i32,
+                );
+                // SAFETY: interior block + contiguous columns are in fb bounds.
+                _mm_storeu_si128(p[k].add(i) as *mut __m128i, pix);
+                if TRACK {
+                    // SAFETY: tracking index buffer has the same bounds as pixels.
+                    std::ptr::write_unaligned(
+                        q[k].add(i) as *mut u32,
+                        u32::from_le_bytes(ixs),
+                    );
+                }
+                v = _mm256_add_epi64(v, step);
+                let gt = _mm256_cmpgt_epi64(v, hm);
+                let sub = _mm256_and_si256(gt, hf);
+                v = _mm256_sub_epi64(v, sub);
+            }
+            // SAFETY: i + 4 <= chunks <= n.
+            _mm256_storeu_si256(
+                self.v_fixed.as_mut_ptr().add(i) as *mut __m256i,
+                v,
+            );
+            i += 4;
+        }
+    }
+
+    /// SSE2 horizontal interior-block kernel: two `u64x2` DDA vectors cover 4
+    /// columns, with high-dword compare replication for the non-pow2 wrap test.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "sse2")]
+    unsafe fn draw_interior_chunks_sse2<const BRIGHT: bool, const TRACK: bool>(
+        &mut self,
+        chunks: usize,
+        p: [*mut u32; 4],
+        q: [*mut u8; 4],
+    ) {
+        use std::arch::x86_64::*;
+        let mut i = 0usize;
+        while i < chunks {
+            let mut v0 =
+                _mm_loadu_si128(self.v_fixed.as_ptr().add(i) as *const __m128i);
+            let mut v1 =
+                _mm_loadu_si128(self.v_fixed.as_ptr().add(i + 2) as *const __m128i);
+            let step0 =
+                _mm_loadu_si128(self.v_step.as_ptr().add(i) as *const __m128i);
+            let step1 =
+                _mm_loadu_si128(self.v_step.as_ptr().add(i + 2) as *const __m128i);
+            let mask0 =
+                _mm_loadu_si128(self.height_mask.as_ptr().add(i) as *const __m128i);
+            let mask1 =
+                _mm_loadu_si128(self.height_mask.as_ptr().add(i + 2) as *const __m128i);
+            let hf0 = _mm_loadu_si128(self.h_fixed.as_ptr().add(i) as *const __m128i);
+            let hf1 =
+                _mm_loadu_si128(self.h_fixed.as_ptr().add(i + 2) as *const __m128i);
+            let hm0 =
+                _mm_loadu_si128(self.h_minus1.as_ptr().add(i) as *const __m128i);
+            let hm1 =
+                _mm_loadu_si128(self.h_minus1.as_ptr().add(i + 2) as *const __m128i);
+            let mut col_ptrs = [ZERO_WALL_COL.as_ptr(); 4];
+            let mut row_refs = [&ZERO_U32_ROW; 4];
+            let mut idx_row_refs = [&ZERO_INDEX_ROW; 4];
+            let mut bright_refs = [None; 4];
+            for j in 0..4usize {
+                let col = i + j;
+                col_ptrs[j] = self.col_ptr[col];
+                row_refs[j] = self.rows[col];
+                idx_row_refs[j] = if TRACK {
+                    self.index_rows[col]
+                } else {
+                    &ZERO_INDEX_ROW
+                };
+                bright_refs[j] = if BRIGHT { self.brights[col] } else { None };
+            }
+            for k in 0..4usize {
+                let idx64_0 =
+                    _mm_and_si128(_mm_srli_epi64::<32>(v0), mask0);
+                let idx64_1 =
+                    _mm_and_si128(_mm_srli_epi64::<32>(v1), mask1);
+                let a0 = _mm_shuffle_epi32::<0x88>(idx64_0);
+                let a1 = _mm_shuffle_epi32::<0x88>(idx64_1);
+                let mut idx = [0u32; 4];
+                _mm_storel_epi64(idx.as_mut_ptr() as *mut __m128i, a0);
+                _mm_storel_epi64(idx.as_mut_ptr().add(2) as *mut __m128i, a1);
+                let mut pxs = [0u32; 4];
+                let mut ixs = [0u8; 4];
+                for j in 0..4usize {
+                    let (px, ix) = shade_col_texel::<BRIGHT, TRACK>(
+                        col_ptrs[j],
+                        idx[j] as usize,
+                        row_refs[j],
+                        idx_row_refs[j],
+                        bright_refs[j],
+                    );
+                    pxs[j] = px;
+                    if TRACK {
+                        ixs[j] = ix;
+                    }
+                }
+                let pix = _mm_set_epi32(
+                    pxs[3] as i32,
+                    pxs[2] as i32,
+                    pxs[1] as i32,
+                    pxs[0] as i32,
+                );
+                // SAFETY: interior block + contiguous columns are in fb bounds.
+                _mm_storeu_si128(p[k].add(i) as *mut __m128i, pix);
+                if TRACK {
+                    // SAFETY: tracking index buffer has the same bounds as pixels.
+                    std::ptr::write_unaligned(
+                        q[k].add(i) as *mut u32,
+                        u32::from_le_bytes(ixs),
+                    );
+                }
+                macro_rules! step_pair {
+                    ($v:expr, $step:expr, $hf:expr, $hm:expr) => {{
+                        let nv = _mm_add_epi64($v, $step);
+                        let ah = _mm_shuffle_epi32::<0xF5>(nv);
+                        let bh = _mm_shuffle_epi32::<0xF5>($hm);
+                        let gt = _mm_cmpgt_epi32(ah, bh);
+                        let sub = _mm_and_si128(gt, $hf);
+                        _mm_sub_epi64(nv, sub)
+                    }};
+                }
+                v0 = step_pair!(v0, step0, hf0, hm0);
+                v1 = step_pair!(v1, step1, hf1, hm1);
+            }
+            _mm_storeu_si128(
+                self.v_fixed.as_mut_ptr().add(i) as *mut __m128i,
+                v0,
+            );
+            _mm_storeu_si128(
+                self.v_fixed.as_mut_ptr().add(i + 2) as *mut __m128i,
+                v1,
+            );
+            i += 4;
+        }
+    }
+}
+
 /// Write all buffered wall columns in row-major blocks of four rows using
 /// 32.32 fixed-point DDA. Within a block, the four destination cache lines
 /// stay resident in L1 while each column's metadata is loaded once and its
@@ -823,9 +1704,7 @@ fn shade_col_texel<const BRIGHT: bool, const TRACK: bool>(
 /// integer divisions.
 #[allow(clippy::too_many_arguments)]
 fn draw_wall_group_entries<const BRIGHT: bool, const TRACK: bool, const ALL_POW2: bool>(
-    cols: &mut [WallColDraw<'_>],
-    index_rows: &[&[u8; 256]],
-    brights: &[Option<BrightLookup<'_, '_>>],
+    group: &mut WallGroup<'_>,
     n: usize,
     min_y: i32,
     max_y: i32,
@@ -847,20 +1726,24 @@ fn draw_wall_group_entries<const BRIGHT: bool, const TRACK: bool, const ALL_POW2
 
     // Single-column fast path: distant 1-px fragmented segs flush frequently
     // with `n == 1`; step directly with `dst += stride` (4x unrolled) without
-    // reloading `WallColDraw` or testing `y0/y1/k0/k1` per 4-row block.
+    // reloading column metadata or testing `y0/y1/k0/k1` per 4-row block.
     if n == 1 {
-        let c = &mut cols[0];
-        let y0 = c.y0;
-        let y1 = c.y1;
+        let y0 = group.y0[0];
+        let y1 = group.y1[0];
         if y0 >= y1 {
             return;
         }
-        let col_ptr = c.col_ptr;
-        let height = c.height as usize;
-        let row = c.row;
-        let index_row = if TRACK { index_rows[0] } else { &ZERO_INDEX_ROW };
-        let bright = if BRIGHT { brights[0] } else { None };
-        let first_off = (view_y + y0 as usize) * stride + start_dst_x + c.dst_col as usize;
+        let col_ptr = group.col_ptr[0];
+        let height = group.height[0] as usize;
+        let row = group.rows[0];
+        let index_row = if TRACK {
+            group.index_rows[0]
+        } else {
+            &ZERO_INDEX_ROW
+        };
+        let bright = if BRIGHT { group.brights[0] } else { None };
+        let first_off =
+            (view_y + y0 as usize) * stride + start_dst_x + group.dst_col[0] as usize;
         // SAFETY: `y0..y1` and `start_dst_x + dst_col` are pre-clipped inside fb bounds.
         let mut p = unsafe { pixels.add(first_off) };
         let mut q = if TRACK {
@@ -869,9 +1752,9 @@ fn draw_wall_group_entries<const BRIGHT: bool, const TRACK: bool, const ALL_POW2
             indices
         };
         let mut rem = (y1 - y0) as usize;
-        let mut vf = c.v_fixed;
-        let step = c.v_step;
-        if ALL_POW2 || c.pow2 {
+        let mut vf = group.v_fixed[0];
+        let step = group.v_step[0];
+        if ALL_POW2 || group.pow2[0] {
             let mask = height - 1;
             while rem >= 4 {
                 let (px0, ix0) = shade_col_texel::<BRIGHT, TRACK>(
@@ -1031,7 +1914,7 @@ fn draw_wall_group_entries<const BRIGHT: bool, const TRACK: bool, const ALL_POW2
                 rem -= 1;
             }
         }
-        c.v_fixed = vf;
+        group.v_fixed[0] = vf;
         return;
     }
 
@@ -1058,320 +1941,76 @@ fn draw_wall_group_entries<const BRIGHT: bool, const TRACK: bool, const ALL_POW2
         } else {
             (indices, indices, indices, indices)
         };
+        let p_arr = [p0, p1, p2, p3];
+        let q_arr = [q0, q1, q2, q3];
         let block_end = block_y + 4;
         if block_y >= inner_min_y && block_end <= inner_max_y {
-            // Uniform interior block: every column `0..n` spans all 4 rows
-            // (`c.y0 <= block_y && c.y1 >= block_end`), eliminating all
-            // per-column vertical bounds and `k0`/`k1` checks.
-            for i in 0..n {
-                let c = &mut cols[i];
-                let dst_col = c.dst_col as usize;
-                let col_ptr = c.col_ptr;
-                let height = c.height as usize;
-                let row = c.row;
-                let index_row = if TRACK { index_rows[i] } else { &ZERO_INDEX_ROW };
-                let bright = if BRIGHT { brights[i] } else { None };
-                let mut vf = c.v_fixed;
-                let step = c.v_step;
-                if ALL_POW2 || c.pow2 {
-                    let mask = height - 1;
-                    let (px0, ix0) = shade_col_texel::<BRIGHT, TRACK>(
-                        col_ptr,
-                        ((vf >> 32) as usize) & mask,
-                        row,
-                        index_row,
-                        bright,
-                    );
-                    vf = vf.wrapping_add(step);
-                    let (px1, ix1) = shade_col_texel::<BRIGHT, TRACK>(
-                        col_ptr,
-                        ((vf >> 32) as usize) & mask,
-                        row,
-                        index_row,
-                        bright,
-                    );
-                    vf = vf.wrapping_add(step);
-                    let (px2, ix2) = shade_col_texel::<BRIGHT, TRACK>(
-                        col_ptr,
-                        ((vf >> 32) as usize) & mask,
-                        row,
-                        index_row,
-                        bright,
-                    );
-                    vf = vf.wrapping_add(step);
-                    let (px3, ix3) = shade_col_texel::<BRIGHT, TRACK>(
-                        col_ptr,
-                        ((vf >> 32) as usize) & mask,
-                        row,
-                        index_row,
-                        bright,
-                    );
-                    vf = vf.wrapping_add(step);
-                    // SAFETY: uniform interior block is guaranteed inside every column's `y0..y1`.
-                    unsafe {
-                        *p0.add(dst_col) = px0;
-                        *p1.add(dst_col) = px1;
-                        *p2.add(dst_col) = px2;
-                        *p3.add(dst_col) = px3;
-                        if TRACK {
-                            *q0.add(dst_col) = ix0;
-                            *q1.add(dst_col) = ix1;
-                            *q2.add(dst_col) = ix2;
-                            *q3.add(dst_col) = ix3;
+            // Uniform interior block: every column `0..n` spans all 4 rows.
+            let chunks = n & !3;
+            let linear_dst = chunks > 0
+                && (0..chunks).all(|i| group.dst_col[i] as usize == i);
+            let mut vec_done = 0usize;
+            if linear_dst {
+                let simd_level = simd::dispatch().level;
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if simd_level >= simd::SimdLevel::Avx2 {
+                        // SAFETY: columns 0..chunks are in-row and each
+                        // `v_fixed[i]` stays inside its texture domain.
+                        unsafe {
+                            group.draw_interior_chunks_avx2::<BRIGHT, TRACK>(
+                                chunks, p_arr, q_arr,
+                            );
                         }
-                    }
-                } else {
-                    let h_fixed = (height as u64) << 32;
-                    let (px0, ix0) = shade_col_texel::<BRIGHT, TRACK>(
-                        col_ptr,
-                        (vf >> 32) as usize,
-                        row,
-                        index_row,
-                        bright,
-                    );
-                    vf += step;
-                    if vf >= h_fixed {
-                        vf -= h_fixed;
-                    }
-                    let (px1, ix1) = shade_col_texel::<BRIGHT, TRACK>(
-                        col_ptr,
-                        (vf >> 32) as usize,
-                        row,
-                        index_row,
-                        bright,
-                    );
-                    vf += step;
-                    if vf >= h_fixed {
-                        vf -= h_fixed;
-                    }
-                    let (px2, ix2) = shade_col_texel::<BRIGHT, TRACK>(
-                        col_ptr,
-                        (vf >> 32) as usize,
-                        row,
-                        index_row,
-                        bright,
-                    );
-                    vf += step;
-                    if vf >= h_fixed {
-                        vf -= h_fixed;
-                    }
-                    let (px3, ix3) = shade_col_texel::<BRIGHT, TRACK>(
-                        col_ptr,
-                        (vf >> 32) as usize,
-                        row,
-                        index_row,
-                        bright,
-                    );
-                    vf += step;
-                    if vf >= h_fixed {
-                        vf -= h_fixed;
-                    }
-                    // SAFETY: uniform interior block is guaranteed inside every column's `y0..y1`.
-                    unsafe {
-                        *p0.add(dst_col) = px0;
-                        *p1.add(dst_col) = px1;
-                        *p2.add(dst_col) = px2;
-                        *p3.add(dst_col) = px3;
-                        if TRACK {
-                            *q0.add(dst_col) = ix0;
-                            *q1.add(dst_col) = ix1;
-                            *q2.add(dst_col) = ix2;
-                            *q3.add(dst_col) = ix3;
+                        vec_done = chunks;
+                    } else if simd_level >= simd::SimdLevel::Sse2 {
+                        unsafe {
+                            group.draw_interior_chunks_sse2::<BRIGHT, TRACK>(
+                                chunks, p_arr, q_arr,
+                            );
                         }
+                        vec_done = chunks;
                     }
                 }
-                c.v_fixed = vf;
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    let _ = simd_level;
+                }
+            }
+            for i in vec_done..n {
+                // SAFETY: uniform interior block covers all 4 rows of column i.
+                unsafe {
+                    group.draw_col_rows::<BRIGHT, TRACK, ALL_POW2>(
+                        i, 0, 4, &p_arr, &q_arr,
+                    );
+                }
             }
             block_y += 4;
             base0 += stride4;
             continue;
         }
         for i in 0..n {
-            let c = &mut cols[i];
-            if c.y1 <= block_y || c.y0 >= block_end {
+            let y0 = group.y0[i];
+            let y1 = group.y1[i];
+            if y1 <= block_y || y0 >= block_end {
                 continue;
             }
-            let dst_col = c.dst_col as usize;
-            let col_ptr = c.col_ptr;
-            let height = c.height as usize;
-            let row = c.row;
-            let index_row = if TRACK { index_rows[i] } else { &ZERO_INDEX_ROW };
-            let bright = if BRIGHT { brights[i] } else { None };
-            let k0 = if c.y0 > block_y {
-                (c.y0 - block_y) as usize
+            let k0 = if y0 > block_y {
+                (y0 - block_y) as usize
             } else {
                 0
             };
-            let k1 = if c.y1 < block_end {
-                (c.y1 - block_y) as usize
+            let k1 = if y1 < block_end {
+                (y1 - block_y) as usize
             } else {
                 4
             };
-            let mut vf = c.v_fixed;
-            let step = c.v_step;
-            if ALL_POW2 || c.pow2 {
-                let mask = height - 1;
-                if k0 == 0 && k1 == 4 {
-                    let (px0, ix0) = shade_col_texel::<BRIGHT, TRACK>(
-                        col_ptr,
-                        ((vf >> 32) as usize) & mask,
-                        row,
-                        index_row,
-                        bright,
-                    );
-                    vf = vf.wrapping_add(step);
-                    let (px1, ix1) = shade_col_texel::<BRIGHT, TRACK>(
-                        col_ptr,
-                        ((vf >> 32) as usize) & mask,
-                        row,
-                        index_row,
-                        bright,
-                    );
-                    vf = vf.wrapping_add(step);
-                    let (px2, ix2) = shade_col_texel::<BRIGHT, TRACK>(
-                        col_ptr,
-                        ((vf >> 32) as usize) & mask,
-                        row,
-                        index_row,
-                        bright,
-                    );
-                    vf = vf.wrapping_add(step);
-                    let (px3, ix3) = shade_col_texel::<BRIGHT, TRACK>(
-                        col_ptr,
-                        ((vf >> 32) as usize) & mask,
-                        row,
-                        index_row,
-                        bright,
-                    );
-                    vf = vf.wrapping_add(step);
-                    // SAFETY: active column and full block are inside fb bounds.
-                    unsafe {
-                        *p0.add(dst_col) = px0;
-                        *p1.add(dst_col) = px1;
-                        *p2.add(dst_col) = px2;
-                        *p3.add(dst_col) = px3;
-                        if TRACK {
-                            *q0.add(dst_col) = ix0;
-                            *q1.add(dst_col) = ix1;
-                            *q2.add(dst_col) = ix2;
-                            *q3.add(dst_col) = ix3;
-                        }
-                    }
-                } else {
-                    for k in k0..k1 {
-                        let (pk, qk) = match k {
-                            0 => (p0, q0),
-                            1 => (p1, q1),
-                            2 => (p2, q2),
-                            _ => (p3, q3),
-                        };
-                        let (px, ix) = shade_col_texel::<BRIGHT, TRACK>(
-                            col_ptr,
-                            ((vf >> 32) as usize) & mask,
-                            row,
-                            index_row,
-                            bright,
-                        );
-                        vf = vf.wrapping_add(step);
-                        // SAFETY: active row and column are inside fb bounds.
-                        unsafe {
-                            *pk.add(dst_col) = px;
-                            if TRACK {
-                                *qk.add(dst_col) = ix;
-                            }
-                        }
-                    }
-                }
-            } else {
-                let h_fixed = (height as u64) << 32;
-                if k0 == 0 && k1 == 4 {
-                    let (px0, ix0) = shade_col_texel::<BRIGHT, TRACK>(
-                        col_ptr,
-                        (vf >> 32) as usize,
-                        row,
-                        index_row,
-                        bright,
-                    );
-                    vf += step;
-                    if vf >= h_fixed {
-                        vf -= h_fixed;
-                    }
-                    let (px1, ix1) = shade_col_texel::<BRIGHT, TRACK>(
-                        col_ptr,
-                        (vf >> 32) as usize,
-                        row,
-                        index_row,
-                        bright,
-                    );
-                    vf += step;
-                    if vf >= h_fixed {
-                        vf -= h_fixed;
-                    }
-                    let (px2, ix2) = shade_col_texel::<BRIGHT, TRACK>(
-                        col_ptr,
-                        (vf >> 32) as usize,
-                        row,
-                        index_row,
-                        bright,
-                    );
-                    vf += step;
-                    if vf >= h_fixed {
-                        vf -= h_fixed;
-                    }
-                    let (px3, ix3) = shade_col_texel::<BRIGHT, TRACK>(
-                        col_ptr,
-                        (vf >> 32) as usize,
-                        row,
-                        index_row,
-                        bright,
-                    );
-                    vf += step;
-                    if vf >= h_fixed {
-                        vf -= h_fixed;
-                    }
-                    // SAFETY: active column and full block are inside fb bounds.
-                    unsafe {
-                        *p0.add(dst_col) = px0;
-                        *p1.add(dst_col) = px1;
-                        *p2.add(dst_col) = px2;
-                        *p3.add(dst_col) = px3;
-                        if TRACK {
-                            *q0.add(dst_col) = ix0;
-                            *q1.add(dst_col) = ix1;
-                            *q2.add(dst_col) = ix2;
-                            *q3.add(dst_col) = ix3;
-                        }
-                    }
-                } else {
-                    for k in k0..k1 {
-                        let (pk, qk) = match k {
-                            0 => (p0, q0),
-                            1 => (p1, q1),
-                            2 => (p2, q2),
-                            _ => (p3, q3),
-                        };
-                        let (px, ix) = shade_col_texel::<BRIGHT, TRACK>(
-                            col_ptr,
-                            (vf >> 32) as usize,
-                            row,
-                            index_row,
-                            bright,
-                        );
-                        vf += step;
-                        if vf >= h_fixed {
-                            vf -= h_fixed;
-                        }
-                        // SAFETY: active row and column are inside fb bounds.
-                        unsafe {
-                            *pk.add(dst_col) = px;
-                            if TRACK {
-                                *qk.add(dst_col) = ix;
-                            }
-                        }
-                    }
-                }
+            // SAFETY: active column range and block rows are inside fb bounds.
+            unsafe {
+                group.draw_col_rows::<BRIGHT, TRACK, ALL_POW2>(
+                    i, k0, k1, &p_arr, &q_arr,
+                );
             }
-            c.v_fixed = vf;
         }
         block_y += 4;
         base0 += stride4;
@@ -1380,34 +2019,37 @@ fn draw_wall_group_entries<const BRIGHT: bool, const TRACK: bool, const ALL_POW2
     if block_y < max_y {
         let remaining = (max_y - block_y) as usize;
         for i in 0..n {
-            let c = &mut cols[i];
-            // A column clipped above `block_y` must not write into this block,
-            // and `c.y1 - block_y` would otherwise cast negative to usize.
-            if c.y1 <= block_y || c.y0 >= max_y {
+            let y0 = group.y0[i];
+            let y1 = group.y1[i];
+            if y1 <= block_y || y0 >= max_y {
                 continue;
             }
-            let k0 = if c.y0 > block_y {
-                (c.y0 - block_y) as usize
+            let k0 = if y0 > block_y {
+                (y0 - block_y) as usize
             } else {
                 0
             };
-            let k1 = if c.y1 < max_y {
-                (c.y1 - block_y) as usize
+            let k1 = if y1 < max_y {
+                (y1 - block_y) as usize
             } else {
                 remaining
             };
             if k0 >= k1 {
                 continue;
             }
-            let col_ptr = c.col_ptr;
-            let height = c.height as usize;
-            let row = c.row;
-            let index_row = if TRACK { index_rows[i] } else { &ZERO_INDEX_ROW };
-            let bright = if BRIGHT { brights[i] } else { None };
-            let dst_col = c.dst_col as usize;
-            let mut vf = c.v_fixed;
-            let step = c.v_step;
-            if ALL_POW2 || c.pow2 {
+            let dst_col = group.dst_col[i] as usize;
+            let col_ptr = group.col_ptr[i];
+            let height = group.height[i] as usize;
+            let row = group.rows[i];
+            let index_row = if TRACK {
+                group.index_rows[i]
+            } else {
+                &ZERO_INDEX_ROW
+            };
+            let bright = if BRIGHT { group.brights[i] } else { None };
+            let mut vf = group.v_fixed[i];
+            let step = group.v_step[i];
+            if ALL_POW2 || group.pow2[i] {
                 let mask = height - 1;
                 for k in k0..k1 {
                     let (px, ix) = shade_col_texel::<BRIGHT, TRACK>(
@@ -1419,8 +2061,7 @@ fn draw_wall_group_entries<const BRIGHT: bool, const TRACK: bool, const ALL_POW2
                     );
                     vf = vf.wrapping_add(step);
                     let off = base0 + k * stride + dst_col;
-                    // SAFETY: block_y + k < max_y is inside the clipped fb rows and
-                    // `start_dst_x + dst_col` is inside fb_width.
+                    // SAFETY: block_y + k < max_y is inside the clipped fb rows.
                     unsafe {
                         *pixels.add(off) = px;
                         if TRACK {
@@ -1443,8 +2084,7 @@ fn draw_wall_group_entries<const BRIGHT: bool, const TRACK: bool, const ALL_POW2
                         vf -= h_fixed;
                     }
                     let off = base0 + k * stride + dst_col;
-                    // SAFETY: block_y + k < max_y is inside the clipped fb rows and
-                    // `start_dst_x + dst_col` is inside fb_width.
+                    // SAFETY: block_y + k < max_y is inside the clipped fb rows.
                     unsafe {
                         *pixels.add(off) = px;
                         if TRACK {
@@ -1453,7 +2093,7 @@ fn draw_wall_group_entries<const BRIGHT: bool, const TRACK: bool, const ALL_POW2
                     }
                 }
             }
-            c.v_fixed = vf;
+            group.v_fixed[i] = vf;
         }
     }
 }
@@ -1474,9 +2114,6 @@ fn flush_wall_group_inner(
     let fb_width = fb.width;
     let pixels = fb.pixels.as_mut_ptr();
     let indices = fb.palette_indices.as_mut_ptr();
-    let cols = &mut group.cols[..n];
-    let index_rows = &group.index_rows[..n];
-    let brights = &group.brights[..n];
     let min_y = group.min_y;
     let max_y = group.max_y;
     let inner_min_y = group.inner_min_y;
@@ -1486,9 +2123,7 @@ fn flush_wall_group_inner(
     macro_rules! dispatch_group {
         ($bright:tt, $track:tt, $pow2:tt) => {{
             draw_wall_group_entries::<$bright, $track, $pow2>(
-                cols,
-                index_rows,
-                brights,
+                group,
                 n,
                 min_y,
                 max_y,
@@ -1747,12 +2382,44 @@ fn f64_mod64_slow(v: f64, scaled: f64) -> f64 {
 
 #[inline(always)]
 fn f64_to_u6_58(v: f64) -> u64 {
+    // SAFETY: pure scalar conversion at the active dispatch tier.
+    unsafe { (simd::dispatch().to_u6_58)(v) }
+}
+
+/// Scalar reference for `f64_to_u6_58`.
+pub(crate) unsafe fn f64_to_u6_58_scalar(v: f64) -> u64 {
     const TWO_POW_58: f64 = (1u64 << 58) as f64;
     let scaled = v * (1.0 / 64.0);
     let rem = if scaled.abs() < 4.5e15 {
         // SAFETY: `|scaled| < 4.5e15 < 2^53`, finite and strictly inside `i64`.
         let k = unsafe { scaled.to_int_unchecked::<i64>() } as f64;
         v - k * 64.0
+    } else {
+        f64_mod64_slow(v, scaled)
+    };
+    if rem >= 0.0 {
+        (rem * TWO_POW_58) as u64
+    } else {
+        (((-rem) * TWO_POW_58) as u64).wrapping_neg()
+    }
+}
+
+/// Exact-product FMA3 variant of `f64_to_u6_58`: `v - k * 64.0` uses
+/// `vfnmadd` because multiplication by `64.0 = 2^6` only shifts the exponent
+/// (`|k| < 2^52`), so the fused and separately rounded forms are bit-identical.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,fma")]
+pub(crate) unsafe fn f64_to_u6_58_fma(v: f64) -> u64 {
+    use std::arch::x86_64::*;
+    const TWO_POW_58: f64 = (1u64 << 58) as f64;
+    let scaled = v * (1.0 / 64.0);
+    let rem = if scaled.abs() < 4.5e15 {
+        // SAFETY: `|scaled| < 4.5e15 < 2^53`, finite and strictly inside `i64`.
+        let k = unsafe { scaled.to_int_unchecked::<i64>() } as f64;
+        let vv = _mm_set_sd(v);
+        let kk = _mm_set_sd(k);
+        let c64 = _mm_set_sd(64.0);
+        _mm_cvtsd_f64(_mm_fnmadd_sd(kk, c64, vv))
     } else {
         f64_mod64_slow(v, scaled)
     };
@@ -1780,12 +2447,66 @@ fn f64_to_u6_58_small(v: f64) -> u64 {
     }
 }
 
+/// Scalar per-pixel tail used after each SIMD flat-row chunk loop.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn render_flat_row_tail<const BRIGHT: bool, const TRACK: bool>(
+    flat: &[u8; 4096],
+    row_run: &[u32; 256],
+    index_run: &[u8; 256],
+    bright: &BrightLookup<'_, '_>,
+    mut u: u64,
+    mut v: u64,
+    du: u64,
+    dv: u64,
+    dst_ptr: *mut u32,
+    idx_ptr: *mut u8,
+    mut i: usize,
+    n: usize,
+) {
+    while i < n {
+        let s = *flat.get_unchecked((((v >> 58) as usize) << 6) | ((u >> 58) as usize)) as usize;
+        u = u.wrapping_add(du);
+        v = v.wrapping_add(dv);
+        let (px, out_idx) = shade_wall_pixel::<BRIGHT, TRACK>(s, row_run, index_run, bright);
+        *dst_ptr.add(i) = px;
+        if TRACK {
+            *idx_ptr.add(i) = out_idx;
+        }
+        i += 1;
+    }
+}
+
 /// Write one native-resolution flat span (detail shift 0) in row-major order
 /// using 6.58 unsigned fixed-point DDA (`u >> 58`, `v >> 58`), monomorphized
 /// on brightmap presence and palette-index tracking.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn render_flat_row<const BRIGHT: bool, const TRACK: bool>(
+    flat: &[u8; 4096],
+    row_run: &[u32; 256],
+    index_run: &[u8; 256],
+    bright: &BrightLookup<'_, '_>,
+    u: u64,
+    v: u64,
+    du: u64,
+    dv: u64,
+    dst: &mut [u32],
+    dst_idx: &mut [u8],
+) {
+    let idx = (BRIGHT as usize) * 2 + (TRACK as usize);
+    debug_assert!(!TRACK || dst_idx.len() >= dst.len());
+    // SAFETY: callers guarantee `dst_idx` length when `TRACK`; slices are valid.
+    unsafe {
+        (simd::dispatch().flat_row[idx])(
+            flat, row_run, index_run, bright, u, v, du, dv, dst, dst_idx,
+        )
+    };
+}
+
+/// Scalar reference flat-row kernel.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn render_flat_row_scalar<const BRIGHT: bool, const TRACK: bool>(
     flat: &[u8; 4096],
     row_run: &[u32; 256],
     index_run: &[u8; 256],
@@ -1800,7 +2521,6 @@ fn render_flat_row<const BRIGHT: bool, const TRACK: bool>(
     let n = dst.len();
     let dst_ptr = dst.as_mut_ptr();
     let idx_ptr = dst_idx.as_mut_ptr();
-    debug_assert!(!TRACK || dst_idx.len() >= n);
     let mut i = 0usize;
     let chunks_end = n & !3usize;
     while i < chunks_end {
@@ -1820,35 +2540,248 @@ fn render_flat_row<const BRIGHT: bool, const TRACK: bool>(
         let (p1, i1) = shade_wall_pixel::<BRIGHT, TRACK>(s1, row_run, index_run, bright);
         let (p2, i2) = shade_wall_pixel::<BRIGHT, TRACK>(s2, row_run, index_run, bright);
         let (p3, i3) = shade_wall_pixel::<BRIGHT, TRACK>(s3, row_run, index_run, bright);
-        // SAFETY: `i + 3 < chunks_end <= n == dst.len()` (and `<= dst_idx.len()` when `TRACK`).
-        unsafe {
-            *dst_ptr.add(i) = p0;
-            *dst_ptr.add(i + 1) = p1;
-            *dst_ptr.add(i + 2) = p2;
-            *dst_ptr.add(i + 3) = p3;
-            if TRACK {
-                *idx_ptr.add(i) = i0;
-                *idx_ptr.add(i + 1) = i1;
-                *idx_ptr.add(i + 2) = i2;
-                *idx_ptr.add(i + 3) = i3;
-            }
+        *dst_ptr.add(i) = p0;
+        *dst_ptr.add(i + 1) = p1;
+        *dst_ptr.add(i + 2) = p2;
+        *dst_ptr.add(i + 3) = p3;
+        if TRACK {
+            *idx_ptr.add(i) = i0;
+            *idx_ptr.add(i + 1) = i1;
+            *idx_ptr.add(i + 2) = i2;
+            *idx_ptr.add(i + 3) = i3;
         }
         i += 4;
     }
-    while i < n {
-        let s = flat[(((v >> 58) as usize) << 6) | ((u >> 58) as usize)] as usize;
-        u = u.wrapping_add(du);
-        v = v.wrapping_add(dv);
-        let (px, out_idx) = shade_wall_pixel::<BRIGHT, TRACK>(s, row_run, index_run, bright);
-        // SAFETY: `i < n == dst.len()` (and `< dst_idx.len()` when `TRACK`).
-        unsafe {
-            *dst_ptr.add(i) = px;
-            if TRACK {
-                *idx_ptr.add(i) = out_idx;
-            }
+    render_flat_row_tail::<BRIGHT, TRACK>(
+        flat, row_run, index_run, bright, u, v, du, dv, dst_ptr, idx_ptr, i, n,
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+pub(crate) unsafe fn render_flat_row_sse2<const BRIGHT: bool, const TRACK: bool>(
+    flat: &[u8; 4096],
+    row_run: &[u32; 256],
+    index_run: &[u8; 256],
+    bright: &BrightLookup<'_, '_>,
+    u: u64,
+    v: u64,
+    du: u64,
+    dv: u64,
+    dst: &mut [u32],
+    dst_idx: &mut [u8],
+) {
+    use std::arch::x86_64::*;
+    let n = dst.len();
+    let dst_ptr = dst.as_mut_ptr();
+    let idx_ptr = dst_idx.as_mut_ptr();
+    let chunks_end = n & !3usize;
+    let two_du = du.wrapping_mul(2);
+    let two_dv = dv.wrapping_mul(2);
+    let step_u = _mm_set1_epi64x(two_du as i64);
+    let step_v = _mm_set1_epi64x(two_dv as i64);
+    let mut u_vec = _mm_set_epi64x(u.wrapping_add(du) as i64, u as i64);
+    let mut v_vec = _mm_set_epi64x(v.wrapping_add(dv) as i64, v as i64);
+    let mut i = 0usize;
+    while i < chunks_end {
+        macro_rules! pair {
+            () => {{
+                let idx64 = _mm_or_si128(
+                    _mm_slli_epi64::<6>(_mm_srli_epi64::<58>(v_vec)),
+                    _mm_srli_epi64::<58>(u_vec),
+                );
+                let idx32 = _mm_shuffle_epi32(idx64, 0x88);
+                let mut lanes = [0u32; 4];
+                _mm_storeu_si128(lanes.as_mut_ptr() as *mut __m128i, idx32);
+                let s0 = *flat.get_unchecked(lanes[0] as usize) as usize;
+                let s1 = *flat.get_unchecked(lanes[1] as usize) as usize;
+                u_vec = _mm_add_epi64(u_vec, step_u);
+                v_vec = _mm_add_epi64(v_vec, step_v);
+                (
+                    shade_wall_pixel::<BRIGHT, TRACK>(s0, row_run, index_run, bright),
+                    shade_wall_pixel::<BRIGHT, TRACK>(s1, row_run, index_run, bright),
+                )
+            }};
         }
-        i += 1;
+        let ((p0, i0), (p1, i1)) = pair!();
+        let ((p2, i2), (p3, i3)) = pair!();
+        let pix = _mm_set_epi32(p3 as i32, p2 as i32, p1 as i32, p0 as i32);
+        _mm_storeu_si128(dst_ptr.add(i) as *mut __m128i, pix);
+        if TRACK {
+            let packed = u32::from_le_bytes([i0, i1, i2, i3]);
+            std::ptr::write_unaligned(idx_ptr.add(i) as *mut u32, packed);
+        }
+        i += 4;
     }
+    let tail_u = u.wrapping_add(du.wrapping_mul(i as u64));
+    let tail_v = v.wrapping_add(dv.wrapping_mul(i as u64));
+    render_flat_row_tail::<BRIGHT, TRACK>(
+        flat, row_run, index_run, bright, tail_u, tail_v, du, dv, dst_ptr, idx_ptr, i, n,
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+pub(crate) unsafe fn render_flat_row_sse41<const BRIGHT: bool, const TRACK: bool>(
+    flat: &[u8; 4096],
+    row_run: &[u32; 256],
+    index_run: &[u8; 256],
+    bright: &BrightLookup<'_, '_>,
+    u: u64,
+    v: u64,
+    du: u64,
+    dv: u64,
+    dst: &mut [u32],
+    dst_idx: &mut [u8],
+) {
+    use std::arch::x86_64::*;
+    let n = dst.len();
+    let dst_ptr = dst.as_mut_ptr();
+    let idx_ptr = dst_idx.as_mut_ptr();
+    let chunks_end = n & !3usize;
+    let two_du = du.wrapping_mul(2);
+    let two_dv = dv.wrapping_mul(2);
+    let step_u = _mm_set1_epi64x(two_du as i64);
+    let step_v = _mm_set1_epi64x(two_dv as i64);
+    let mut u_vec = _mm_set_epi64x(u.wrapping_add(du) as i64, u as i64);
+    let mut v_vec = _mm_set_epi64x(v.wrapping_add(dv) as i64, v as i64);
+    let mut i = 0usize;
+    while i < chunks_end {
+        macro_rules! pair {
+            () => {{
+                let idx64 = _mm_or_si128(
+                    _mm_slli_epi64::<6>(_mm_srli_epi64::<58>(v_vec)),
+                    _mm_srli_epi64::<58>(u_vec),
+                );
+                let idx32 = _mm_shuffle_epi32(idx64, 0x88);
+                let s0 = *flat.get_unchecked(_mm_cvtsi128_si32(idx32) as usize) as usize;
+                let s1 = *flat.get_unchecked(_mm_extract_epi32::<1>(idx32) as usize) as usize;
+                u_vec = _mm_add_epi64(u_vec, step_u);
+                v_vec = _mm_add_epi64(v_vec, step_v);
+                (
+                    shade_wall_pixel::<BRIGHT, TRACK>(s0, row_run, index_run, bright),
+                    shade_wall_pixel::<BRIGHT, TRACK>(s1, row_run, index_run, bright),
+                )
+            }};
+        }
+        let ((p0, i0), (p1, i1)) = pair!();
+        let ((p2, i2), (p3, i3)) = pair!();
+        let mut pix = _mm_cvtsi32_si128(p0 as i32);
+        pix = _mm_insert_epi32::<1>(pix, p1 as i32);
+        pix = _mm_insert_epi32::<2>(pix, p2 as i32);
+        pix = _mm_insert_epi32::<3>(pix, p3 as i32);
+        _mm_storeu_si128(dst_ptr.add(i) as *mut __m128i, pix);
+        if TRACK {
+            let packed = u32::from_le_bytes([i0, i1, i2, i3]);
+            std::ptr::write_unaligned(idx_ptr.add(i) as *mut u32, packed);
+        }
+        i += 4;
+    }
+    let tail_u = u.wrapping_add(du.wrapping_mul(i as u64));
+    let tail_v = v.wrapping_add(dv.wrapping_mul(i as u64));
+    render_flat_row_tail::<BRIGHT, TRACK>(
+        flat, row_run, index_run, bright, tail_u, tail_v, du, dv, dst_ptr, idx_ptr, i, n,
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,sse4.1")]
+pub(crate) unsafe fn render_flat_row_avx2<const BRIGHT: bool, const TRACK: bool>(
+    flat: &[u8; 4096],
+    row_run: &[u32; 256],
+    index_run: &[u8; 256],
+    bright: &BrightLookup<'_, '_>,
+    u: u64,
+    v: u64,
+    du: u64,
+    dv: u64,
+    dst: &mut [u32],
+    dst_idx: &mut [u8],
+) {
+    use std::arch::x86_64::*;
+    let n = dst.len();
+    let dst_ptr = dst.as_mut_ptr();
+    let idx_ptr = dst_idx.as_mut_ptr();
+    let chunks_end = n & !7usize;
+    let step4_u = _mm256_set1_epi64x(du.wrapping_mul(4) as i64);
+    let step4_v = _mm256_set1_epi64x(dv.wrapping_mul(4) as i64);
+    let mut u_vec = _mm256_set_epi64x(
+        u.wrapping_add(du.wrapping_mul(3)) as i64,
+        u.wrapping_add(du.wrapping_mul(2)) as i64,
+        u.wrapping_add(du) as i64,
+        u as i64,
+    );
+    let mut v_vec = _mm256_set_epi64x(
+        v.wrapping_add(dv.wrapping_mul(3)) as i64,
+        v.wrapping_add(dv.wrapping_mul(2)) as i64,
+        v.wrapping_add(dv) as i64,
+        v as i64,
+    );
+    macro_rules! pack4 {
+        ($uv:expr, $vv:expr) => {{
+            let idx64 = _mm256_or_si256(
+                _mm256_slli_epi64::<6>(_mm256_srli_epi64::<58>($vv)),
+                _mm256_srli_epi64::<58>($uv),
+            );
+            let lo = _mm256_castsi256_si128(idx64);
+            let hi = _mm256_extracti128_si256::<1>(idx64);
+            let a = _mm_shuffle_epi32(lo, 0x88);
+            let b = _mm_shuffle_epi32(hi, 0x88);
+            _mm_unpacklo_epi64(a, b)
+        }};
+    }
+    macro_rules! shade4 {
+        ($four:expr) => {{
+            let s0 = *flat.get_unchecked(_mm_cvtsi128_si32($four) as usize) as usize;
+            let s1 = *flat.get_unchecked(_mm_extract_epi32::<1>($four) as usize) as usize;
+            let s2 = *flat.get_unchecked(_mm_extract_epi32::<2>($four) as usize) as usize;
+            let s3 = *flat.get_unchecked(_mm_extract_epi32::<3>($four) as usize) as usize;
+            let (p0, o0) = shade_wall_pixel::<BRIGHT, TRACK>(s0, row_run, index_run, bright);
+            let (p1, o1) = shade_wall_pixel::<BRIGHT, TRACK>(s1, row_run, index_run, bright);
+            let (p2, o2) = shade_wall_pixel::<BRIGHT, TRACK>(s2, row_run, index_run, bright);
+            let (p3, o3) = shade_wall_pixel::<BRIGHT, TRACK>(s3, row_run, index_run, bright);
+            (p0, o0, p1, o1, p2, o2, p3, o3)
+        }};
+    }
+    let mut i = 0usize;
+    while i < chunks_end {
+        let u1 = _mm256_add_epi64(u_vec, step4_u);
+        let v1 = _mm256_add_epi64(v_vec, step4_v);
+        let four0 = pack4!(u_vec, v_vec);
+        let four1 = pack4!(u1, v1);
+        u_vec = _mm256_add_epi64(u1, step4_u);
+        v_vec = _mm256_add_epi64(v1, step4_v);
+        let (p0, o0, p1, o1, p2, o2, p3, o3) = shade4!(four0);
+        let (p4, o4, p5, o5, p6, o6, p7, o7) = shade4!(four1);
+        let pix0 = _mm_set_epi32(p3 as i32, p2 as i32, p1 as i32, p0 as i32);
+        let pix1 = _mm_set_epi32(p7 as i32, p6 as i32, p5 as i32, p4 as i32);
+        let pix = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(pix0), pix1);
+        _mm256_storeu_si256(dst_ptr.add(i) as *mut __m256i, pix);
+        if TRACK {
+            let low = u32::from_le_bytes([o0, o1, o2, o3]);
+            let high = u32::from_le_bytes([o4, o5, o6, o7]);
+            std::ptr::write_unaligned(idx_ptr.add(i) as *mut u32, low);
+            std::ptr::write_unaligned(idx_ptr.add(i + 4) as *mut u32, high);
+        }
+        i += 8;
+    }
+    // Vectorize a 4..7 pixel remainder from the four live `u64` lanes.
+    if i + 4 <= n {
+        let four = pack4!(u_vec, v_vec);
+        let (p0, o0, p1, o1, p2, o2, p3, o3) = shade4!(four);
+        let pix = _mm_set_epi32(p3 as i32, p2 as i32, p1 as i32, p0 as i32);
+        _mm_storeu_si128(dst_ptr.add(i) as *mut __m128i, pix);
+        if TRACK {
+            let packed = u32::from_le_bytes([o0, o1, o2, o3]);
+            std::ptr::write_unaligned(idx_ptr.add(i) as *mut u32, packed);
+        }
+        i += 4;
+    }
+    let tail_u = u.wrapping_add(du.wrapping_mul(i as u64));
+    let tail_v = v.wrapping_add(dv.wrapping_mul(i as u64));
+    render_flat_row_tail::<BRIGHT, TRACK>(
+        flat, row_run, index_run, bright, tail_u, tail_v, du, dv, dst_ptr, idx_ptr, i, n,
+    );
 }
 
 /// One 64x64 flat plus a box-filtered mip pyramid (64, 32, 16, 8, 4, 2, 1
@@ -1865,6 +2798,8 @@ impl FlatMips {
         let mut levels: [Box<[u8; 4096]>; 7] =
             std::array::from_fn(|_| Box::new([0u8; 4096]));
         levels[0].copy_from_slice(base);
+        let packed = crate::render::PackedPalette::from_pal_u32(pal);
+        let nearest = simd::dispatch().nearest_pal_index;
         for level in 1..=6usize {
             let size = 64 >> level;
             let block = 1usize << level;
@@ -1887,22 +2822,10 @@ impl FlatMips {
                     let r = ((sr + half) / area) as i32;
                     let g = ((sg + half) / area) as i32;
                     let b = ((sb + half) / area) as i32;
-                    let mut best = 0usize;
-                    let mut best_d = i32::MAX;
-                    for (idx, &color) in pal.iter().enumerate() {
-                        let dr = (((color >> 16) & 0xFF) as i32) - r;
-                        let dg = (((color >> 8) & 0xFF) as i32) - g;
-                        let db = ((color & 0xFF) as i32) - b;
-                        let d = dr * dr + dg * dg + db * db;
-                        if d < best_d {
-                            best_d = d;
-                            best = idx;
-                            if d == 0 {
-                                break;
-                            }
-                        }
-                    }
-                    levels[level][ty * size + tx] = best as u8;
+                    // SAFETY: packed palette matches the active palette;
+                    // averaged channels are in 0..=255.
+                    let best = unsafe { nearest(&packed, r, g, b) };
+                    levels[level][ty * size + tx] = best;
                 }
             }
         }
@@ -1921,11 +2844,11 @@ const MAX_FLAT_TAPS: usize = 8;
 /// to `MAX_FLAT_TAPS` prefiltered texels), and the remaining vertical extent
 /// is integrated with evenly spaced taps along the row's depth direction.
 #[derive(Clone, Copy)]
-struct FlatFilter {
-    level: usize,
-    taps: usize,
-    first_dist: f64,
-    step: f64,
+pub(crate) struct FlatFilter {
+    pub(crate) level: usize,
+    pub(crate) taps: usize,
+    pub(crate) first_dist: f64,
+    pub(crate) step: f64,
 }
 
 #[inline]
@@ -2112,6 +3035,553 @@ fn sample_flat_pixel_filtered(
         6 => sample!(6),
         7 => sample!(7),
         _ => sample!(8),
+    }
+}
+
+pub(crate) type FlatSample4Fn = for<'t, 'm> unsafe fn(
+    &[u8; 4096],
+    u32,
+    u32,
+    u32,
+    &[u32; 256],
+    Option<BrightLookup<'t, 'm>>,
+    f64,
+    f64,
+    &[f64; 4],
+    &[f64; 4],
+    &FlatFilter,
+    &mut [u32; 4],
+);
+
+/// Scalar reference for four adjacent anisotropic-flat pixels.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn flat_sample4_scalar(
+    tex: &[u8; 4096],
+    coord_shift: u32,
+    row_shift: u32,
+    mask: u32,
+    row: &[u32; 256],
+    bright: Option<BrightLookup<'_, '_>>,
+    vx: f64,
+    neg_vy: f64,
+    dx: &[f64; 4],
+    dy: &[f64; 4],
+    filter: &FlatFilter,
+    out: &mut [u32; 4],
+) {
+    for k in 0..4 {
+        out[k] = sample_flat_pixel_filtered(
+            tex,
+            coord_shift,
+            row_shift,
+            mask,
+            row,
+            bright,
+            vx,
+            neg_vy,
+            dx[k],
+            dy[k],
+            filter,
+        );
+    }
+}
+
+/// Gather the four shaded bilinear corners for four pixels whose floor
+/// texel coordinates are in `ixs`/`iys`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn bilinear_corners4(
+    tex: &[u8; 4096],
+    row_shift: u32,
+    mask: u32,
+    row: &[u32; 256],
+    bright: Option<BrightLookup<'_, '_>>,
+    ixs: &[i32; 4],
+    iys: &[i32; 4],
+) -> ([u32; 4], [u32; 4], [u32; 4], [u32; 4]) {
+    let mut c00 = [0u32; 4];
+    let mut c01 = [0u32; 4];
+    let mut c10 = [0u32; 4];
+    let mut c11 = [0u32; 4];
+    for k in 0..4 {
+        let tx0 = (ixs[k] as u32) & mask;
+        let ty0 = (iys[k] as u32) & mask;
+        let tx1 = (tx0 + 1) & mask;
+        let ty1 = (ty0 + 1) & mask;
+        let row0 = (ty0 << row_shift) as usize;
+        let row1 = (ty1 << row_shift) as usize;
+        c00[k] = shade_pixel(tex[row0 | tx0 as usize] as usize, row, bright);
+        c01[k] = shade_pixel(tex[row0 | tx1 as usize] as usize, row, bright);
+        c10[k] = shade_pixel(tex[row1 | tx0 as usize] as usize, row, bright);
+        c11[k] = shade_pixel(tex[row1 | tx1 as usize] as usize, row, bright);
+    }
+    (c00, c01, c10, c11)
+}
+
+/// Exact packed-u16 bilinear blend for four pixels. Every weighted channel
+/// sum is bounded by `255 * 256 = 65280`, so neither the per-corner adds nor
+/// the vertical add can carry into an adjacent 16-bit lane.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn bilinear_blend4(
+    c00: &[u32; 4],
+    c01: &[u32; 4],
+    c10: &[u32; 4],
+    c11: &[u32; 4],
+    wx: &[i32; 4],
+    wy: &[i32; 4],
+    out: &mut [u32; 4],
+) {
+    use std::arch::x86_64::*;
+    let load4 = |v: &[u32; 4]| _mm_loadu_si128(v.as_ptr() as *const __m128i);
+    let rb_mask = _mm_set1_epi32(0x00FF_00FF);
+    let byte_mask = _mm_set1_epi32(0xFF);
+    let rb00 = _mm_and_si128(load4(c00), rb_mask);
+    let rb01 = _mm_and_si128(load4(c01), rb_mask);
+    let rb10 = _mm_and_si128(load4(c10), rb_mask);
+    let rb11 = _mm_and_si128(load4(c11), rb_mask);
+
+    let mut wx_rb_arr = [0i16; 8];
+    let mut wx0_rb_arr = [0i16; 8];
+    let mut wx_g_arr = [0i16; 8];
+    let mut wx0_g_arr = [0i16; 8];
+    let mut wy_rb_arr = [0i16; 8];
+    let mut wy0_rb_arr = [0i16; 8];
+    let mut wy_g_arr = [0i16; 8];
+    let mut wy0_g_arr = [0i16; 8];
+    for k in 0..4 {
+        let wx0 = 256 - wx[k];
+        let wy0 = 256 - wy[k];
+        wx_rb_arr[2 * k] = wx[k] as i16;
+        wx_rb_arr[2 * k + 1] = wx[k] as i16;
+        wx0_rb_arr[2 * k] = wx0 as i16;
+        wx0_rb_arr[2 * k + 1] = wx0 as i16;
+        wx_g_arr[k] = wx[k] as i16;
+        wx_g_arr[k + 4] = wx[k] as i16;
+        wx0_g_arr[k] = wx0 as i16;
+        wx0_g_arr[k + 4] = wx0 as i16;
+        wy_rb_arr[2 * k] = wy[k] as i16;
+        wy_rb_arr[2 * k + 1] = wy[k] as i16;
+        wy0_rb_arr[2 * k] = wy0 as i16;
+        wy0_rb_arr[2 * k + 1] = wy0 as i16;
+        wy_g_arr[k] = wy[k] as i16;
+        wy_g_arr[k + 4] = wy[k] as i16;
+        wy0_g_arr[k] = wy0 as i16;
+        wy0_g_arr[k + 4] = wy0 as i16;
+    }
+    let wx_rb = _mm_loadu_si128(wx_rb_arr.as_ptr() as *const __m128i);
+    let wx0_rb = _mm_loadu_si128(wx0_rb_arr.as_ptr() as *const __m128i);
+    let wy_rb = _mm_loadu_si128(wy_rb_arr.as_ptr() as *const __m128i);
+    let wy0_rb = _mm_loadu_si128(wy0_rb_arr.as_ptr() as *const __m128i);
+    let wx_g = _mm_loadu_si128(wx_g_arr.as_ptr() as *const __m128i);
+    let wx0_g = _mm_loadu_si128(wx0_g_arr.as_ptr() as *const __m128i);
+    let wy_g = _mm_loadu_si128(wy_g_arr.as_ptr() as *const __m128i);
+    let wy0_g = _mm_loadu_si128(wy0_g_arr.as_ptr() as *const __m128i);
+
+    let top_rb = _mm_srli_epi16::<8>(_mm_add_epi16(
+        _mm_mullo_epi16(rb00, wx0_rb),
+        _mm_mullo_epi16(rb01, wx_rb),
+    ));
+    let bot_rb = _mm_srli_epi16::<8>(_mm_add_epi16(
+        _mm_mullo_epi16(rb10, wx0_rb),
+        _mm_mullo_epi16(rb11, wx_rb),
+    ));
+    let rb = _mm_srli_epi16::<8>(_mm_add_epi16(
+        _mm_mullo_epi16(top_rb, wy0_rb),
+        _mm_mullo_epi16(bot_rb, wy_rb),
+    ));
+
+    let g00 = _mm_packs_epi32(
+        _mm_and_si128(_mm_srli_epi32::<8>(load4(c00)), byte_mask),
+        _mm_and_si128(_mm_srli_epi32::<8>(load4(c00)), byte_mask),
+    );
+    let g01 = _mm_packs_epi32(
+        _mm_and_si128(_mm_srli_epi32::<8>(load4(c01)), byte_mask),
+        _mm_and_si128(_mm_srli_epi32::<8>(load4(c01)), byte_mask),
+    );
+    let g10 = _mm_packs_epi32(
+        _mm_and_si128(_mm_srli_epi32::<8>(load4(c10)), byte_mask),
+        _mm_and_si128(_mm_srli_epi32::<8>(load4(c10)), byte_mask),
+    );
+    let g11 = _mm_packs_epi32(
+        _mm_and_si128(_mm_srli_epi32::<8>(load4(c11)), byte_mask),
+        _mm_and_si128(_mm_srli_epi32::<8>(load4(c11)), byte_mask),
+    );
+    let top_g = _mm_srli_epi16::<8>(_mm_add_epi16(
+        _mm_mullo_epi16(g00, wx0_g),
+        _mm_mullo_epi16(g01, wx_g),
+    ));
+    let bot_g = _mm_srli_epi16::<8>(_mm_add_epi16(
+        _mm_mullo_epi16(g10, wx0_g),
+        _mm_mullo_epi16(g11, wx_g),
+    ));
+    let g = _mm_srli_epi16::<8>(_mm_add_epi16(
+        _mm_mullo_epi16(top_g, wy0_g),
+        _mm_mullo_epi16(bot_g, wy_g),
+    ));
+
+    let rb_bytes = _mm_packus_epi16(rb, rb);
+    let g_bytes = _mm_packus_epi16(g, g);
+    let rb64 = _mm_cvtsi128_si64(rb_bytes) as u64;
+    let g32 = _mm_cvtsi128_si32(g_bytes) as u32;
+    for k in 0..4 {
+        let b = ((rb64 >> (k * 16)) & 0xFF) as u32;
+        let r = ((rb64 >> (k * 16 + 8)) & 0xFF) as u32;
+        let gk = (g32 >> (k * 8)) & 0xFF;
+        out[k] = (r << 16) | (gk << 8) | b;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+pub(crate) unsafe fn flat_sample4_sse2(
+    tex: &[u8; 4096],
+    coord_shift: u32,
+    row_shift: u32,
+    mask: u32,
+    row: &[u32; 256],
+    bright: Option<BrightLookup<'_, '_>>,
+    vx: f64,
+    neg_vy: f64,
+    dx: &[f64; 4],
+    dy: &[f64; 4],
+    filter: &FlatFilter,
+    out: &mut [u32; 4],
+) {
+    use std::arch::x86_64::*;
+    if filter.taps != 1 {
+        return flat_sample4_scalar(
+            tex, coord_shift, row_shift, mask, row, bright, vx, neg_vy, dx, dy, filter, out,
+        );
+    }
+    let inv_block = 1.0 / ((1u32 << coord_shift) as f64);
+    let vx_v = _mm_set1_pd(vx);
+    let ndy_v = _mm_set1_pd(neg_vy);
+    let fd = _mm_set1_pd(filter.first_dist);
+    let inv_v = _mm_set1_pd(inv_block);
+    let half = _mm_set1_pd(0.5);
+    let zero = _mm_setzero_pd();
+    let one = _mm_set1_pd(1.0);
+    let scale = _mm_set1_pd(256.0);
+    let one_i32 = _mm_set1_epi32(1);
+    let mut ixs = [0i32; 4];
+    let mut iys = [0i32; 4];
+    let mut wxs = [0i32; 4];
+    let mut wys = [0i32; 4];
+    for off in [0usize, 2] {
+        let dxv = _mm_loadu_pd(dx.as_ptr().add(off));
+        let dyv = _mm_loadu_pd(dy.as_ptr().add(off));
+        let fx = _mm_add_pd(vx_v, _mm_mul_pd(dxv, fd));
+        let fy = _mm_sub_pd(ndy_v, _mm_mul_pd(dyv, fd));
+        let u = _mm_sub_pd(_mm_mul_pd(fx, inv_v), half);
+        let v = _mm_sub_pd(_mm_mul_pd(fy, inv_v), half);
+        let u_trunc = _mm_cvttpd_epi32(u);
+        let u_tf = _mm_cvtepi32_pd(u_trunc);
+        let u_need = _mm_cmpgt_pd(u_tf, u);
+        let u_fix = _mm_and_si128(
+            _mm_shuffle_epi32::<0x88>(_mm_castpd_si128(u_need)),
+            one_i32,
+        );
+        let ix = _mm_sub_epi32(u_trunc, u_fix);
+        let ix_f = _mm_cvtepi32_pd(ix);
+        let frac_x = _mm_min_pd(one, _mm_max_pd(zero, _mm_sub_pd(u, ix_f)));
+        let wx = _mm_cvttpd_epi32(_mm_mul_pd(frac_x, scale));
+        let v_trunc = _mm_cvttpd_epi32(v);
+        let v_tf = _mm_cvtepi32_pd(v_trunc);
+        let v_need = _mm_cmpgt_pd(v_tf, v);
+        let v_fix = _mm_and_si128(
+            _mm_shuffle_epi32::<0x88>(_mm_castpd_si128(v_need)),
+            one_i32,
+        );
+        let iy = _mm_sub_epi32(v_trunc, v_fix);
+        let iy_f = _mm_cvtepi32_pd(iy);
+        let frac_y = _mm_min_pd(one, _mm_max_pd(zero, _mm_sub_pd(v, iy_f)));
+        let wy = _mm_cvttpd_epi32(_mm_mul_pd(frac_y, scale));
+        _mm_storel_epi64(ixs.as_mut_ptr().add(off) as *mut __m128i, ix);
+        _mm_storel_epi64(iys.as_mut_ptr().add(off) as *mut __m128i, iy);
+        _mm_storel_epi64(wxs.as_mut_ptr().add(off) as *mut __m128i, wx);
+        _mm_storel_epi64(wys.as_mut_ptr().add(off) as *mut __m128i, wy);
+    }
+    let (c00, c01, c10, c11) = bilinear_corners4(tex, row_shift, mask, row, bright, &ixs, &iys);
+    bilinear_blend4(&c00, &c01, &c10, &c11, &wxs, &wys, out);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+pub(crate) unsafe fn flat_sample4_sse41(
+    tex: &[u8; 4096],
+    coord_shift: u32,
+    row_shift: u32,
+    mask: u32,
+    row: &[u32; 256],
+    bright: Option<BrightLookup<'_, '_>>,
+    vx: f64,
+    neg_vy: f64,
+    dx: &[f64; 4],
+    dy: &[f64; 4],
+    filter: &FlatFilter,
+    out: &mut [u32; 4],
+) {
+    use std::arch::x86_64::*;
+    if filter.taps != 1 {
+        return flat_sample4_scalar(
+            tex, coord_shift, row_shift, mask, row, bright, vx, neg_vy, dx, dy, filter, out,
+        );
+    }
+    let inv_block = 1.0 / ((1u32 << coord_shift) as f64);
+    let vx_v = _mm_set1_pd(vx);
+    let ndy_v = _mm_set1_pd(neg_vy);
+    let fd = _mm_set1_pd(filter.first_dist);
+    let inv_v = _mm_set1_pd(inv_block);
+    let half = _mm_set1_pd(0.5);
+    let zero = _mm_setzero_pd();
+    let one = _mm_set1_pd(1.0);
+    let scale = _mm_set1_pd(256.0);
+    let mut ixs = [0i32; 4];
+    let mut iys = [0i32; 4];
+    let mut wxs = [0i32; 4];
+    let mut wys = [0i32; 4];
+    for off in [0usize, 2] {
+        let dxv = _mm_loadu_pd(dx.as_ptr().add(off));
+        let dyv = _mm_loadu_pd(dy.as_ptr().add(off));
+        let fx = _mm_add_pd(vx_v, _mm_mul_pd(dxv, fd));
+        let fy = _mm_sub_pd(ndy_v, _mm_mul_pd(dyv, fd));
+        let u = _mm_sub_pd(_mm_mul_pd(fx, inv_v), half);
+        let v = _mm_sub_pd(_mm_mul_pd(fy, inv_v), half);
+        let ix_f = _mm_floor_pd(u);
+        let iy_f = _mm_floor_pd(v);
+        let ix = _mm_cvttpd_epi32(ix_f);
+        let iy = _mm_cvttpd_epi32(iy_f);
+        let frac_x = _mm_min_pd(one, _mm_max_pd(zero, _mm_sub_pd(u, ix_f)));
+        let frac_y = _mm_min_pd(one, _mm_max_pd(zero, _mm_sub_pd(v, iy_f)));
+        let wx = _mm_cvttpd_epi32(_mm_mul_pd(frac_x, scale));
+        let wy = _mm_cvttpd_epi32(_mm_mul_pd(frac_y, scale));
+        _mm_storel_epi64(ixs.as_mut_ptr().add(off) as *mut __m128i, ix);
+        _mm_storel_epi64(iys.as_mut_ptr().add(off) as *mut __m128i, iy);
+        _mm_storel_epi64(wxs.as_mut_ptr().add(off) as *mut __m128i, wx);
+        _mm_storel_epi64(wys.as_mut_ptr().add(off) as *mut __m128i, wy);
+    }
+    let (c00, c01, c10, c11) = bilinear_corners4(tex, row_shift, mask, row, bright, &ixs, &iys);
+    bilinear_blend4(&c00, &c01, &c10, &c11, &wxs, &wys, out);
+}
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! flat_sample4_bilinear_avx4 {
+    (
+        $tex:expr, $coord_shift:expr, $row_shift:expr, $mask:expr, $row:expr,
+        $bright:expr, $vx:expr, $neg_vy:expr, $dx:expr, $dy:expr, $filter:expr,
+        $out:expr
+    ) => {{
+        use std::arch::x86_64::*;
+        let inv_block = 1.0 / ((1u32 << $coord_shift) as f64);
+        let vx_v = _mm256_set1_pd($vx);
+        let ndy_v = _mm256_set1_pd($neg_vy);
+        let fd = _mm256_set1_pd($filter.first_dist);
+        let inv_v = _mm256_set1_pd(inv_block);
+        let half = _mm256_set1_pd(0.5);
+        let one = _mm256_set1_pd(1.0);
+        let scale = _mm256_set1_pd(256.0);
+        let dxv = _mm256_loadu_pd($dx.as_ptr());
+        let dyv = _mm256_loadu_pd($dy.as_ptr());
+        let fx = _mm256_add_pd(vx_v, _mm256_mul_pd(dxv, fd));
+        let fy = _mm256_sub_pd(ndy_v, _mm256_mul_pd(dyv, fd));
+        let u = _mm256_sub_pd(_mm256_mul_pd(fx, inv_v), half);
+        let v = _mm256_sub_pd(_mm256_mul_pd(fy, inv_v), half);
+        let ix_f = _mm256_floor_pd(u);
+        let iy_f = _mm256_floor_pd(v);
+        let ix = _mm256_cvttpd_epi32(ix_f);
+        let iy = _mm256_cvttpd_epi32(iy_f);
+        let frac_x = _mm256_min_pd(one, _mm256_max_pd(_mm256_setzero_pd(), _mm256_sub_pd(u, ix_f)));
+        let frac_y = _mm256_min_pd(one, _mm256_max_pd(_mm256_setzero_pd(), _mm256_sub_pd(v, iy_f)));
+        let wx = _mm256_cvttpd_epi32(_mm256_mul_pd(frac_x, scale));
+        let wy = _mm256_cvttpd_epi32(_mm256_mul_pd(frac_y, scale));
+        let mut ixs = [0i32; 4];
+        let mut iys = [0i32; 4];
+        let mut wxs = [0i32; 4];
+        let mut wys = [0i32; 4];
+        _mm_storeu_si128(ixs.as_mut_ptr() as *mut __m128i, ix);
+        _mm_storeu_si128(iys.as_mut_ptr() as *mut __m128i, iy);
+        _mm_storeu_si128(wxs.as_mut_ptr() as *mut __m128i, wx);
+        _mm_storeu_si128(wys.as_mut_ptr() as *mut __m128i, wy);
+        let (c00, c01, c10, c11) =
+            bilinear_corners4($tex, $row_shift, $mask, $row, $bright, &ixs, &iys);
+        bilinear_blend4(&c00, &c01, &c10, &c11, &wxs, &wys, $out);
+    }};
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+pub(crate) unsafe fn flat_sample4_avx(
+    tex: &[u8; 4096],
+    coord_shift: u32,
+    row_shift: u32,
+    mask: u32,
+    row: &[u32; 256],
+    bright: Option<BrightLookup<'_, '_>>,
+    vx: f64,
+    neg_vy: f64,
+    dx: &[f64; 4],
+    dy: &[f64; 4],
+    filter: &FlatFilter,
+    out: &mut [u32; 4],
+) {
+    if filter.taps == 1 {
+        flat_sample4_bilinear_avx4!(
+            tex, coord_shift, row_shift, mask, row, bright, vx, neg_vy, dx, dy, filter, out
+        );
+        return;
+    }
+    flat_sample4_scalar(
+        tex, coord_shift, row_shift, mask, row, bright, vx, neg_vy, dx, dy, filter, out,
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx")]
+unsafe fn floor_to_i32x4_avx(
+    v: std::arch::x86_64::__m256d,
+) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::*;
+    let trunc = _mm256_cvttpd_epi32(v);
+    let trunc_f = _mm256_cvtepi32_pd(trunc);
+    let need = _mm256_cmp_pd::<_CMP_GT_OQ>(trunc_f, v);
+    let lo = _mm_castpd_ps(_mm256_castpd256_pd128(need));
+    let hi = _mm_castpd_ps(_mm256_extractf128_pd::<1>(need));
+    let mask = _mm_castps_si128(_mm_shuffle_ps::<0x88>(lo, hi));
+    let fix = _mm_and_si128(mask, _mm_set1_epi32(1));
+    _mm_sub_epi32(trunc, fix)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx,sse4.1")]
+unsafe fn flat_sample4_taps_avx2<const N: usize>(
+    tex: &[u8; 4096],
+    coord_shift: u32,
+    row_shift: u32,
+    mask: u32,
+    row: &[u32; 256],
+    bright: Option<BrightLookup<'_, '_>>,
+    vx: f64,
+    neg_vy: f64,
+    dx: &[f64; 4],
+    dy: &[f64; 4],
+    first_dist: f64,
+    step: f64,
+    out: &mut [u32; 4],
+) {
+    use std::arch::x86_64::*;
+    let dxv = _mm256_loadu_pd(dx.as_ptr());
+    let dyv = _mm256_loadu_pd(dy.as_ptr());
+    let fdv = _mm256_set1_pd(first_dist);
+    let mut wx = _mm256_add_pd(_mm256_set1_pd(vx), _mm256_mul_pd(dxv, fdv));
+    let mut wy = _mm256_sub_pd(_mm256_set1_pd(neg_vy), _mm256_mul_pd(dyv, fdv));
+    let stepv = _mm256_set1_pd(step);
+    let step_x = _mm256_mul_pd(dxv, stepv);
+    let neg_dy = _mm256_xor_pd(dyv, _mm256_set1_pd(-0.0));
+    let step_y = _mm256_mul_pd(neg_dy, stepv);
+    let shift_x = _mm_cvtsi32_si128(coord_shift as i32);
+    let shift_y = _mm_cvtsi32_si128(row_shift as i32);
+    let mask_v = _mm_set1_epi32(mask as i32);
+    let idx_mask = _mm_set1_epi32(4095);
+    let mut sr = _mm_setzero_si128();
+    let mut sg = _mm_setzero_si128();
+    let mut sb = _mm_setzero_si128();
+    let mut idxs = [0i32; 4];
+    for _ in 0..N {
+        let ix = floor_to_i32x4_avx(wx);
+        let iy = floor_to_i32x4_avx(wy);
+        let tx = _mm_and_si128(_mm_srl_epi32(ix, shift_x), mask_v);
+        let ty = _mm_and_si128(_mm_srl_epi32(iy, shift_x), mask_v);
+        let idx = _mm_and_si128(_mm_or_si128(_mm_sll_epi32(ty, shift_y), tx), idx_mask);
+        _mm_storeu_si128(idxs.as_mut_ptr() as *mut __m128i, idx);
+        let c0 = shade_pixel(tex[idxs[0] as usize] as usize, row, bright);
+        let c1 = shade_pixel(tex[idxs[1] as usize] as usize, row, bright);
+        let c2 = shade_pixel(tex[idxs[2] as usize] as usize, row, bright);
+        let c3 = shade_pixel(tex[idxs[3] as usize] as usize, row, bright);
+        let colors = _mm_setr_epi32(c0 as i32, c1 as i32, c2 as i32, c3 as i32);
+        let r = _mm_and_si128(_mm_srli_epi32::<16>(colors), _mm_set1_epi32(0xFF));
+        let g = _mm_and_si128(_mm_srli_epi32::<8>(colors), _mm_set1_epi32(0xFF));
+        let b = _mm_and_si128(colors, _mm_set1_epi32(0xFF));
+        sr = _mm_add_epi32(sr, r);
+        sg = _mm_add_epi32(sg, g);
+        sb = _mm_add_epi32(sb, b);
+        wx = _mm256_add_pd(wx, step_x);
+        wy = _mm256_add_pd(wy, step_y);
+    }
+    let inv = ((65536u32 + (N as u32) / 2) / N as u32).max(1);
+    let vinv = _mm_set1_epi32(inv as i32);
+    let vround = _mm_set1_epi32(32768);
+    let chan_mask = _mm_set1_epi32(0xFF);
+    let r = _mm_and_si128(
+        _mm_srli_epi32::<16>(_mm_add_epi32(_mm_mullo_epi32(sr, vinv), vround)),
+        chan_mask,
+    );
+    let g = _mm_and_si128(
+        _mm_srli_epi32::<16>(_mm_add_epi32(_mm_mullo_epi32(sg, vinv), vround)),
+        chan_mask,
+    );
+    let b = _mm_and_si128(
+        _mm_srli_epi32::<16>(_mm_add_epi32(_mm_mullo_epi32(sb, vinv), vround)),
+        chan_mask,
+    );
+    let pix = _mm_or_si128(
+        _mm_or_si128(_mm_slli_epi32::<16>(r), _mm_slli_epi32::<8>(g)),
+        b,
+    );
+    _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, pix);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx,sse4.1")]
+pub(crate) unsafe fn flat_sample4_avx2(
+    tex: &[u8; 4096],
+    coord_shift: u32,
+    row_shift: u32,
+    mask: u32,
+    row: &[u32; 256],
+    bright: Option<BrightLookup<'_, '_>>,
+    vx: f64,
+    neg_vy: f64,
+    dx: &[f64; 4],
+    dy: &[f64; 4],
+    filter: &FlatFilter,
+    out: &mut [u32; 4],
+) {
+    if filter.taps == 1 {
+        flat_sample4_bilinear_avx4!(
+            tex, coord_shift, row_shift, mask, row, bright, vx, neg_vy, dx, dy, filter, out
+        );
+        return;
+    }
+    match filter.taps {
+        2 => flat_sample4_taps_avx2::<2>(
+            tex, coord_shift, row_shift, mask, row, bright, vx, neg_vy, dx, dy,
+            filter.first_dist, filter.step, out,
+        ),
+        3 => flat_sample4_taps_avx2::<3>(
+            tex, coord_shift, row_shift, mask, row, bright, vx, neg_vy, dx, dy,
+            filter.first_dist, filter.step, out,
+        ),
+        4 => flat_sample4_taps_avx2::<4>(
+            tex, coord_shift, row_shift, mask, row, bright, vx, neg_vy, dx, dy,
+            filter.first_dist, filter.step, out,
+        ),
+        5 => flat_sample4_taps_avx2::<5>(
+            tex, coord_shift, row_shift, mask, row, bright, vx, neg_vy, dx, dy,
+            filter.first_dist, filter.step, out,
+        ),
+        6 => flat_sample4_taps_avx2::<6>(
+            tex, coord_shift, row_shift, mask, row, bright, vx, neg_vy, dx, dy,
+            filter.first_dist, filter.step, out,
+        ),
+        7 => flat_sample4_taps_avx2::<7>(
+            tex, coord_shift, row_shift, mask, row, bright, vx, neg_vy, dx, dy,
+            filter.first_dist, filter.step, out,
+        ),
+        _ => flat_sample4_taps_avx2::<8>(
+            tex, coord_shift, row_shift, mask, row, bright, vx, neg_vy, dx, dy,
+            filter.first_dist, filter.step, out,
+        ),
     }
 }
 
@@ -2673,9 +4143,16 @@ fn pack_visplane_col(top: u16, bottom: u16) -> u32 {
 }
 
 /// Returns true if any entry in `slice` is not `VISPLANE_COL_EMPTY` (an
-/// unmarked plane column). Scans 2 columns per 64-bit word in the aligned middle.
+/// unmarked plane column). Dispatches to the active SIMD tier.
 #[inline]
 fn plane_span_marked(slice: &[u32]) -> bool {
+    // SAFETY: pure read-only scan over the validated slice bounds.
+    unsafe { (simd::dispatch().plane_span_marked)(slice) }
+}
+
+/// Scalar reference for `plane_span_marked`: scans 2 columns per 64-bit word
+/// in the aligned middle.
+pub(crate) unsafe fn plane_span_marked_scalar(slice: &[u32]) -> bool {
     // SAFETY: `u32` and `u64` are plain data with no invalid bit patterns;
     // `align_to` only exposes fully initialized elements after checking
     // alignment, so the reinterpretation is sound.
@@ -2683,6 +4160,121 @@ fn plane_span_marked(slice: &[u32]) -> bool {
     head.iter().any(|&c| c != VISPLANE_COL_EMPTY)
         || words.iter().any(|&w| w != u64::MAX)
         || tail.iter().any(|&c| c != VISPLANE_COL_EMPTY)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+pub(crate) unsafe fn plane_span_marked_sse2(slice: &[u32]) -> bool {
+    use std::arch::x86_64::*;
+    let n = slice.len();
+    let ptr = slice.as_ptr();
+    let empty = _mm_set1_epi32(-1);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let v = _mm_loadu_si128(ptr.add(i) as *const __m128i);
+        let cmp = _mm_cmpeq_epi32(v, empty);
+        if _mm_movemask_epi8(cmp) != 0xFFFF {
+            return true;
+        }
+        i += 4;
+    }
+    while i < n {
+        if *ptr.add(i) != VISPLANE_COL_EMPTY {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+pub(crate) unsafe fn plane_span_marked_sse41(slice: &[u32]) -> bool {
+    use std::arch::x86_64::*;
+    let n = slice.len();
+    let ptr = slice.as_ptr();
+    let empty = _mm_set1_epi32(-1);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let v = _mm_loadu_si128(ptr.add(i) as *const __m128i);
+        let x = _mm_xor_si128(v, empty);
+        if _mm_testz_si128(x, x) == 0 {
+            return true;
+        }
+        i += 4;
+    }
+    while i < n {
+        if *ptr.add(i) != VISPLANE_COL_EMPTY {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+pub(crate) unsafe fn plane_span_marked_avx(slice: &[u32]) -> bool {
+    use std::arch::x86_64::*;
+    let n = slice.len();
+    let ptr = slice.as_ptr();
+    let empty = _mm256_set1_epi32(-1);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let v = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+        let x = _mm256_xor_si256(v, empty);
+        if _mm256_testz_si256(x, x) == 0 {
+            return true;
+        }
+        i += 8;
+    }
+    while i < n {
+        if *ptr.add(i) != VISPLANE_COL_EMPTY {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn plane_span_marked_avx2(slice: &[u32]) -> bool {
+    use std::arch::x86_64::*;
+    let n = slice.len();
+    let ptr = slice.as_ptr();
+    let empty = _mm256_set1_epi32(-1);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let a = _mm256_xor_si256(
+            _mm256_loadu_si256(ptr.add(i) as *const __m256i),
+            empty,
+        );
+        let b = _mm256_xor_si256(
+            _mm256_loadu_si256(ptr.add(i + 8) as *const __m256i),
+            empty,
+        );
+        let x = _mm256_or_si256(a, b);
+        if _mm256_testz_si256(x, x) == 0 {
+            return true;
+        }
+        i += 16;
+    }
+    if i + 8 <= n {
+        let v = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+        let x = _mm256_xor_si256(v, empty);
+        if _mm256_testz_si256(x, x) == 0 {
+            return true;
+        }
+        i += 8;
+    }
+    while i < n {
+        if *ptr.add(i) != VISPLANE_COL_EMPTY {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Returns `true` when `(x, y)` lies on the back side of the directed segment
@@ -3918,11 +5510,11 @@ impl ViewBorder {
 /// Split seg vertices are projected back onto their parent linedef like
 /// `P_RemoveSlimeTrails` (`prboom2/src/p_setup.c`) without touching sim data.
 #[derive(Clone, Copy)]
-struct SegGeom {
-    x1: f64,
-    y1: f64,
-    x2: f64,
-    y2: f64,
+pub(crate) struct SegGeom {
+    pub(crate) x1: f64,
+    pub(crate) y1: f64,
+    pub(crate) x2: f64,
+    pub(crate) y2: f64,
 }
 
 /// Pre-converted BSP node in `f64` map units so `render_bsp_node` and
@@ -4328,6 +5920,606 @@ impl Default for FlatRowCache {
     }
 }
 
+pub(crate) type PrepareDirectionsFn =
+    unsafe fn(&mut [f64], &mut [f64], f64, f64, f64, f64);
+pub(crate) type PrepareSkyColsLinearFn =
+    unsafe fn(&mut [usize], f64, f64, f64, usize, u8);
+pub(crate) type PrepareSkyColsThetaFn =
+    unsafe fn(&mut [usize], &[f64], f64, usize, u8);
+pub(crate) type PrepareSkyColOffsetsFn = unsafe fn(&[usize], usize, &mut [u32]);
+pub(crate) type PrepareInvDyFn = unsafe fn(&mut [f64], &mut [f64], f64, f64);
+pub(crate) type MaxDirFn = unsafe fn(&[f64], &[f64]) -> f64;
+
+#[inline(always)]
+fn wrap_sky_col(u: i32, sky_width: usize, flip_mode: u8) -> usize {
+    let pow2 = sky_width.is_power_of_two();
+    let mask = sky_width - 1;
+    if flip_mode != 0 {
+        let mut u10 = (u as u32) & 1023;
+        if flip_mode == 2 {
+            u10 ^= 1023;
+        }
+        if pow2 {
+            (u10 as usize) & mask
+        } else {
+            (u10 as usize) % sky_width
+        }
+    } else if pow2 {
+        ((u as u32) as usize) & mask
+    } else {
+        u.rem_euclid(sky_width as i32) as usize
+    }
+}
+
+#[inline(always)]
+fn sky_linear_u(x: usize, half_w: f64, angle_per_col: f64, angle_rad: f64) -> i32 {
+    let col_angle = angle_rad + (half_w - ((x as f64) + 0.5)) * angle_per_col;
+    floor_to_i32((col_angle / std::f64::consts::TAU) * 1024.0)
+}
+
+#[inline(always)]
+fn sky_theta_u(theta: f64, angle_rad: f64) -> i32 {
+    let col_angle = angle_rad - theta;
+    floor_to_i32((col_angle / std::f64::consts::TAU) * 1024.0)
+}
+
+pub(crate) unsafe fn prepare_directions_scalar(
+    out_x: &mut [f64],
+    out_y: &mut [f64],
+    half_w: f64,
+    focal_x: f64,
+    cos_a: f64,
+    sin_a: f64,
+) {
+    let n = out_x.len().min(out_y.len());
+    debug_assert_eq!(out_x.len(), out_y.len());
+    for x in 0..n {
+        let rx = (((x as f64) + 0.5) - half_w) / focal_x;
+        out_x[x] = cos_a + rx * sin_a;
+        out_y[x] = sin_a - rx * cos_a;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+pub(crate) unsafe fn prepare_directions_sse2(
+    out_x: &mut [f64],
+    out_y: &mut [f64],
+    half_w: f64,
+    focal_x: f64,
+    cos_a: f64,
+    sin_a: f64,
+) {
+    use std::arch::x86_64::*;
+    let n = out_x.len().min(out_y.len());
+    debug_assert_eq!(out_x.len(), out_y.len());
+    let two = _mm_set1_pd(2.0);
+    let half_px = _mm_set1_pd(0.5);
+    let half_w_v = _mm_set1_pd(half_w);
+    let focal_v = _mm_set1_pd(focal_x);
+    let cos_v = _mm_set1_pd(cos_a);
+    let sin_v = _mm_set1_pd(sin_a);
+    let mut xv = _mm_set_pd(1.0, 0.0);
+    let mut x = 0usize;
+    while x + 2 <= n {
+        let xf = _mm_add_pd(xv, half_px);
+        let rx = _mm_div_pd(_mm_sub_pd(xf, half_w_v), focal_v);
+        let dxv = _mm_add_pd(cos_v, _mm_mul_pd(rx, sin_v));
+        let dyv = _mm_sub_pd(sin_v, _mm_mul_pd(rx, cos_v));
+        _mm_storeu_pd(out_x.as_mut_ptr().add(x), dxv);
+        _mm_storeu_pd(out_y.as_mut_ptr().add(x), dyv);
+        xv = _mm_add_pd(xv, two);
+        x += 2;
+    }
+    while x < n {
+        let rx = (((x as f64) + 0.5) - half_w) / focal_x;
+        out_x[x] = cos_a + rx * sin_a;
+        out_y[x] = sin_a - rx * cos_a;
+        x += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+pub(crate) unsafe fn prepare_directions_avx(
+    out_x: &mut [f64],
+    out_y: &mut [f64],
+    half_w: f64,
+    focal_x: f64,
+    cos_a: f64,
+    sin_a: f64,
+) {
+    use std::arch::x86_64::*;
+    let n = out_x.len().min(out_y.len());
+    debug_assert_eq!(out_x.len(), out_y.len());
+    let four = _mm256_set1_pd(4.0);
+    let half_px = _mm256_set1_pd(0.5);
+    let half_w_v = _mm256_set1_pd(half_w);
+    let focal_v = _mm256_set1_pd(focal_x);
+    let cos_v = _mm256_set1_pd(cos_a);
+    let sin_v = _mm256_set1_pd(sin_a);
+    let mut xv = _mm256_set_pd(3.0, 2.0, 1.0, 0.0);
+    let mut x = 0usize;
+    while x + 4 <= n {
+        let xf = _mm256_add_pd(xv, half_px);
+        let rx = _mm256_div_pd(_mm256_sub_pd(xf, half_w_v), focal_v);
+        let dxv = _mm256_add_pd(cos_v, _mm256_mul_pd(rx, sin_v));
+        let dyv = _mm256_sub_pd(sin_v, _mm256_mul_pd(rx, cos_v));
+        _mm256_storeu_pd(out_x.as_mut_ptr().add(x), dxv);
+        _mm256_storeu_pd(out_y.as_mut_ptr().add(x), dyv);
+        xv = _mm256_add_pd(xv, four);
+        x += 4;
+    }
+    while x < n {
+        let rx = (((x as f64) + 0.5) - half_w) / focal_x;
+        out_x[x] = cos_a + rx * sin_a;
+        out_y[x] = sin_a - rx * cos_a;
+        x += 1;
+    }
+}
+
+pub(crate) unsafe fn prepare_sky_cols_linear_scalar(
+    out: &mut [usize],
+    half_w: f64,
+    angle_per_col: f64,
+    angle_rad: f64,
+    sky_width: usize,
+    flip_mode: u8,
+) {
+    debug_assert!(sky_width > 0);
+    for (x, slot) in out.iter_mut().enumerate() {
+        *slot = wrap_sky_col(
+            sky_linear_u(x, half_w, angle_per_col, angle_rad),
+            sky_width,
+            flip_mode,
+        );
+    }
+}
+
+pub(crate) unsafe fn prepare_sky_cols_theta_scalar(
+    out: &mut [usize],
+    theta: &[f64],
+    angle_rad: f64,
+    sky_width: usize,
+    flip_mode: u8,
+) {
+    debug_assert!(sky_width > 0);
+    let n = out.len().min(theta.len());
+    debug_assert_eq!(out.len(), theta.len());
+    for x in 0..n {
+        *out.get_unchecked_mut(x) =
+            wrap_sky_col(sky_theta_u(theta[x], angle_rad), sky_width, flip_mode);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+pub(crate) unsafe fn prepare_sky_cols_linear_sse41(
+    out: &mut [usize],
+    half_w: f64,
+    angle_per_col: f64,
+    angle_rad: f64,
+    sky_width: usize,
+    flip_mode: u8,
+) {
+    use std::arch::x86_64::*;
+    debug_assert!(sky_width > 0);
+    if !sky_width.is_power_of_two() {
+        return prepare_sky_cols_linear_scalar(
+            out,
+            half_w,
+            angle_per_col,
+            angle_rad,
+            sky_width,
+            flip_mode,
+        );
+    }
+    let half_px = _mm_set1_pd(0.5);
+    let half_w_v = _mm_set1_pd(half_w);
+    let per_col = _mm_set1_pd(angle_per_col);
+    let angle_v = _mm_set1_pd(angle_rad);
+    let tau = _mm_set1_pd(std::f64::consts::TAU);
+    let scale = _mm_set1_pd(1024.0);
+    let mut xv = _mm_set_pd(1.0, 0.0);
+    let two = _mm_set1_pd(2.0);
+    let mut x = 0usize;
+    let mut us = [0i32; 2];
+    while x + 2 <= out.len() {
+        let xf = _mm_add_pd(xv, half_px);
+        let col_angle = _mm_add_pd(
+            angle_v,
+            _mm_mul_pd(_mm_sub_pd(half_w_v, xf), per_col),
+        );
+        let uf = _mm_mul_pd(_mm_div_pd(col_angle, tau), scale);
+        let iv = _mm_cvttpd_epi32(_mm_floor_pd(uf));
+        _mm_storel_epi64(us.as_mut_ptr() as *mut __m128i, iv);
+        out[x] = wrap_sky_col(us[0], sky_width, flip_mode);
+        out[x + 1] = wrap_sky_col(us[1], sky_width, flip_mode);
+        xv = _mm_add_pd(xv, two);
+        x += 2;
+    }
+    while x < out.len() {
+        out[x] = wrap_sky_col(
+            sky_linear_u(x, half_w, angle_per_col, angle_rad),
+            sky_width,
+            flip_mode,
+        );
+        x += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+pub(crate) unsafe fn prepare_sky_cols_linear_avx(
+    out: &mut [usize],
+    half_w: f64,
+    angle_per_col: f64,
+    angle_rad: f64,
+    sky_width: usize,
+    flip_mode: u8,
+) {
+    use std::arch::x86_64::*;
+    debug_assert!(sky_width > 0);
+    if !sky_width.is_power_of_two() {
+        return prepare_sky_cols_linear_scalar(
+            out,
+            half_w,
+            angle_per_col,
+            angle_rad,
+            sky_width,
+            flip_mode,
+        );
+    }
+    let half_px = _mm256_set1_pd(0.5);
+    let half_w_v = _mm256_set1_pd(half_w);
+    let per_col = _mm256_set1_pd(angle_per_col);
+    let angle_v = _mm256_set1_pd(angle_rad);
+    let tau = _mm256_set1_pd(std::f64::consts::TAU);
+    let scale = _mm256_set1_pd(1024.0);
+    let mut xv = _mm256_set_pd(3.0, 2.0, 1.0, 0.0);
+    let four = _mm256_set1_pd(4.0);
+    let mut x = 0usize;
+    let mut us = [0i32; 4];
+    while x + 4 <= out.len() {
+        let xf = _mm256_add_pd(xv, half_px);
+        let col_angle = _mm256_add_pd(
+            angle_v,
+            _mm256_mul_pd(_mm256_sub_pd(half_w_v, xf), per_col),
+        );
+        let uf = _mm256_mul_pd(_mm256_div_pd(col_angle, tau), scale);
+        let iv = _mm256_cvttpd_epi32(_mm256_floor_pd(uf));
+        _mm_storeu_si128(us.as_mut_ptr() as *mut __m128i, iv);
+        for k in 0..4 {
+            out[x + k] = wrap_sky_col(us[k], sky_width, flip_mode);
+        }
+        xv = _mm256_add_pd(xv, four);
+        x += 4;
+    }
+    while x < out.len() {
+        out[x] = wrap_sky_col(
+            sky_linear_u(x, half_w, angle_per_col, angle_rad),
+            sky_width,
+            flip_mode,
+        );
+        x += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+pub(crate) unsafe fn prepare_sky_cols_theta_sse41(
+    out: &mut [usize],
+    theta: &[f64],
+    angle_rad: f64,
+    sky_width: usize,
+    flip_mode: u8,
+) {
+    use std::arch::x86_64::*;
+    debug_assert!(sky_width > 0);
+    let n = out.len().min(theta.len());
+    debug_assert_eq!(out.len(), theta.len());
+    if !sky_width.is_power_of_two() {
+        return prepare_sky_cols_theta_scalar(out, theta, angle_rad, sky_width, flip_mode);
+    }
+    let angle_v = _mm_set1_pd(angle_rad);
+    let tau = _mm_set1_pd(std::f64::consts::TAU);
+    let scale = _mm_set1_pd(1024.0);
+    let mut x = 0usize;
+    let mut us = [0i32; 2];
+    while x + 2 <= n {
+        let tv = _mm_loadu_pd(theta.as_ptr().add(x));
+        let col_angle = _mm_sub_pd(angle_v, tv);
+        let uf = _mm_mul_pd(_mm_div_pd(col_angle, tau), scale);
+        let iv = _mm_cvttpd_epi32(_mm_floor_pd(uf));
+        _mm_storel_epi64(us.as_mut_ptr() as *mut __m128i, iv);
+        out[x] = wrap_sky_col(us[0], sky_width, flip_mode);
+        out[x + 1] = wrap_sky_col(us[1], sky_width, flip_mode);
+        x += 2;
+    }
+    while x < n {
+        out[x] = wrap_sky_col(sky_theta_u(theta[x], angle_rad), sky_width, flip_mode);
+        x += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+pub(crate) unsafe fn prepare_sky_cols_theta_avx(
+    out: &mut [usize],
+    theta: &[f64],
+    angle_rad: f64,
+    sky_width: usize,
+    flip_mode: u8,
+) {
+    use std::arch::x86_64::*;
+    debug_assert!(sky_width > 0);
+    let n = out.len().min(theta.len());
+    debug_assert_eq!(out.len(), theta.len());
+    if !sky_width.is_power_of_two() {
+        return prepare_sky_cols_theta_scalar(out, theta, angle_rad, sky_width, flip_mode);
+    }
+    let angle_v = _mm256_set1_pd(angle_rad);
+    let tau = _mm256_set1_pd(std::f64::consts::TAU);
+    let scale = _mm256_set1_pd(1024.0);
+    let mut x = 0usize;
+    let mut us = [0i32; 4];
+    while x + 4 <= n {
+        let tv = _mm256_loadu_pd(theta.as_ptr().add(x));
+        let col_angle = _mm256_sub_pd(angle_v, tv);
+        let uf = _mm256_mul_pd(_mm256_div_pd(col_angle, tau), scale);
+        let iv = _mm256_cvttpd_epi32(_mm256_floor_pd(uf));
+        _mm_storeu_si128(us.as_mut_ptr() as *mut __m128i, iv);
+        for k in 0..4 {
+            out[x + k] = wrap_sky_col(us[k], sky_width, flip_mode);
+        }
+        x += 4;
+    }
+    while x < n {
+        out[x] = wrap_sky_col(sky_theta_u(theta[x], angle_rad), sky_width, flip_mode);
+        x += 1;
+    }
+}
+
+pub(crate) unsafe fn prepare_sky_col_offsets_scalar(
+    sky_col: &[usize],
+    sky_height: usize,
+    out: &mut [u32],
+) {
+    let n = out.len().min(sky_col.len());
+    debug_assert_eq!(out.len(), sky_col.len());
+    for i in 0..n {
+        out[i] = (sky_col[i] * sky_height) as u32;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+pub(crate) unsafe fn prepare_sky_col_offsets_sse41(
+    sky_col: &[usize],
+    sky_height: usize,
+    out: &mut [u32],
+) {
+    use std::arch::x86_64::*;
+    let n = out.len().min(sky_col.len());
+    debug_assert_eq!(out.len(), sky_col.len());
+    let height_v = _mm_set1_epi32(sky_height as u32 as i32);
+    let src = sky_col.as_ptr();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let p0 = _mm_shuffle_epi32::<0x88>(_mm_loadu_si128(src.add(i) as *const __m128i));
+        let p1 = _mm_shuffle_epi32::<0x88>(_mm_loadu_si128(src.add(i + 2) as *const __m128i));
+        let v = _mm_unpacklo_epi64(p0, p1);
+        let r = _mm_mullo_epi32(v, height_v);
+        _mm_storeu_si128(out.as_mut_ptr().add(i) as *mut __m128i, r);
+        i += 4;
+    }
+    while i < n {
+        out[i] = (sky_col[i] * sky_height) as u32;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn prepare_sky_col_offsets_avx2(
+    sky_col: &[usize],
+    sky_height: usize,
+    out: &mut [u32],
+) {
+    use std::arch::x86_64::*;
+    let n = out.len().min(sky_col.len());
+    debug_assert_eq!(out.len(), sky_col.len());
+    let height_v = _mm256_set1_epi32(sky_height as u32 as i32);
+    let src = sky_col.as_ptr();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let p0 = _mm_shuffle_epi32::<0x88>(_mm_loadu_si128(src.add(i) as *const __m128i));
+        let p1 = _mm_shuffle_epi32::<0x88>(_mm_loadu_si128(src.add(i + 2) as *const __m128i));
+        let p2 = _mm_shuffle_epi32::<0x88>(_mm_loadu_si128(src.add(i + 4) as *const __m128i));
+        let p3 = _mm_shuffle_epi32::<0x88>(_mm_loadu_si128(src.add(i + 6) as *const __m128i));
+        let lo = _mm_unpacklo_epi64(p0, p1);
+        let hi = _mm_unpacklo_epi64(p2, p3);
+        let v = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), hi);
+        let r = _mm256_mullo_epi32(v, height_v);
+        _mm256_storeu_si256(out.as_mut_ptr().add(i) as *mut __m256i, r);
+        i += 8;
+    }
+    while i < n {
+        out[i] = (sky_col[i] * sky_height) as u32;
+        i += 1;
+    }
+}
+
+pub(crate) unsafe fn prepare_inv_dy_scalar(
+    out_ceil: &mut [f64],
+    out_floor: &mut [f64],
+    half_h: f64,
+    focal_y: f64,
+) {
+    let n = out_ceil.len().min(out_floor.len());
+    debug_assert_eq!(out_ceil.len(), out_floor.len());
+    for y in 0..n {
+        let yf = (y as f64) + 0.5;
+        let dy_c = half_h - yf;
+        let dy_f = yf - half_h;
+        out_ceil[y] = if dy_c > 0.0 { focal_y / dy_c } else { 0.0 };
+        out_floor[y] = if dy_f > 0.0 { focal_y / dy_f } else { 0.0 };
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+pub(crate) unsafe fn prepare_inv_dy_sse2(
+    out_ceil: &mut [f64],
+    out_floor: &mut [f64],
+    half_h: f64,
+    focal_y: f64,
+) {
+    use std::arch::x86_64::*;
+    let n = out_ceil.len().min(out_floor.len());
+    debug_assert_eq!(out_ceil.len(), out_floor.len());
+    let zero = _mm_setzero_pd();
+    let half_px = _mm_set1_pd(0.5);
+    let two = _mm_set1_pd(2.0);
+    let half_h_v = _mm_set1_pd(half_h);
+    let focal_v = _mm_set1_pd(focal_y);
+    let mut yv = _mm_set_pd(1.0, 0.0);
+    let mut y = 0usize;
+    while y + 2 <= n {
+        let yf = _mm_add_pd(yv, half_px);
+        let dy_c = _mm_sub_pd(half_h_v, yf);
+        let dy_f = _mm_sub_pd(yf, half_h_v);
+        let inv_c = _mm_and_pd(_mm_div_pd(focal_v, dy_c), _mm_cmpgt_pd(dy_c, zero));
+        let inv_f = _mm_and_pd(_mm_div_pd(focal_v, dy_f), _mm_cmpgt_pd(dy_f, zero));
+        _mm_storeu_pd(out_ceil.as_mut_ptr().add(y), inv_c);
+        _mm_storeu_pd(out_floor.as_mut_ptr().add(y), inv_f);
+        yv = _mm_add_pd(yv, two);
+        y += 2;
+    }
+    while y < n {
+        let yf = (y as f64) + 0.5;
+        let dy_c = half_h - yf;
+        let dy_f = yf - half_h;
+        out_ceil[y] = if dy_c > 0.0 { focal_y / dy_c } else { 0.0 };
+        out_floor[y] = if dy_f > 0.0 { focal_y / dy_f } else { 0.0 };
+        y += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+pub(crate) unsafe fn prepare_inv_dy_avx(
+    out_ceil: &mut [f64],
+    out_floor: &mut [f64],
+    half_h: f64,
+    focal_y: f64,
+) {
+    use std::arch::x86_64::*;
+    let n = out_ceil.len().min(out_floor.len());
+    debug_assert_eq!(out_ceil.len(), out_floor.len());
+    let zero = _mm256_setzero_pd();
+    let half_px = _mm256_set1_pd(0.5);
+    let four = _mm256_set1_pd(4.0);
+    let half_h_v = _mm256_set1_pd(half_h);
+    let focal_v = _mm256_set1_pd(focal_y);
+    let mut yv = _mm256_set_pd(3.0, 2.0, 1.0, 0.0);
+    let mut y = 0usize;
+    while y + 4 <= n {
+        let yf = _mm256_add_pd(yv, half_px);
+        let dy_c = _mm256_sub_pd(half_h_v, yf);
+        let dy_f = _mm256_sub_pd(yf, half_h_v);
+        let inv_c = _mm256_and_pd(
+            _mm256_div_pd(focal_v, dy_c),
+            _mm256_cmp_pd::<_CMP_GT_OQ>(dy_c, zero),
+        );
+        let inv_f = _mm256_and_pd(
+            _mm256_div_pd(focal_v, dy_f),
+            _mm256_cmp_pd::<_CMP_GT_OQ>(dy_f, zero),
+        );
+        _mm256_storeu_pd(out_ceil.as_mut_ptr().add(y), inv_c);
+        _mm256_storeu_pd(out_floor.as_mut_ptr().add(y), inv_f);
+        yv = _mm256_add_pd(yv, four);
+        y += 4;
+    }
+    while y < n {
+        let yf = (y as f64) + 0.5;
+        let dy_c = half_h - yf;
+        let dy_f = yf - half_h;
+        out_ceil[y] = if dy_c > 0.0 { focal_y / dy_c } else { 0.0 };
+        out_floor[y] = if dy_f > 0.0 { focal_y / dy_f } else { 0.0 };
+        y += 1;
+    }
+}
+
+pub(crate) unsafe fn max_dir_scalar(dir_x: &[f64], dir_y: &[f64]) -> f64 {
+    let n = dir_x.len().min(dir_y.len());
+    debug_assert_eq!(dir_x.len(), dir_y.len());
+    let mut max = 1.0_f64;
+    for i in 0..n {
+        let v = (dir_x[i] * dir_x[i] + dir_y[i] * dir_y[i]).sqrt();
+        max = max.max(v);
+    }
+    max
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+pub(crate) unsafe fn max_dir_sse2(dir_x: &[f64], dir_y: &[f64]) -> f64 {
+    use std::arch::x86_64::*;
+    let n = dir_x.len().min(dir_y.len());
+    debug_assert_eq!(dir_x.len(), dir_y.len());
+    let mut acc = _mm_set1_pd(1.0);
+    let mut i = 0usize;
+    while i + 2 <= n {
+        let dx = _mm_loadu_pd(dir_x.as_ptr().add(i));
+        let dy = _mm_loadu_pd(dir_y.as_ptr().add(i));
+        let r2 = _mm_add_pd(_mm_mul_pd(dx, dx), _mm_mul_pd(dy, dy));
+        acc = _mm_max_pd(acc, _mm_sqrt_pd(r2));
+        i += 2;
+    }
+    let mut lanes = [0.0f64; 2];
+    _mm_storeu_pd(lanes.as_mut_ptr(), acc);
+    let mut max = 1.0_f64;
+    for lane in lanes {
+        max = max.max(lane);
+    }
+    while i < n {
+        let v = (dir_x[i] * dir_x[i] + dir_y[i] * dir_y[i]).sqrt();
+        max = max.max(v);
+        i += 1;
+    }
+    max
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+pub(crate) unsafe fn max_dir_avx(dir_x: &[f64], dir_y: &[f64]) -> f64 {
+    use std::arch::x86_64::*;
+    let n = dir_x.len().min(dir_y.len());
+    debug_assert_eq!(dir_x.len(), dir_y.len());
+    let mut acc = _mm256_set1_pd(1.0);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let dx = _mm256_loadu_pd(dir_x.as_ptr().add(i));
+        let dy = _mm256_loadu_pd(dir_y.as_ptr().add(i));
+        let r2 = _mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy));
+        acc = _mm256_max_pd(acc, _mm256_sqrt_pd(r2));
+        i += 4;
+    }
+    let mut lanes = [0.0f64; 4];
+    _mm256_storeu_pd(lanes.as_mut_ptr(), acc);
+    let mut max = 1.0_f64;
+    for lane in lanes {
+        max = max.max(lane);
+    }
+    while i < n {
+        let v = (dir_x[i] * dir_x[i] + dir_y[i] * dir_y[i]).sqrt();
+        max = max.max(v);
+        i += 1;
+    }
+    max
+}
+
 impl PlaneScratch {
     fn prepare_directions(
         &mut self,
@@ -4341,10 +6533,18 @@ impl PlaneScratch {
         self.dir_y.clear();
         self.dir_x.reserve(render_width);
         self.dir_y.reserve(render_width);
-        for x in 0..render_width {
-            let rx = (((x as f64) + 0.5) - half_w) / focal_x;
-            self.dir_x.push(cos_a + rx * sin_a);
-            self.dir_y.push(sin_a - rx * cos_a);
+        self.dir_x.resize(render_width, 0.0);
+        self.dir_y.resize(render_width, 0.0);
+        // SAFETY: pure f64 coordinate fill over both equally sized buffers.
+        unsafe {
+            (simd::dispatch().prepare_directions)(
+                &mut self.dir_x,
+                &mut self.dir_y,
+                half_w,
+                focal_x,
+                cos_a,
+                sin_a,
+            );
         }
     }
 
@@ -4431,35 +6631,39 @@ impl PlaneScratch {
             }
         }
 
-        let pow2 = sky_width.is_power_of_two();
-        let mask = sky_width - 1;
-        let sky_width_i32 = sky_width as i32;
-        for x in 0..render_width {
-            let col_angle = match projection {
-                SkyProjection::Linear => {
-                    angle_rad + (half_w - ((x as f64) + 0.5)) * angle_per_col
+        self.sky_col.resize(render_width, 0);
+        let flip_mode = match transfer_flip {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        };
+        let d = simd::dispatch();
+        match projection {
+            SkyProjection::Linear => {
+                // SAFETY: pure column computation writing `render_width` entries.
+                unsafe {
+                    (d.prepare_sky_cols_linear)(
+                        &mut self.sky_col,
+                        half_w,
+                        angle_per_col,
+                        angle_rad,
+                        sky_width,
+                        flip_mode,
+                    );
                 }
-                SkyProjection::Cylindrical | SkyProjection::Vanilla => {
-                    angle_rad - self.sky_theta[x]
+            }
+            SkyProjection::Cylindrical | SkyProjection::Vanilla => {
+                // SAFETY: `sky_theta` holds `render_width` geometry entries.
+                unsafe {
+                    (d.prepare_sky_cols_theta)(
+                        &mut self.sky_col,
+                        &self.sky_theta,
+                        angle_rad,
+                        sky_width,
+                        flip_mode,
+                    );
                 }
-            };
-            let u = floor_to_i32((col_angle / std::f64::consts::TAU) * 1024.0);
-            let col = if let Some(flip) = transfer_flip {
-                let mut u10 = (u as u32) & 1023;
-                if flip {
-                    u10 ^= 1023;
-                }
-                if pow2 {
-                    (u10 as usize) & mask
-                } else {
-                    (u10 as usize) % sky_width
-                }
-            } else if pow2 {
-                ((u as u32) as usize) & mask
-            } else {
-                u.rem_euclid(sky_width_i32) as usize
-            };
-            self.sky_col.push(col);
+            }
         }
     }
 
@@ -4473,8 +6677,14 @@ impl PlaneScratch {
         self.sky_col_offset_key = Some(key);
         self.sky_col_offset.clear();
         self.sky_col_offset.reserve(self.sky_col.len());
-        for &col in &self.sky_col {
-            self.sky_col_offset.push((col * sky_height) as u32);
+        self.sky_col_offset.resize(self.sky_col.len(), 0);
+        // SAFETY: output buffer has exactly `sky_col.len()` entries.
+        unsafe {
+            (simd::dispatch().prepare_sky_col_offsets)(
+                &self.sky_col,
+                sky_height,
+                &mut self.sky_col_offset,
+            );
         }
     }
 
@@ -4489,12 +6699,16 @@ impl PlaneScratch {
         self.inv_dy_floor.clear();
         self.inv_dy_ceil.reserve(view_h);
         self.inv_dy_floor.reserve(view_h);
-        for y in 0..view_h {
-            let yf = (y as f64) + 0.5;
-            let dy_c = half_h - yf;
-            let dy_f = yf - half_h;
-            self.inv_dy_ceil.push(if dy_c > 0.0 { focal_y / dy_c } else { 0.0 });
-            self.inv_dy_floor.push(if dy_f > 0.0 { focal_y / dy_f } else { 0.0 });
+        self.inv_dy_ceil.resize(view_h, 0.0);
+        self.inv_dy_floor.resize(view_h, 0.0);
+        // SAFETY: both outputs hold exactly `view_h` f64 slots.
+        unsafe {
+            (simd::dispatch().prepare_inv_dy)(
+                &mut self.inv_dy_ceil,
+                &mut self.inv_dy_floor,
+                half_h,
+                focal_y,
+            );
         }
     }
 
@@ -4516,11 +6730,83 @@ impl PlaneScratch {
     }
 }
 
+/// Return the first column index `>= x` and `<= end_x` whose raw packed column
+/// differs from `prev`, or `end_x + 1` if every remaining column matches.
+pub(crate) unsafe fn visplane_skip_scalar(
+    cols: &[u32],
+    mut x: usize,
+    end_x: usize,
+    prev: u32,
+) -> usize {
+    if x > end_x {
+        return end_x + 1;
+    }
+    while x <= end_x {
+        if *cols.get_unchecked(x + 1) != prev {
+            return x;
+        }
+        x += 1;
+    }
+    end_x + 1
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+pub(crate) unsafe fn visplane_skip_sse2(
+    cols: &[u32],
+    mut x: usize,
+    end_x: usize,
+    prev: u32,
+) -> usize {
+    use std::arch::x86_64::*;
+    if x > end_x {
+        return end_x + 1;
+    }
+    let v_prev = _mm_set1_epi32(prev as i32);
+    let ptr = cols.as_ptr();
+    while x + 3 <= end_x {
+        let v = _mm_loadu_si128(ptr.add(x + 1) as *const __m128i);
+        let eq = _mm_cmpeq_epi32(v, v_prev);
+        let mask = _mm_movemask_ps(_mm_castsi128_ps(eq)) as u32;
+        if mask != 0xF {
+            return x + ((!mask) & 0xF).trailing_zeros() as usize;
+        }
+        x += 4;
+    }
+    visplane_skip_scalar(cols, x, end_x, prev)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn visplane_skip_avx2(
+    cols: &[u32],
+    mut x: usize,
+    end_x: usize,
+    prev: u32,
+) -> usize {
+    use std::arch::x86_64::*;
+    if x > end_x {
+        return end_x + 1;
+    }
+    let v_prev = _mm256_set1_epi32(prev as i32);
+    let ptr = cols.as_ptr();
+    while x + 7 <= end_x {
+        let v = _mm256_loadu_si256(ptr.add(x + 1) as *const __m256i);
+        let eq = _mm256_cmpeq_epi32(v, v_prev);
+        let mask = _mm256_movemask_ps(_mm256_castsi256_ps(eq)) as u32;
+        if mask != 0xFF {
+            return x + ((!mask) & 0xFF).trailing_zeros() as usize;
+        }
+        x += 8;
+    }
+    visplane_skip_sse2(cols, x, end_x, prev)
+}
+
 /// Vanilla Doom `R_MakeSpans` (`doom_og/r_plane.c:130-166`) linear column
 /// sweep over `start_x..=end_x` using interleaved `cols: &[u32]` (`(top, bot)`).
 /// Converts per-column intervals directly into maximal horizontal spans
-/// `(y, xs, xe)` (inclusive `xs..=xe`); repeated columns and empty gaps skip
-/// unpacking via a single `u32` compare (`raw == prev_raw`).
+/// `(y, xs, xe)` (inclusive `xs..=xe`); repeated columns and empty gaps are
+/// skipped by the active SIMD run-skipper (`raw == prev_raw`).
 #[inline]
 fn for_each_visplane_span(
     cols: &[u32],
@@ -4530,14 +6816,18 @@ fn for_each_visplane_span(
     spanstart: &mut [u32],
     mut emit: impl FnMut(usize, usize, usize),
 ) {
+    let skip = simd::dispatch().visplane_skip;
     let mut prev_raw = VISPLANE_COL_EMPTY;
     let mut t1 = 0usize;
     let mut b1 = 0usize;
-    for x in start_x..=end_x {
-        let raw = cols[x + 1];
-        if raw == prev_raw {
-            continue;
+    let mut x = start_x;
+    while x <= end_x {
+        // SAFETY: `cols[x + 1]` is valid over the caller's `start_x..=end_x`.
+        x = unsafe { skip(cols, x, end_x, prev_raw) };
+        if x > end_x {
+            break;
         }
+        let raw = cols[x + 1];
         prev_raw = raw;
         let (t2, b2) = if raw == VISPLANE_COL_EMPTY {
             (0, 0)
@@ -4553,6 +6843,7 @@ fn for_each_visplane_span(
             }
         };
         if t1 == t2 && b1 == b2 {
+            x += 1;
             continue;
         }
         if t1 < b1 {
@@ -4589,6 +6880,7 @@ fn for_each_visplane_span(
         }
         t1 = t2;
         b1 = b2;
+        x += 1;
     }
     if t1 < b1 {
         for y in t1..b1 {
@@ -4646,15 +6938,14 @@ fn scale_f64_to_f32_floor(v: f64) -> f32 {
     }
 }
 
-/// Compact 8-byte broadphase entry stored in `DrawSegGrid::buckets`.
-/// `scale_hi` is a conservative upper bound on `ds.scale1.max(ds.scale2)` (or
-/// `f32::INFINITY` for masked drawsegs, which must still be tested when behind
-/// a sprite), letting `query` reject distant background drawsegs sequentially
-/// before random `drawsegs` loads or `seen` bitset writes.
-#[derive(Clone, Copy)]
-struct DrawSegGridEntry {
-    ds_idx: u32,
-    scale_hi: f32,
+/// SoA bucket storage for the broadphase grid. `scale_hi` is a conservative
+/// upper bound on `ds.scale1.max(ds.scale2)` (or `f32::INFINITY` for masked
+/// drawsegs, which must still be tested when behind a sprite), letting `query`
+/// reject distant background drawsegs before `drawsegs` loads or `seen` writes.
+#[derive(Default)]
+struct DrawSegGridBucket {
+    ds_idx: Vec<u32>,
+    scale_hi: Vec<f32>,
 }
 
 /// Per-frame screen-x bucket index over drawsegs (or masked drawsegs). Queries
@@ -4662,11 +6953,266 @@ struct DrawSegGridEntry {
 /// original overlap/distance/clip checks and drawseg order.
 #[derive(Default)]
 struct DrawSegGrid {
-    buckets: Vec<Vec<DrawSegGridEntry>>,
+    buckets: Vec<DrawSegGridBucket>,
     /// Reusable drawseg-id bitset used by `query` to deduplicate without
     /// sorting the concatenated bucket lists.
     seen: Vec<u64>,
     index_count: usize,
+}
+
+pub(crate) type DrawSegFilterOutFn =
+    unsafe fn(scale_hi: &[f32], ds_idx: &[u32], min_scale: f32, out: &mut Vec<u32>);
+
+pub(crate) type DrawSegFilterSeenFn = unsafe fn(
+    scale_hi: &[f32],
+    ds_idx: &[u32],
+    min_scale: f32,
+    seen: &mut [u64],
+    index_count: usize,
+) -> (usize, usize);
+
+pub(crate) unsafe fn drawseg_filter_out_scalar(
+    scale_hi: &[f32],
+    ds_idx: &[u32],
+    min_scale: f32,
+    out: &mut Vec<u32>,
+) {
+    debug_assert_eq!(scale_hi.len(), ds_idx.len());
+    for i in 0..scale_hi.len() {
+        if scale_hi[i] >= min_scale {
+            out.push(ds_idx[i]);
+        }
+    }
+}
+
+pub(crate) unsafe fn drawseg_filter_seen_scalar(
+    scale_hi: &[f32],
+    ds_idx: &[u32],
+    min_scale: f32,
+    seen: &mut [u64],
+    index_count: usize,
+) -> (usize, usize) {
+    debug_assert_eq!(scale_hi.len(), ds_idx.len());
+    let mut min_word = usize::MAX;
+    let mut max_word = 0usize;
+    for i in 0..scale_hi.len() {
+        if scale_hi[i] >= min_scale {
+            let idx = ds_idx[i] as usize;
+            if idx < index_count {
+                let w = idx >> 6;
+                seen[w] |= 1u64 << (idx & 63);
+                if w < min_word {
+                    min_word = w;
+                }
+                if w > max_word {
+                    max_word = w;
+                }
+            }
+        }
+    }
+    (min_word, max_word)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+pub(crate) unsafe fn drawseg_filter_out_sse2(
+    scale_hi: &[f32],
+    ds_idx: &[u32],
+    min_scale: f32,
+    out: &mut Vec<u32>,
+) {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(scale_hi.len(), ds_idx.len());
+    let n = scale_hi.len();
+    if n < 4 {
+        return drawseg_filter_out_scalar(scale_hi, ds_idx, min_scale, out);
+    }
+    let v_min = _mm_set1_ps(min_scale);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n` and `ds_idx.len() == n`.
+        let v = _mm_loadu_ps(scale_hi.as_ptr().add(i));
+        let cmp = _mm_cmp_ps::<_CMP_GE_OQ>(v, v_min);
+        let mut bits = _mm_movemask_ps(cmp) as u32;
+        if bits == 0xF {
+            out.extend_from_slice(&ds_idx[i..i + 4]);
+        } else {
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                out.push(ds_idx[i + bit]);
+            }
+        }
+        i += 4;
+    }
+    while i < n {
+        if scale_hi[i] >= min_scale {
+            out.push(ds_idx[i]);
+        }
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+pub(crate) unsafe fn drawseg_filter_out_avx(
+    scale_hi: &[f32],
+    ds_idx: &[u32],
+    min_scale: f32,
+    out: &mut Vec<u32>,
+) {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(scale_hi.len(), ds_idx.len());
+    let n = scale_hi.len();
+    if n < 8 {
+        return drawseg_filter_out_scalar(scale_hi, ds_idx, min_scale, out);
+    }
+    let v_min = _mm256_set1_ps(min_scale);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n` and `ds_idx.len() == n`.
+        let v = _mm256_loadu_ps(scale_hi.as_ptr().add(i));
+        let cmp = _mm256_cmp_ps::<_CMP_GE_OQ>(v, v_min);
+        let mut bits = _mm256_movemask_ps(cmp) as u32;
+        if bits == 0xFF {
+            out.extend_from_slice(&ds_idx[i..i + 8]);
+        } else {
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                out.push(ds_idx[i + bit]);
+            }
+        }
+        i += 8;
+    }
+    while i < n {
+        if scale_hi[i] >= min_scale {
+            out.push(ds_idx[i]);
+        }
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+pub(crate) unsafe fn drawseg_filter_seen_sse2(
+    scale_hi: &[f32],
+    ds_idx: &[u32],
+    min_scale: f32,
+    seen: &mut [u64],
+    index_count: usize,
+) -> (usize, usize) {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(scale_hi.len(), ds_idx.len());
+    let n = scale_hi.len();
+    if n < 4 {
+        return drawseg_filter_seen_scalar(scale_hi, ds_idx, min_scale, seen, index_count);
+    }
+    let v_min = _mm_set1_ps(min_scale);
+    let mut min_word = usize::MAX;
+    let mut max_word = 0usize;
+    macro_rules! mark_bit {
+        ($i:expr) => {{
+            let idx = ds_idx[$i] as usize;
+            if idx < index_count {
+                let w = idx >> 6;
+                seen[w] |= 1u64 << (idx & 63);
+                if w < min_word {
+                    min_word = w;
+                }
+                if w > max_word {
+                    max_word = w;
+                }
+            }
+        }};
+    }
+    let mut i = 0usize;
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n` and `ds_idx.len() == n`.
+        let v = _mm_loadu_ps(scale_hi.as_ptr().add(i));
+        let cmp = _mm_cmp_ps::<_CMP_GE_OQ>(v, v_min);
+        let mut bits = _mm_movemask_ps(cmp) as u32;
+        if bits == 0xF {
+            for k in 0..4 {
+                mark_bit!(i + k);
+            }
+        } else {
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                mark_bit!(i + bit);
+            }
+        }
+        i += 4;
+    }
+    while i < n {
+        if scale_hi[i] >= min_scale {
+            mark_bit!(i);
+        }
+        i += 1;
+    }
+    (min_word, max_word)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+pub(crate) unsafe fn drawseg_filter_seen_avx(
+    scale_hi: &[f32],
+    ds_idx: &[u32],
+    min_scale: f32,
+    seen: &mut [u64],
+    index_count: usize,
+) -> (usize, usize) {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(scale_hi.len(), ds_idx.len());
+    let n = scale_hi.len();
+    if n < 8 {
+        return drawseg_filter_seen_scalar(scale_hi, ds_idx, min_scale, seen, index_count);
+    }
+    let v_min = _mm256_set1_ps(min_scale);
+    let mut min_word = usize::MAX;
+    let mut max_word = 0usize;
+    macro_rules! mark_bit {
+        ($i:expr) => {{
+            let idx = ds_idx[$i] as usize;
+            if idx < index_count {
+                let w = idx >> 6;
+                seen[w] |= 1u64 << (idx & 63);
+                if w < min_word {
+                    min_word = w;
+                }
+                if w > max_word {
+                    max_word = w;
+                }
+            }
+        }};
+    }
+    let mut i = 0usize;
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n` and `ds_idx.len() == n`.
+        let v = _mm256_loadu_ps(scale_hi.as_ptr().add(i));
+        let cmp = _mm256_cmp_ps::<_CMP_GE_OQ>(v, v_min);
+        let mut bits = _mm256_movemask_ps(cmp) as u32;
+        if bits == 0xFF {
+            for k in 0..8 {
+                mark_bit!(i + k);
+            }
+        } else {
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                mark_bit!(i + bit);
+            }
+        }
+        i += 8;
+    }
+    while i < n {
+        if scale_hi[i] >= min_scale {
+            mark_bit!(i);
+        }
+        i += 1;
+    }
+    (min_word, max_word)
 }
 
 impl DrawSegGrid {
@@ -4676,16 +7222,18 @@ impl DrawSegGrid {
         self.index_count = drawsegs.len();
         if render_width == 0 {
             for cell in &mut self.buckets {
-                cell.clear();
+                cell.ds_idx.clear();
+                cell.scale_hi.clear();
             }
             return;
         }
         let desired = (render_width + Self::BUCKET_WIDTH - 1) / Self::BUCKET_WIDTH;
         if self.buckets.len() < desired {
-            self.buckets.resize_with(desired, Vec::new);
+            self.buckets.resize_with(desired, DrawSegGridBucket::default);
         }
         for cell in self.buckets.iter_mut().take(desired) {
-            cell.clear();
+            cell.ds_idx.clear();
+            cell.scale_hi.clear();
         }
         let max_x = render_width as i32 - 1;
         for (idx, ds) in drawsegs.iter().enumerate() {
@@ -4709,14 +7257,12 @@ impl DrawSegGrid {
             } else {
                 scale_f64_to_f32_ceil(ds.scale1.max(ds.scale2))
             };
-            let entry = DrawSegGridEntry {
-                ds_idx: idx as u32,
-                scale_hi,
-            };
             let b0 = (x1 as usize) / Self::BUCKET_WIDTH;
             let b1 = (x2 as usize) / Self::BUCKET_WIDTH;
             for b in b0..=b1.min(desired - 1) {
-                self.buckets[b].push(entry);
+                let bucket = &mut self.buckets[b];
+                bucket.ds_idx.push(idx as u32);
+                bucket.scale_hi.push(scale_hi);
             }
         }
     }
@@ -4746,45 +7292,59 @@ impl DrawSegGrid {
         }
         let b1 = ((x2 as usize) / Self::BUCKET_WIDTH).min(last_bucket);
         let min_scale_f32 = scale_f64_to_f32_floor(min_scale);
+        let d = simd::dispatch();
         // Each bucket is populated in strictly ascending drawseg index order,
         // so single-bucket queries need no deduplication or bitset scan.
         if b0 == b1 {
-            for &entry in &self.buckets[b0] {
-                if entry.scale_hi >= min_scale_f32 {
-                    out.push(entry.ds_idx);
-                }
+            let bucket = &self.buckets[b0];
+            // SAFETY: pure scale filter over equal-length SoA slices.
+            unsafe {
+                (d.drawseg_filter_out)(
+                    &bucket.scale_hi,
+                    &bucket.ds_idx,
+                    min_scale_f32,
+                    out,
+                );
             }
             return;
         }
         let words = (self.index_count + 63) / 64;
+        if words == 0 {
+            return;
+        }
         if self.seen.len() < words {
             self.seen.resize(words, 0);
         }
         let seen = &mut self.seen[..words];
-        let mut min_word = words;
+        let mut min_word = usize::MAX;
         let mut max_word = 0usize;
         let buckets = &self.buckets;
+        let index_count = self.index_count;
         for b in b0..=b1 {
-            for &entry in &buckets[b] {
-                if entry.scale_hi < min_scale_f32 {
-                    continue;
+            let bucket = &buckets[b];
+            // SAFETY: pure scale filter over equal-length SoA slices; `seen`
+            // has `(index_count + 63) / 64` words.
+            let (bucket_min, bucket_max) = unsafe {
+                (d.drawseg_filter_seen)(
+                    &bucket.scale_hi,
+                    &bucket.ds_idx,
+                    min_scale_f32,
+                    seen,
+                    index_count,
+                )
+            };
+            if bucket_min != usize::MAX {
+                if bucket_min < min_word {
+                    min_word = bucket_min;
                 }
-                let i = entry.ds_idx as usize;
-                if i < self.index_count {
-                    let w = i >> 6;
-                    seen[w] |= 1u64 << (i & 63);
-                    if w < min_word {
-                        min_word = w;
-                    }
-                    if w > max_word {
-                        max_word = w;
-                    }
+                if bucket_max > max_word {
+                    max_word = bucket_max;
                 }
             }
         }
         // Clear each touched word while draining so `self.seen` stays zeroed
         // between queries without an O(drawsegs) fill on every sprite.
-        if min_word <= max_word {
+        if min_word != usize::MAX {
             for wi in min_word..=max_word {
                 let mut bits = seen[wi];
                 seen[wi] = 0;
@@ -4947,14 +7507,13 @@ fn check_bbox_2corner(
     let dx2 = coords[cc[2]] - vx;
     let dy2 = coords[cc[3]] - vy;
 
-    let tz1 = dx1 * cos_a + dy1 * sin_a;
-    let tz2 = dx2 * cos_a + dy2 * sin_a;
+    // SAFETY: pure floating-point endpoint transform over validated coords.
+    let (tx1, tz1, tx2, tz2) =
+        unsafe { (simd::dispatch().seg_transform)(dx1, dy1, dx2, dy2, sin_a, cos_a) };
     // Both silhouette rays strictly behind camera => entire convex cone is behind.
     if tz1 < 0.0 && tz2 < 0.0 {
         return false;
     }
-    let tx1 = dx1 * sin_a - dy1 * cos_a;
-    let tx2 = dx2 * sin_a - dy2 * cos_a;
 
     const NEAR: f64 = 0.05;
     let half_w = (render_width as f64) * 0.5;
@@ -5004,25 +7563,123 @@ fn check_bbox_2corner(
 /// for `check_bbox` and `render_seg` without scanning `open_cols` bitset words.
 #[derive(Default)]
 struct SolidSegs {
-    ranges: Vec<(i32, i32)>,
+    /// Parallel SoA interval arrays, strictly sorted and non-adjacent.
+    first: Vec<i32>,
+    last: Vec<i32>,
+}
+
+pub(crate) type SolidOccludedFn =
+    unsafe fn(first: &[i32], last: &[i32], x1: i32, x2: i32) -> bool;
+
+/// First index `i` with `last[i] >= x1`, or `None` if no interval reaches
+/// `x1`. Takes the first matching interval exactly like the scalar loop.
+pub(crate) unsafe fn solid_occluded_scalar(
+    first: &[i32],
+    last: &[i32],
+    x1: i32,
+    x2: i32,
+) -> bool {
+    let n = last.len().min(first.len());
+    for i in 0..n {
+        if last[i] >= x1 {
+            return first[i] <= x1 && last[i] >= x2;
+        }
+    }
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+pub(crate) unsafe fn solid_occluded_sse2(
+    first: &[i32],
+    last: &[i32],
+    x1: i32,
+    x2: i32,
+) -> bool {
+    use std::arch::x86_64::*;
+    let n = last.len().min(first.len());
+    let last_ptr = last.as_ptr();
+    let first_ptr = first.as_ptr();
+    let v_x1 = _mm_set1_epi32(x1);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n` keeps the 4-lane load inside both slices.
+        let v_last = _mm_loadu_si128(last_ptr.add(i) as *const __m128i);
+        // `x1 > last` is the complement of `last >= x1`.
+        let lt = _mm_cmpgt_epi32(v_x1, v_last);
+        let lt_mask = _mm_movemask_ps(_mm_castsi128_ps(lt)) as u32;
+        let ge_mask = (!lt_mask) & 0xF;
+        if ge_mask != 0 {
+            let idx = i + ge_mask.trailing_zeros() as usize;
+            // SAFETY: `idx < i + 4 <= n`.
+            return *first_ptr.add(idx) <= x1 && *last_ptr.add(idx) >= x2;
+        }
+        i += 4;
+    }
+    while i < n {
+        // SAFETY: `i < n`.
+        let l = *last_ptr.add(i);
+        if l >= x1 {
+            return *first_ptr.add(i) <= x1 && l >= x2;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn solid_occluded_avx2(
+    first: &[i32],
+    last: &[i32],
+    x1: i32,
+    x2: i32,
+) -> bool {
+    use std::arch::x86_64::*;
+    let n = last.len().min(first.len());
+    let last_ptr = last.as_ptr();
+    let first_ptr = first.as_ptr();
+    let v_x1 = _mm256_set1_epi32(x1);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n` keeps the 8-lane load inside both slices.
+        let v_last = _mm256_loadu_si256(last_ptr.add(i) as *const __m256i);
+        let lt = _mm256_cmpgt_epi32(v_x1, v_last);
+        let lt_mask = _mm256_movemask_ps(_mm256_castsi256_ps(lt)) as u32;
+        let ge_mask = (!lt_mask) & 0xFF;
+        if ge_mask != 0 {
+            let idx = i + ge_mask.trailing_zeros() as usize;
+            // SAFETY: `idx < i + 8 <= n`.
+            return *first_ptr.add(idx) <= x1 && *last_ptr.add(idx) >= x2;
+        }
+        i += 8;
+    }
+    while i < n {
+        // SAFETY: `i < n`.
+        let l = *last_ptr.add(i);
+        if l >= x1 {
+            return *first_ptr.add(i) <= x1 && l >= x2;
+        }
+        i += 1;
+    }
+    false
 }
 
 impl SolidSegs {
     #[inline]
     fn clear(&mut self) {
-        self.ranges.clear();
+        self.first.clear();
+        self.last.clear();
     }
 
     /// Returns `true` iff every column in inclusive `[x1, x2]` is covered by a
     /// single merged solid interval (meaning no column in `x1..=x2` is open).
     #[inline]
     fn is_span_occluded(&self, x1: i32, x2: i32) -> bool {
-        for &(first, last) in &self.ranges {
-            if last >= x1 {
-                return first <= x1 && last >= x2;
-            }
-        }
-        false
+        debug_assert_eq!(self.first.len(), self.last.len());
+        // SAFETY: `first` and `last` are parallel arrays maintained at equal
+        // lengths by every mutator.
+        unsafe { (simd::dispatch().solid_occluded)(&self.first, &self.last, x1, x2) }
     }
 
     /// Merge inclusive closed interval `[x1, x2]` into the sorted,
@@ -5032,27 +7689,30 @@ impl SolidSegs {
         if x1 > x2 {
             return;
         }
-        let n = self.ranges.len();
+        let n = self.last.len();
         let mut i = 0;
-        while i < n && self.ranges[i].1 + 1 < x1 {
+        while i < n && self.last[i] + 1 < x1 {
             i += 1;
         }
-        if i == n || self.ranges[i].0 > x2 + 1 {
-            self.ranges.insert(i, (x1, x2));
+        if i == n || self.first[i] > x2 + 1 {
+            self.first.insert(i, x1);
+            self.last.insert(i, x2);
             return;
         }
-        let merged_first = self.ranges[i].0.min(x1);
-        let mut merged_last = self.ranges[i].1.max(x2);
+        let merged_first = self.first[i].min(x1);
+        let mut merged_last = self.last[i].max(x2);
         let mut j = i + 1;
-        while j < n && self.ranges[j].0 <= merged_last + 1 {
-            if self.ranges[j].1 > merged_last {
-                merged_last = self.ranges[j].1;
+        while j < n && self.first[j] <= merged_last + 1 {
+            if self.last[j] > merged_last {
+                merged_last = self.last[j];
             }
             j += 1;
         }
-        self.ranges[i] = (merged_first, merged_last);
+        self.first[i] = merged_first;
+        self.last[i] = merged_last;
         if j > i + 1 {
-            self.ranges.drain(i + 1..j);
+            self.first.drain(i + 1..j);
+            self.last.drain(i + 1..j);
         }
     }
 }
@@ -5869,10 +8529,858 @@ const DRAWSEG_COL_UNDRAWN: i16 = i16::MAX;
 /// 4 bytes (4x smaller cache footprint across 9k+ drawsegs); masked column
 /// distances live in the separate `drawseg_masked_dist` arena populated only
 /// for masked segs.
+#[repr(C)]
 #[derive(Clone, Copy)]
-struct DrawSegCol {
+pub(crate) struct DrawSegCol {
     top: i16,
     bot: i16,
+}
+const _: () = assert!(std::mem::size_of::<DrawSegCol>() == 4);
+
+pub(crate) type ClipMergeFn = unsafe fn(
+    cols: &[DrawSegCol],
+    cliptop: &mut [i32],
+    clipbot: &mut [i32],
+    clip_top: bool,
+    clip_bot: bool,
+    view_h: i32,
+) -> (u32, u32, u32);
+
+fn clip_merge_scalar_impl(
+    cols: &[DrawSegCol],
+    cliptop: &mut [i32],
+    clipbot: &mut [i32],
+    clip_top: bool,
+    clip_bot: bool,
+    view_h: i32,
+) -> (u32, u32, u32) {
+    const CLIP_UNSET: i32 = -2;
+    let mut unset_top_dec = 0u32;
+    let mut unset_bot_dec = 0u32;
+    let mut closed_inc = 0u32;
+    for i in 0..cols.len() {
+        let col = cols[i];
+        if col.top == DRAWSEG_COL_UNDRAWN {
+            continue;
+        }
+        let ds_top = col.top as i32;
+        let ds_bot = col.bot as i32;
+        let old_ct = cliptop[i];
+        let old_cb = clipbot[i];
+        if ds_top >= ds_bot {
+            if !sprite_col_closed(old_ct, old_cb, view_h) {
+                closed_inc += 1;
+            }
+            if old_ct == CLIP_UNSET {
+                unset_top_dec += 1;
+            }
+            if old_cb == CLIP_UNSET {
+                unset_bot_dec += 1;
+            }
+            cliptop[i] = view_h;
+            clipbot[i] = 0;
+            continue;
+        }
+        let mut new_ct = old_ct;
+        let mut new_cb = old_cb;
+        let mut changed = false;
+        if clip_top && old_ct == CLIP_UNSET {
+            new_ct = ds_top;
+            cliptop[i] = ds_top;
+            unset_top_dec += 1;
+            changed = true;
+        }
+        if clip_bot && old_cb == CLIP_UNSET {
+            new_cb = ds_bot;
+            clipbot[i] = ds_bot;
+            unset_bot_dec += 1;
+            changed = true;
+        }
+        if changed
+            && !sprite_col_closed(old_ct, old_cb, view_h)
+            && sprite_col_closed(new_ct, new_cb, view_h)
+        {
+            closed_inc += 1;
+        }
+    }
+    (unset_top_dec, unset_bot_dec, closed_inc)
+}
+
+pub(crate) unsafe fn clip_merge_scalar(
+    cols: &[DrawSegCol],
+    cliptop: &mut [i32],
+    clipbot: &mut [i32],
+    clip_top: bool,
+    clip_bot: bool,
+    view_h: i32,
+) -> (u32, u32, u32) {
+    debug_assert_eq!(cols.len(), cliptop.len());
+    debug_assert_eq!(cols.len(), clipbot.len());
+    clip_merge_scalar_impl(cols, cliptop, clipbot, clip_top, clip_bot, view_h)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+pub(crate) unsafe fn clip_merge_sse2(
+    cols: &[DrawSegCol],
+    cliptop: &mut [i32],
+    clipbot: &mut [i32],
+    clip_top: bool,
+    clip_bot: bool,
+    view_h: i32,
+) -> (u32, u32, u32) {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(cols.len(), cliptop.len());
+    debug_assert_eq!(cols.len(), clipbot.len());
+    let n = cols.len();
+    if n < 4 {
+        return clip_merge_scalar_impl(cols, cliptop, clipbot, clip_top, clip_bot, view_h);
+    }
+    let chunks = n & !3;
+    let all = _mm_set1_epi32(-1);
+    let zero = _mm_setzero_si128();
+    let unset = _mm_set1_epi32(-2);
+    let undrawn = _mm_set1_epi32(DRAWSEG_COL_UNDRAWN as i32);
+    let vh = _mm_set1_epi32(view_h);
+    let one = _mm_set1_epi32(1);
+    let ct_en = _mm_cmpeq_epi32(_mm_set1_epi32(clip_top as i32), one);
+    let cb_en = _mm_cmpeq_epi32(_mm_set1_epi32(clip_bot as i32), one);
+    let mut unset_top_dec = 0u32;
+    let mut unset_bot_dec = 0u32;
+    let mut closed_inc = 0u32;
+    macro_rules! closed_mask {
+        ($ct:expr, $cb:expr) => {{
+            let ct_unset = _mm_cmpeq_epi32($ct, unset);
+            let cb_unset = _mm_cmpeq_epi32($cb, unset);
+            let ct_not = _mm_andnot_si128(ct_unset, all);
+            let cb_not = _mm_andnot_si128(cb_unset, all);
+            let both = _mm_and_si128(ct_not, cb_not);
+            let ge = _mm_xor_si128(_mm_cmpgt_epi32($cb, $ct), all);
+            let t1 = _mm_and_si128(both, ge);
+            let t2 = _mm_xor_si128(_mm_cmpgt_epi32(vh, $ct), all);
+            let le0 = _mm_xor_si128(_mm_cmpgt_epi32($cb, zero), all);
+            let t3 = _mm_and_si128(cb_not, le0);
+            _mm_or_si128(t1, _mm_or_si128(t2, t3))
+        }};
+    }
+    macro_rules! blend {
+        ($a:expr, $b:expr, $m:expr) => {
+            _mm_or_si128(_mm_and_si128($m, $b), _mm_andnot_si128($m, $a))
+        };
+    }
+    let mut i = 0usize;
+    while i < chunks {
+        // SAFETY: `i + 4 <= chunks <= n` for all three equal-length slices.
+        let raw = _mm_loadu_si128(cols.as_ptr().add(i) as *const __m128i);
+        let ds_top = _mm_srai_epi32::<16>(_mm_slli_epi32::<16>(raw));
+        let ds_bot = _mm_srai_epi32::<16>(raw);
+        let drawn = _mm_xor_si128(_mm_cmpeq_epi32(ds_top, undrawn), all);
+        if _mm_movemask_ps(_mm_castsi128_ps(drawn)) == 0 {
+            i += 4;
+            continue;
+        }
+        let solid = _mm_and_si128(
+            drawn,
+            _mm_xor_si128(_mm_cmpgt_epi32(ds_bot, ds_top), all),
+        );
+        let old_ct = _mm_loadu_si128(cliptop.as_ptr().add(i) as *const __m128i);
+        let old_cb = _mm_loadu_si128(clipbot.as_ptr().add(i) as *const __m128i);
+        let ct_unset = _mm_cmpeq_epi32(old_ct, unset);
+        let cb_unset = _mm_cmpeq_epi32(old_cb, unset);
+        let non_solid = _mm_andnot_si128(solid, all);
+        let ct_set = _mm_and_si128(
+            _mm_and_si128(drawn, non_solid),
+            _mm_and_si128(ct_en, ct_unset),
+        );
+        let cb_set = _mm_and_si128(
+            _mm_and_si128(drawn, non_solid),
+            _mm_and_si128(cb_en, cb_unset),
+        );
+        let changed = _mm_or_si128(ct_set, cb_set);
+        if _mm_movemask_ps(_mm_castsi128_ps(_mm_or_si128(solid, changed))) == 0 {
+            i += 4;
+            continue;
+        }
+        let old_closed = closed_mask!(old_ct, old_cb);
+        let old_open = _mm_andnot_si128(old_closed, all);
+        let new_ct_ns = blend!(old_ct, ds_top, ct_set);
+        let new_cb_ns = blend!(old_cb, ds_bot, cb_set);
+        let new_ct = blend!(new_ct_ns, vh, solid);
+        let new_cb = blend!(new_cb_ns, zero, solid);
+        let ct_dec = _mm_and_si128(
+            _mm_and_si128(drawn, ct_unset),
+            _mm_or_si128(solid, ct_en),
+        );
+        let cb_dec = _mm_and_si128(
+            _mm_and_si128(drawn, cb_unset),
+            _mm_or_si128(solid, cb_en),
+        );
+        let new_closed = if _mm_movemask_ps(_mm_castsi128_ps(old_open)) != 0 {
+            closed_mask!(new_ct, new_cb)
+        } else {
+            old_closed
+        };
+        let solid_closed = _mm_and_si128(solid, old_open);
+        let changed_closed = _mm_and_si128(_mm_and_si128(changed, old_open), new_closed);
+        let sm = _mm_movemask_ps(_mm_castsi128_ps(solid_closed)) as u32;
+        let cm = _mm_movemask_ps(_mm_castsi128_ps(changed_closed)) as u32;
+        let tm = _mm_movemask_ps(_mm_castsi128_ps(ct_dec)) as u32;
+        let bm = _mm_movemask_ps(_mm_castsi128_ps(cb_dec)) as u32;
+        unset_top_dec += tm.count_ones();
+        unset_bot_dec += bm.count_ones();
+        closed_inc += sm.count_ones() + cm.count_ones();
+        _mm_storeu_si128(cliptop.as_mut_ptr().add(i) as *mut __m128i, new_ct);
+        _mm_storeu_si128(clipbot.as_mut_ptr().add(i) as *mut __m128i, new_cb);
+        i += 4;
+    }
+    if chunks < n {
+        let (ut, ub, cl) = clip_merge_scalar_impl(
+            &cols[chunks..],
+            &mut cliptop[chunks..],
+            &mut clipbot[chunks..],
+            clip_top,
+            clip_bot,
+            view_h,
+        );
+        unset_top_dec += ut;
+        unset_bot_dec += ub;
+        closed_inc += cl;
+    }
+    (unset_top_dec, unset_bot_dec, closed_inc)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1,sse2")]
+pub(crate) unsafe fn clip_merge_sse41(
+    cols: &[DrawSegCol],
+    cliptop: &mut [i32],
+    clipbot: &mut [i32],
+    clip_top: bool,
+    clip_bot: bool,
+    view_h: i32,
+) -> (u32, u32, u32) {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(cols.len(), cliptop.len());
+    debug_assert_eq!(cols.len(), clipbot.len());
+    let n = cols.len();
+    if n < 4 {
+        return clip_merge_scalar_impl(cols, cliptop, clipbot, clip_top, clip_bot, view_h);
+    }
+    let chunks = n & !3;
+    let all = _mm_set1_epi32(-1);
+    let zero = _mm_setzero_si128();
+    let unset = _mm_set1_epi32(-2);
+    let undrawn = _mm_set1_epi32(DRAWSEG_COL_UNDRAWN as i32);
+    let vh = _mm_set1_epi32(view_h);
+    let one = _mm_set1_epi32(1);
+    let ct_en = _mm_cmpeq_epi32(_mm_set1_epi32(clip_top as i32), one);
+    let cb_en = _mm_cmpeq_epi32(_mm_set1_epi32(clip_bot as i32), one);
+    let mut unset_top_dec = 0u32;
+    let mut unset_bot_dec = 0u32;
+    let mut closed_inc = 0u32;
+    macro_rules! closed_mask {
+        ($ct:expr, $cb:expr) => {{
+            let ct_unset = _mm_cmpeq_epi32($ct, unset);
+            let cb_unset = _mm_cmpeq_epi32($cb, unset);
+            let ct_not = _mm_andnot_si128(ct_unset, all);
+            let cb_not = _mm_andnot_si128(cb_unset, all);
+            let both = _mm_and_si128(ct_not, cb_not);
+            let ge = _mm_xor_si128(_mm_cmpgt_epi32($cb, $ct), all);
+            let t1 = _mm_and_si128(both, ge);
+            let t2 = _mm_xor_si128(_mm_cmpgt_epi32(vh, $ct), all);
+            let le0 = _mm_xor_si128(_mm_cmpgt_epi32($cb, zero), all);
+            let t3 = _mm_and_si128(cb_not, le0);
+            _mm_or_si128(t1, _mm_or_si128(t2, t3))
+        }};
+    }
+    let mut i = 0usize;
+    while i < chunks {
+        // SAFETY: `i + 4 <= chunks <= n` for all three equal-length slices.
+        let raw = _mm_loadu_si128(cols.as_ptr().add(i) as *const __m128i);
+        let ds_top = _mm_srai_epi32::<16>(_mm_slli_epi32::<16>(raw));
+        let ds_bot = _mm_srai_epi32::<16>(raw);
+        let drawn = _mm_xor_si128(_mm_cmpeq_epi32(ds_top, undrawn), all);
+        if _mm_movemask_ps(_mm_castsi128_ps(drawn)) == 0 {
+            i += 4;
+            continue;
+        }
+        let solid = _mm_and_si128(
+            drawn,
+            _mm_xor_si128(_mm_cmpgt_epi32(ds_bot, ds_top), all),
+        );
+        let old_ct = _mm_loadu_si128(cliptop.as_ptr().add(i) as *const __m128i);
+        let old_cb = _mm_loadu_si128(clipbot.as_ptr().add(i) as *const __m128i);
+        let ct_unset = _mm_cmpeq_epi32(old_ct, unset);
+        let cb_unset = _mm_cmpeq_epi32(old_cb, unset);
+        let non_solid = _mm_andnot_si128(solid, all);
+        let ct_set = _mm_and_si128(
+            _mm_and_si128(drawn, non_solid),
+            _mm_and_si128(ct_en, ct_unset),
+        );
+        let cb_set = _mm_and_si128(
+            _mm_and_si128(drawn, non_solid),
+            _mm_and_si128(cb_en, cb_unset),
+        );
+        let changed = _mm_or_si128(ct_set, cb_set);
+        if _mm_movemask_ps(_mm_castsi128_ps(_mm_or_si128(solid, changed))) == 0 {
+            i += 4;
+            continue;
+        }
+        let old_closed = closed_mask!(old_ct, old_cb);
+        let old_open = _mm_andnot_si128(old_closed, all);
+        let new_ct_ns = _mm_blendv_epi8(old_ct, ds_top, ct_set);
+        let new_cb_ns = _mm_blendv_epi8(old_cb, ds_bot, cb_set);
+        let new_ct = _mm_blendv_epi8(new_ct_ns, vh, solid);
+        let new_cb = _mm_blendv_epi8(new_cb_ns, zero, solid);
+        let ct_dec = _mm_and_si128(
+            _mm_and_si128(drawn, ct_unset),
+            _mm_or_si128(solid, ct_en),
+        );
+        let cb_dec = _mm_and_si128(
+            _mm_and_si128(drawn, cb_unset),
+            _mm_or_si128(solid, cb_en),
+        );
+        let new_closed = if _mm_movemask_ps(_mm_castsi128_ps(old_open)) != 0 {
+            closed_mask!(new_ct, new_cb)
+        } else {
+            old_closed
+        };
+        let solid_closed = _mm_and_si128(solid, old_open);
+        let changed_closed = _mm_and_si128(_mm_and_si128(changed, old_open), new_closed);
+        let sm = _mm_movemask_ps(_mm_castsi128_ps(solid_closed)) as u32;
+        let cm = _mm_movemask_ps(_mm_castsi128_ps(changed_closed)) as u32;
+        let tm = _mm_movemask_ps(_mm_castsi128_ps(ct_dec)) as u32;
+        let bm = _mm_movemask_ps(_mm_castsi128_ps(cb_dec)) as u32;
+        unset_top_dec += tm.count_ones();
+        unset_bot_dec += bm.count_ones();
+        closed_inc += sm.count_ones() + cm.count_ones();
+        _mm_storeu_si128(cliptop.as_mut_ptr().add(i) as *mut __m128i, new_ct);
+        _mm_storeu_si128(clipbot.as_mut_ptr().add(i) as *mut __m128i, new_cb);
+        i += 4;
+    }
+    if chunks < n {
+        let (ut, ub, cl) = clip_merge_scalar_impl(
+            &cols[chunks..],
+            &mut cliptop[chunks..],
+            &mut clipbot[chunks..],
+            clip_top,
+            clip_bot,
+            view_h,
+        );
+        unset_top_dec += ut;
+        unset_bot_dec += ub;
+        closed_inc += cl;
+    }
+    (unset_top_dec, unset_bot_dec, closed_inc)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn clip_merge_avx2(
+    cols: &[DrawSegCol],
+    cliptop: &mut [i32],
+    clipbot: &mut [i32],
+    clip_top: bool,
+    clip_bot: bool,
+    view_h: i32,
+) -> (u32, u32, u32) {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(cols.len(), cliptop.len());
+    debug_assert_eq!(cols.len(), clipbot.len());
+    let n = cols.len();
+    if n < 8 {
+        return clip_merge_scalar_impl(cols, cliptop, clipbot, clip_top, clip_bot, view_h);
+    }
+    let chunks = n & !7;
+    let all = _mm256_set1_epi32(-1);
+    let zero = _mm256_setzero_si256();
+    let unset = _mm256_set1_epi32(-2);
+    let undrawn = _mm256_set1_epi32(DRAWSEG_COL_UNDRAWN as i32);
+    let vh = _mm256_set1_epi32(view_h);
+    let one = _mm256_set1_epi32(1);
+    let ct_en = _mm256_cmpeq_epi32(_mm256_set1_epi32(clip_top as i32), one);
+    let cb_en = _mm256_cmpeq_epi32(_mm256_set1_epi32(clip_bot as i32), one);
+    let mut unset_top_dec = 0u32;
+    let mut unset_bot_dec = 0u32;
+    let mut closed_inc = 0u32;
+    macro_rules! closed_mask {
+        ($ct:expr, $cb:expr) => {{
+            let ct_unset = _mm256_cmpeq_epi32($ct, unset);
+            let cb_unset = _mm256_cmpeq_epi32($cb, unset);
+            let ct_not = _mm256_andnot_si256(ct_unset, all);
+            let cb_not = _mm256_andnot_si256(cb_unset, all);
+            let both = _mm256_and_si256(ct_not, cb_not);
+            let ge = _mm256_xor_si256(_mm256_cmpgt_epi32($cb, $ct), all);
+            let t1 = _mm256_and_si256(both, ge);
+            let t2 = _mm256_xor_si256(_mm256_cmpgt_epi32(vh, $ct), all);
+            let le0 = _mm256_xor_si256(_mm256_cmpgt_epi32($cb, zero), all);
+            let t3 = _mm256_and_si256(cb_not, le0);
+            _mm256_or_si256(t1, _mm256_or_si256(t2, t3))
+        }};
+    }
+    let mut i = 0usize;
+    while i < chunks {
+        // SAFETY: `i + 8 <= chunks <= n` for all three equal-length slices.
+        let raw = _mm256_loadu_si256(cols.as_ptr().add(i) as *const __m256i);
+        let ds_top = _mm256_srai_epi32::<16>(_mm256_slli_epi32::<16>(raw));
+        let ds_bot = _mm256_srai_epi32::<16>(raw);
+        let drawn = _mm256_xor_si256(_mm256_cmpeq_epi32(ds_top, undrawn), all);
+        if _mm256_movemask_ps(_mm256_castsi256_ps(drawn)) == 0 {
+            i += 8;
+            continue;
+        }
+        let solid = _mm256_and_si256(
+            drawn,
+            _mm256_xor_si256(_mm256_cmpgt_epi32(ds_bot, ds_top), all),
+        );
+        let old_ct = _mm256_loadu_si256(cliptop.as_ptr().add(i) as *const __m256i);
+        let old_cb = _mm256_loadu_si256(clipbot.as_ptr().add(i) as *const __m256i);
+        let ct_unset = _mm256_cmpeq_epi32(old_ct, unset);
+        let cb_unset = _mm256_cmpeq_epi32(old_cb, unset);
+        let non_solid = _mm256_andnot_si256(solid, all);
+        let ct_set = _mm256_and_si256(
+            _mm256_and_si256(drawn, non_solid),
+            _mm256_and_si256(ct_en, ct_unset),
+        );
+        let cb_set = _mm256_and_si256(
+            _mm256_and_si256(drawn, non_solid),
+            _mm256_and_si256(cb_en, cb_unset),
+        );
+        let changed = _mm256_or_si256(ct_set, cb_set);
+        if _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_or_si256(solid, changed))) == 0 {
+            i += 8;
+            continue;
+        }
+        let old_closed = closed_mask!(old_ct, old_cb);
+        let old_open = _mm256_andnot_si256(old_closed, all);
+        let new_ct_ns = _mm256_blendv_epi8(old_ct, ds_top, ct_set);
+        let new_cb_ns = _mm256_blendv_epi8(old_cb, ds_bot, cb_set);
+        let new_ct = _mm256_blendv_epi8(new_ct_ns, vh, solid);
+        let new_cb = _mm256_blendv_epi8(new_cb_ns, zero, solid);
+        let ct_dec = _mm256_and_si256(
+            _mm256_and_si256(drawn, ct_unset),
+            _mm256_or_si256(solid, ct_en),
+        );
+        let cb_dec = _mm256_and_si256(
+            _mm256_and_si256(drawn, cb_unset),
+            _mm256_or_si256(solid, cb_en),
+        );
+        let new_closed = if _mm256_movemask_ps(_mm256_castsi256_ps(old_open)) != 0 {
+            closed_mask!(new_ct, new_cb)
+        } else {
+            old_closed
+        };
+        let solid_closed = _mm256_and_si256(solid, old_open);
+        let changed_closed =
+            _mm256_and_si256(_mm256_and_si256(changed, old_open), new_closed);
+        let sm = _mm256_movemask_ps(_mm256_castsi256_ps(solid_closed)) as u32;
+        let cm = _mm256_movemask_ps(_mm256_castsi256_ps(changed_closed)) as u32;
+        let tm = _mm256_movemask_ps(_mm256_castsi256_ps(ct_dec)) as u32;
+        let bm = _mm256_movemask_ps(_mm256_castsi256_ps(cb_dec)) as u32;
+        unset_top_dec += tm.count_ones();
+        unset_bot_dec += bm.count_ones();
+        closed_inc += sm.count_ones() + cm.count_ones();
+        _mm256_storeu_si256(cliptop.as_mut_ptr().add(i) as *mut __m256i, new_ct);
+        _mm256_storeu_si256(clipbot.as_mut_ptr().add(i) as *mut __m256i, new_cb);
+        i += 8;
+    }
+    if chunks < n {
+        let (ut, ub, cl) = clip_merge_scalar_impl(
+            &cols[chunks..],
+            &mut cliptop[chunks..],
+            &mut clipbot[chunks..],
+            clip_top,
+            clip_bot,
+            view_h,
+        );
+        unset_top_dec += ut;
+        unset_bot_dec += ub;
+        closed_inc += cl;
+    }
+    (unset_top_dec, unset_bot_dec, closed_inc)
+}
+
+pub(crate) type ClipHeightsecFn = unsafe fn(
+    cliptop: &mut [i32],
+    clipbot: &mut [i32],
+    set_top: bool,
+    top: i32,
+    set_bottom: bool,
+    bottom: i32,
+);
+
+pub(crate) type ClipFinalizeFn = unsafe fn(
+    cliptop: &mut [i32],
+    clipbot: &mut [i32],
+    view_h: i32,
+);
+
+pub(crate) unsafe fn clip_heightsec_scalar(
+    cliptop: &mut [i32],
+    clipbot: &mut [i32],
+    set_top: bool,
+    top: i32,
+    set_bottom: bool,
+    bottom: i32,
+) {
+    const CLIP_UNSET: i32 = -2;
+    if set_top {
+        for slot in cliptop.iter_mut() {
+            if *slot == CLIP_UNSET || top > *slot {
+                *slot = top;
+            }
+        }
+    }
+    if set_bottom {
+        for slot in clipbot.iter_mut() {
+            if *slot == CLIP_UNSET || bottom < *slot {
+                *slot = bottom;
+            }
+        }
+    }
+}
+
+pub(crate) unsafe fn clip_finalize_scalar(
+    cliptop: &mut [i32],
+    clipbot: &mut [i32],
+    view_h: i32,
+) {
+    const CLIP_UNSET: i32 = -2;
+    for slot in cliptop.iter_mut() {
+        if *slot == CLIP_UNSET {
+            *slot = 0;
+        }
+    }
+    for slot in clipbot.iter_mut() {
+        if *slot == CLIP_UNSET {
+            *slot = view_h;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+pub(crate) unsafe fn clip_heightsec_sse2(
+    cliptop: &mut [i32],
+    clipbot: &mut [i32],
+    set_top: bool,
+    top: i32,
+    set_bottom: bool,
+    bottom: i32,
+) {
+    use std::arch::x86_64::*;
+    let unset = _mm_set1_epi32(-2);
+    let top_v = _mm_set1_epi32(top);
+    let bot_v = _mm_set1_epi32(bottom);
+    let n = cliptop.len().min(clipbot.len());
+    let chunks = n & !3;
+    let mut i = 0usize;
+    while i < chunks {
+        if set_top {
+            // SAFETY: `i + 4 <= chunks <= cliptop.len()`.
+            let old = _mm_loadu_si128(cliptop.as_ptr().add(i) as *const __m128i);
+            let cond = _mm_or_si128(
+                _mm_cmpeq_epi32(old, unset),
+                _mm_cmpgt_epi32(top_v, old),
+            );
+            let nv = _mm_or_si128(
+                _mm_and_si128(cond, top_v),
+                _mm_andnot_si128(cond, old),
+            );
+            _mm_storeu_si128(cliptop.as_mut_ptr().add(i) as *mut __m128i, nv);
+        }
+        if set_bottom {
+            // SAFETY: `i + 4 <= chunks <= clipbot.len()`.
+            let old = _mm_loadu_si128(clipbot.as_ptr().add(i) as *const __m128i);
+            let cond = _mm_or_si128(
+                _mm_cmpeq_epi32(old, unset),
+                _mm_cmpgt_epi32(old, bot_v),
+            );
+            let nv = _mm_or_si128(
+                _mm_and_si128(cond, bot_v),
+                _mm_andnot_si128(cond, old),
+            );
+            _mm_storeu_si128(clipbot.as_mut_ptr().add(i) as *mut __m128i, nv);
+        }
+        i += 4;
+    }
+    // Tail.
+    if set_top {
+        for slot in &mut cliptop[chunks..n] {
+            if *slot == -2 || top > *slot {
+                *slot = top;
+            }
+        }
+    }
+    if set_bottom {
+        for slot in &mut clipbot[chunks..n] {
+            if *slot == -2 || bottom < *slot {
+                *slot = bottom;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn clip_heightsec_avx2(
+    cliptop: &mut [i32],
+    clipbot: &mut [i32],
+    set_top: bool,
+    top: i32,
+    set_bottom: bool,
+    bottom: i32,
+) {
+    use std::arch::x86_64::*;
+    let unset = _mm256_set1_epi32(-2);
+    let top_v = _mm256_set1_epi32(top);
+    let bot_v = _mm256_set1_epi32(bottom);
+    let n = cliptop.len().min(clipbot.len());
+    let chunks = n & !7;
+    let mut i = 0usize;
+    while i < chunks {
+        if set_top {
+            // SAFETY: `i + 8 <= chunks <= cliptop.len()`.
+            let old = _mm256_loadu_si256(cliptop.as_ptr().add(i) as *const __m256i);
+            let cond = _mm256_or_si256(
+                _mm256_cmpeq_epi32(old, unset),
+                _mm256_cmpgt_epi32(top_v, old),
+            );
+            let nv = _mm256_blendv_epi8(old, top_v, cond);
+            _mm256_storeu_si256(cliptop.as_mut_ptr().add(i) as *mut __m256i, nv);
+        }
+        if set_bottom {
+            // SAFETY: `i + 8 <= chunks <= clipbot.len()`.
+            let old = _mm256_loadu_si256(clipbot.as_ptr().add(i) as *const __m256i);
+            let cond = _mm256_or_si256(
+                _mm256_cmpeq_epi32(old, unset),
+                _mm256_cmpgt_epi32(old, bot_v),
+            );
+            let nv = _mm256_blendv_epi8(old, bot_v, cond);
+            _mm256_storeu_si256(clipbot.as_mut_ptr().add(i) as *mut __m256i, nv);
+        }
+        i += 8;
+    }
+    if set_top {
+        for slot in &mut cliptop[chunks..n] {
+            if *slot == -2 || top > *slot {
+                *slot = top;
+            }
+        }
+    }
+    if set_bottom {
+        for slot in &mut clipbot[chunks..n] {
+            if *slot == -2 || bottom < *slot {
+                *slot = bottom;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+pub(crate) unsafe fn clip_finalize_sse2(
+    cliptop: &mut [i32],
+    clipbot: &mut [i32],
+    view_h: i32,
+) {
+    use std::arch::x86_64::*;
+    let unset = _mm_set1_epi32(-2);
+    let vh = _mm_set1_epi32(view_h);
+    let zero = _mm_setzero_si128();
+    let n = cliptop.len().min(clipbot.len());
+    let chunks = n & !3;
+    let mut i = 0usize;
+    while i < chunks {
+        // SAFETY: `i + 4 <= chunks <= both slice lengths`.
+        let ct = _mm_loadu_si128(cliptop.as_ptr().add(i) as *const __m128i);
+        let m = _mm_cmpeq_epi32(ct, unset);
+        let nct = _mm_or_si128(_mm_andnot_si128(m, ct), _mm_and_si128(m, zero));
+        _mm_storeu_si128(cliptop.as_mut_ptr().add(i) as *mut __m128i, nct);
+        let cb = _mm_loadu_si128(clipbot.as_ptr().add(i) as *const __m128i);
+        let m = _mm_cmpeq_epi32(cb, unset);
+        let ncb = _mm_or_si128(_mm_andnot_si128(m, cb), _mm_and_si128(m, vh));
+        _mm_storeu_si128(clipbot.as_mut_ptr().add(i) as *mut __m128i, ncb);
+        i += 4;
+    }
+    for slot in &mut cliptop[chunks..n] {
+        if *slot == -2 {
+            *slot = 0;
+        }
+    }
+    for slot in &mut clipbot[chunks..n] {
+        if *slot == -2 {
+            *slot = view_h;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn clip_finalize_avx2(
+    cliptop: &mut [i32],
+    clipbot: &mut [i32],
+    view_h: i32,
+) {
+    use std::arch::x86_64::*;
+    let unset = _mm256_set1_epi32(-2);
+    let vh = _mm256_set1_epi32(view_h);
+    let zero = _mm256_setzero_si256();
+    let n = cliptop.len().min(clipbot.len());
+    let chunks = n & !7;
+    let mut i = 0usize;
+    while i < chunks {
+        // SAFETY: `i + 8 <= chunks <= both slice lengths`.
+        let ct = _mm256_loadu_si256(cliptop.as_ptr().add(i) as *const __m256i);
+        let m = _mm256_cmpeq_epi32(ct, unset);
+        let nct = _mm256_blendv_epi8(ct, zero, m);
+        _mm256_storeu_si256(cliptop.as_mut_ptr().add(i) as *mut __m256i, nct);
+        let cb = _mm256_loadu_si256(clipbot.as_ptr().add(i) as *const __m256i);
+        let m = _mm256_cmpeq_epi32(cb, unset);
+        let ncb = _mm256_blendv_epi8(cb, vh, m);
+        _mm256_storeu_si256(clipbot.as_mut_ptr().add(i) as *mut __m256i, ncb);
+        i += 8;
+    }
+    for slot in &mut cliptop[chunks..n] {
+        if *slot == -2 {
+            *slot = 0;
+        }
+    }
+    for slot in &mut clipbot[chunks..n] {
+        if *slot == -2 {
+            *slot = view_h;
+        }
+    }
+}
+
+/// Batched 4-thing sprite frustum pre-cull: transforms world positions into
+/// view-space `tz`/`tx` and returns a 4-bit pass mask matching the scalar
+/// `draw_things` test (`tz < 4.0` and `|tx| > min(4*tz, slope*tz + 256)`).
+pub(crate) type ThingCull4Fn = unsafe fn(
+    wx: &[f64; 4],
+    wy: &[f64; 4],
+    vx: f64,
+    vy: f64,
+    cos_a: f64,
+    sin_a: f64,
+    frustum_slope: f64,
+    out_tz: &mut [f64; 4],
+    out_tx: &mut [f64; 4],
+) -> u8;
+
+pub(crate) unsafe fn thing_cull4_scalar(
+    wx: &[f64; 4],
+    wy: &[f64; 4],
+    vx: f64,
+    vy: f64,
+    cos_a: f64,
+    sin_a: f64,
+    frustum_slope: f64,
+    out_tz: &mut [f64; 4],
+    out_tx: &mut [f64; 4],
+) -> u8 {
+    const SPRITE_FRUSTUM_MARGIN: f64 = 256.0;
+    let mut mask = 0u8;
+    for k in 0..4 {
+        let dx = wx[k] - vx;
+        let dy = wy[k] - vy;
+        let tz = dx * cos_a + dy * sin_a;
+        let tx = dx * sin_a - dy * cos_a;
+        out_tz[k] = tz;
+        out_tx[k] = tx;
+        let bound = (tz * 4.0).min(tz * frustum_slope + SPRITE_FRUSTUM_MARGIN);
+        if !(tz < 4.0) && !(tx.abs() > bound) {
+            mask |= 1 << k;
+        }
+    }
+    mask
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+pub(crate) unsafe fn thing_cull4_sse2(
+    wx: &[f64; 4],
+    wy: &[f64; 4],
+    vx: f64,
+    vy: f64,
+    cos_a: f64,
+    sin_a: f64,
+    frustum_slope: f64,
+    out_tz: &mut [f64; 4],
+    out_tx: &mut [f64; 4],
+) -> u8 {
+    use std::arch::x86_64::*;
+    const SPRITE_FRUSTUM_MARGIN: f64 = 256.0;
+    let vx_v = _mm_set1_pd(vx);
+    let vy_v = _mm_set1_pd(vy);
+    let cos_v = _mm_set1_pd(cos_a);
+    let sin_v = _mm_set1_pd(sin_a);
+    let slope_v = _mm_set1_pd(frustum_slope);
+    let four_v = _mm_set1_pd(4.0);
+    let margin_v = _mm_set1_pd(SPRITE_FRUSTUM_MARGIN);
+    let sign = _mm_set1_pd(-0.0);
+    let mut mask = 0u8;
+    for half in 0..2 {
+        let base = half * 2;
+        // SAFETY: `base + 2 <= 4` for both 4-element input/output arrays.
+        let dx = _mm_sub_pd(_mm_loadu_pd(wx.as_ptr().add(base)), vx_v);
+        let dy = _mm_sub_pd(_mm_loadu_pd(wy.as_ptr().add(base)), vy_v);
+        let tz = _mm_add_pd(_mm_mul_pd(dx, cos_v), _mm_mul_pd(dy, sin_v));
+        let tx = _mm_sub_pd(_mm_mul_pd(dx, sin_v), _mm_mul_pd(dy, cos_v));
+        _mm_storeu_pd(out_tz.as_mut_ptr().add(base), tz);
+        _mm_storeu_pd(out_tx.as_mut_ptr().add(base), tx);
+        let bound = _mm_min_pd(
+            _mm_mul_pd(tz, four_v),
+            _mm_add_pd(_mm_mul_pd(tz, slope_v), margin_v),
+        );
+        let abs_tx = _mm_andnot_pd(sign, tx);
+        let reject_tz = _mm_cmp_pd::<_CMP_LT_OQ>(tz, four_v);
+        let reject_tx = _mm_cmp_pd::<_CMP_GT_OQ>(abs_tx, bound);
+        let reject = _mm_or_pd(reject_tz, reject_tx);
+        let pass = (!(_mm_movemask_pd(reject) as u8)) & 0x3;
+        mask |= pass << base;
+    }
+    mask
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+pub(crate) unsafe fn thing_cull4_avx(
+    wx: &[f64; 4],
+    wy: &[f64; 4],
+    vx: f64,
+    vy: f64,
+    cos_a: f64,
+    sin_a: f64,
+    frustum_slope: f64,
+    out_tz: &mut [f64; 4],
+    out_tx: &mut [f64; 4],
+) -> u8 {
+    use std::arch::x86_64::*;
+    const SPRITE_FRUSTUM_MARGIN: f64 = 256.0;
+    // SAFETY: all four arrays have exactly four `f64` elements.
+    let dx = _mm256_sub_pd(_mm256_loadu_pd(wx.as_ptr()), _mm256_set1_pd(vx));
+    let dy = _mm256_sub_pd(_mm256_loadu_pd(wy.as_ptr()), _mm256_set1_pd(vy));
+    let cos_v = _mm256_set1_pd(cos_a);
+    let sin_v = _mm256_set1_pd(sin_a);
+    let tz = _mm256_add_pd(_mm256_mul_pd(dx, cos_v), _mm256_mul_pd(dy, sin_v));
+    let tx = _mm256_sub_pd(_mm256_mul_pd(dx, sin_v), _mm256_mul_pd(dy, cos_v));
+    _mm256_storeu_pd(out_tz.as_mut_ptr(), tz);
+    _mm256_storeu_pd(out_tx.as_mut_ptr(), tx);
+    let four_v = _mm256_set1_pd(4.0);
+    let bound = _mm256_min_pd(
+        _mm256_mul_pd(tz, four_v),
+        _mm256_add_pd(
+            _mm256_mul_pd(tz, _mm256_set1_pd(frustum_slope)),
+            _mm256_set1_pd(SPRITE_FRUSTUM_MARGIN),
+        ),
+    );
+    let abs_tx = _mm256_andnot_pd(_mm256_set1_pd(-0.0), tx);
+    let reject = _mm256_or_pd(
+        _mm256_cmp_pd::<_CMP_LT_OQ>(tz, four_v),
+        _mm256_cmp_pd::<_CMP_GT_OQ>(abs_tx, bound),
+    );
+    (!(_mm256_movemask_pd(reject) as u8)) & 0xF
 }
 
 /// Profiling-only viewport counters and sub-pass timings for one rendered frame.
@@ -6974,11 +10482,13 @@ impl<'a> RenderCtx<'a> {
                     dirs_ready = true;
                 }
                 let max_dir = if aniso_flats {
-                    ps.dir_x[scan_min..=scan_max]
-                        .iter()
-                        .zip(&ps.dir_y[scan_min..=scan_max])
-                        .map(|(&dx, &dy)| (dx * dx + dy * dy).sqrt())
-                        .fold(1.0_f64, f64::max)
+                    // SAFETY: both slices cover the same validated column range.
+                    unsafe {
+                        (simd::dispatch().max_dir)(
+                            &ps.dir_x[scan_min..=scan_max],
+                            &ps.dir_y[scan_min..=scan_max],
+                        )
+                    }
                 } else {
                     1.0
                 };
@@ -7164,40 +10674,34 @@ impl<'a> RenderCtx<'a> {
                                 let vx_run = plane_vx;
                                 let neg_vy = plane_neg_vy;
                                 let row_run = row_ref;
+                                let flat_sample4 = simd::dispatch().flat_sample4;
                                 let mut dst_chunks = dst.chunks_exact_mut(4);
                                 let mut dst_idx_chunks = dst_idx.chunks_exact_mut(4);
                                 let mut dx_chunks = dx_run.chunks_exact(4);
                                 let mut dy_chunks = dy_run.chunks_exact(4);
+                                let mut sampled = [0u32; 4];
                                 for (((dst4, idx4), dx4), dy4) in (&mut dst_chunks)
                                     .zip(&mut dst_idx_chunks)
                                     .zip(&mut dx_chunks)
                                     .zip(&mut dy_chunks)
                                 {
-                                    let p0 = sample_flat_pixel_filtered(
-                                        tex, coord_shift, row_shift, mask, row_run, bright,
-                                        vx_run, neg_vy, dx4[0], dy4[0], &filter,
-                                    );
-                                    let p1 = sample_flat_pixel_filtered(
-                                        tex, coord_shift, row_shift, mask, row_run, bright,
-                                        vx_run, neg_vy, dx4[1], dy4[1], &filter,
-                                    );
-                                    let p2 = sample_flat_pixel_filtered(
-                                        tex, coord_shift, row_shift, mask, row_run, bright,
-                                        vx_run, neg_vy, dx4[2], dy4[2], &filter,
-                                    );
-                                    let p3 = sample_flat_pixel_filtered(
-                                        tex, coord_shift, row_shift, mask, row_run, bright,
-                                        vx_run, neg_vy, dx4[3], dy4[3], &filter,
-                                    );
-                                    dst4[0] = p0;
-                                    dst4[1] = p1;
-                                    dst4[2] = p2;
-                                    dst4[3] = p3;
+                                    let dx_arr = [dx4[0], dx4[1], dx4[2], dx4[3]];
+                                    let dy_arr = [dy4[0], dy4[1], dy4[2], dy4[3]];
+                                    // SAFETY: pure 4-pixel flat filter over
+                                    // the validated row/chunk slices.
+                                    unsafe {
+                                        flat_sample4(
+                                            tex, coord_shift, row_shift, mask, row_run, bright,
+                                            vx_run, neg_vy, &dx_arr, &dy_arr, &filter,
+                                            &mut sampled,
+                                        );
+                                    }
+                                    dst4.copy_from_slice(&sampled);
                                     if TRACK_INDICES {
-                                        idx4[0] = tables.palette_index_fast(p0);
-                                        idx4[1] = tables.palette_index_fast(p1);
-                                        idx4[2] = tables.palette_index_fast(p2);
-                                        idx4[3] = tables.palette_index_fast(p3);
+                                        idx4[0] = tables.palette_index_fast(sampled[0]);
+                                        idx4[1] = tables.palette_index_fast(sampled[1]);
+                                        idx4[2] = tables.palette_index_fast(sampled[2]);
+                                        idx4[3] = tables.palette_index_fast(sampled[3]);
                                     }
                                 }
                                 let dst_tail = dst_chunks.into_remainder();
@@ -7294,6 +10798,468 @@ impl<'a> RenderCtx<'a> {
         }
     }
 
+}
+
+// SIMD kernels for BSP wall work (Batch S2).
+
+pub(crate) type SegTransformFn =
+    unsafe fn(f64, f64, f64, f64, f64, f64) -> (f64, f64, f64, f64);
+
+/// Scalar camera-space endpoint transform: returns `(tx1, tz1, tx2, tz2)`.
+pub(crate) unsafe fn seg_transform_scalar(
+    dx1: f64,
+    dy1: f64,
+    dx2: f64,
+    dy2: f64,
+    sin_a: f64,
+    cos_a: f64,
+) -> (f64, f64, f64, f64) {
+    let tz1 = dx1 * cos_a + dy1 * sin_a;
+    let tz2 = dx2 * cos_a + dy2 * sin_a;
+    let tx1 = dx1 * sin_a - dy1 * cos_a;
+    let tx2 = dx2 * sin_a - dy2 * cos_a;
+    (tx1, tz1, tx2, tz2)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse3")]
+pub(crate) unsafe fn seg_transform_sse3(
+    dx1: f64,
+    dy1: f64,
+    dx2: f64,
+    dy2: f64,
+    sin_a: f64,
+    cos_a: f64,
+) -> (f64, f64, f64, f64) {
+    use std::arch::x86_64::*;
+    let v_sin = _mm_set_pd(cos_a, sin_a); // [sin, cos]
+    let v_cos = _mm_set_pd(sin_a, cos_a); // [cos, sin]
+    let mut out = [0.0f64; 4];
+    // First endpoint: [dx*sin - dy*cos, dx*cos + dy*sin].
+    let a0 = _mm_mul_pd(_mm_set1_pd(dx1), v_sin);
+    let b0 = _mm_mul_pd(_mm_set1_pd(dy1), v_cos);
+    let r0 = _mm_addsub_pd(a0, b0);
+    _mm_storeu_pd(out.as_mut_ptr(), r0);
+    // Second endpoint.
+    let a1 = _mm_mul_pd(_mm_set1_pd(dx2), v_sin);
+    let b1 = _mm_mul_pd(_mm_set1_pd(dy2), v_cos);
+    let r1 = _mm_addsub_pd(a1, b1);
+    _mm_storeu_pd(out.as_mut_ptr().add(2), r1);
+    (out[0], out[1], out[2], out[3])
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+pub(crate) unsafe fn seg_transform_avx(
+    dx1: f64,
+    dy1: f64,
+    dx2: f64,
+    dy2: f64,
+    sin_a: f64,
+    cos_a: f64,
+) -> (f64, f64, f64, f64) {
+    use std::arch::x86_64::*;
+    let a = _mm256_mul_pd(
+        _mm256_setr_pd(dx1, dx1, dx2, dx2),
+        _mm256_setr_pd(sin_a, cos_a, sin_a, cos_a),
+    );
+    let b = _mm256_mul_pd(
+        _mm256_setr_pd(dy1, dy1, dy2, dy2),
+        _mm256_setr_pd(cos_a, sin_a, cos_a, sin_a),
+    );
+    let r = _mm256_addsub_pd(a, b);
+    let mut out = [0.0f64; 4];
+    _mm256_storeu_pd(out.as_mut_ptr(), r);
+    (out[0], out[1], out[2], out[3])
+}
+
+/// `seg_project4` output-selection bits.
+pub(crate) const SEG_PROJ_TOP: u32 = 1;
+pub(crate) const SEG_PROJ_BOT: u32 = 2;
+pub(crate) const SEG_PROJ_BTOP: u32 = 4;
+pub(crate) const SEG_PROJ_BBOT: u32 = 8;
+pub(crate) const SEG_PROJ_DIST_U: u32 = 16;
+
+pub(crate) type SegPrecull4Fn = unsafe fn(
+    geom: &[SegGeom],
+    vx: f64,
+    vy: f64,
+    cos_a: f64,
+    sin_a: f64,
+    slope: f64,
+) -> u8;
+
+/// Scalar reference for the 4-seg early-reject pre-cull: returns a 4-bit
+/// survivor mask covering all side-effect-free early returns in `render_seg`
+/// before the perspective divisions (backface cross, fully-behind `tz`, and
+/// left/right frustum rejection on the unclipped endpoints).
+pub(crate) unsafe fn seg_precull4_scalar(
+    geom: &[SegGeom],
+    vx: f64,
+    vy: f64,
+    cos_a: f64,
+    sin_a: f64,
+    slope: f64,
+) -> u8 {
+    const NEAR: f64 = 0.05;
+    debug_assert!(geom.len() >= 4);
+    let mut mask = 0u8;
+    for k in 0..4 {
+        let g = &geom[k];
+        let dx1 = g.x1 - vx;
+        let dy1 = g.y1 - vy;
+        let dx2 = g.x2 - vx;
+        let dy2 = g.y2 - vy;
+        let cross_lhs = dx1 * dy2;
+        let cross_rhs = dy1 * dx2;
+        let cross_margin = cross_lhs.abs().max(cross_rhs.abs()).max(1.0) * 1e-9;
+        if cross_lhs - cross_rhs > cross_margin {
+            continue;
+        }
+        let tz1 = dx1 * cos_a + dy1 * sin_a;
+        let tz2 = dx2 * cos_a + dy2 * sin_a;
+        if tz1 < NEAR && tz2 < NEAR {
+            continue;
+        }
+        let tx1 = dx1 * sin_a - dy1 * cos_a;
+        let tx2 = dx2 * sin_a - dy2 * cos_a;
+        let l1 = tx1 + slope * tz1;
+        let l2 = tx2 + slope * tz2;
+        if l1 < 0.0 && l2 < 0.0 {
+            continue;
+        }
+        let r1 = slope * tz1 - tx1;
+        let r2 = slope * tz2 - tx2;
+        if r1 < 0.0 && r2 < 0.0 {
+            continue;
+        }
+        mask |= 1 << k;
+    }
+    mask
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+pub(crate) unsafe fn seg_precull4_avx(
+    geom: &[SegGeom],
+    vx: f64,
+    vy: f64,
+    cos_a: f64,
+    sin_a: f64,
+    slope: f64,
+) -> u8 {
+    use std::arch::x86_64::*;
+    debug_assert!(geom.len() >= 4);
+    let x1 = _mm256_setr_pd(geom[0].x1, geom[1].x1, geom[2].x1, geom[3].x1);
+    let y1 = _mm256_setr_pd(geom[0].y1, geom[1].y1, geom[2].y1, geom[3].y1);
+    let x2 = _mm256_setr_pd(geom[0].x2, geom[1].x2, geom[2].x2, geom[3].x2);
+    let y2 = _mm256_setr_pd(geom[0].y2, geom[1].y2, geom[2].y2, geom[3].y2);
+    let dx1 = _mm256_sub_pd(x1, _mm256_set1_pd(vx));
+    let dy1 = _mm256_sub_pd(y1, _mm256_set1_pd(vy));
+    let dx2 = _mm256_sub_pd(x2, _mm256_set1_pd(vx));
+    let dy2 = _mm256_sub_pd(y2, _mm256_set1_pd(vy));
+    let cross_lhs = _mm256_mul_pd(dx1, dy2);
+    let cross_rhs = _mm256_mul_pd(dy1, dx2);
+    let sign = _mm256_set1_pd(-0.0);
+    let abs_l = _mm256_andnot_pd(sign, cross_lhs);
+    let abs_r = _mm256_andnot_pd(sign, cross_rhs);
+    let margin = _mm256_mul_pd(
+        _mm256_max_pd(
+            _mm256_max_pd(abs_l, abs_r),
+            _mm256_set1_pd(1.0),
+        ),
+        _mm256_set1_pd(1e-9),
+    );
+    let reject_cross = _mm256_cmp_pd::<_CMP_GT_OQ>(
+        _mm256_sub_pd(cross_lhs, cross_rhs),
+        margin,
+    );
+    let cos_v = _mm256_set1_pd(cos_a);
+    let sin_v = _mm256_set1_pd(sin_a);
+    let tz1 = _mm256_add_pd(_mm256_mul_pd(dx1, cos_v), _mm256_mul_pd(dy1, sin_v));
+    let tz2 = _mm256_add_pd(_mm256_mul_pd(dx2, cos_v), _mm256_mul_pd(dy2, sin_v));
+    let tx1 = _mm256_sub_pd(_mm256_mul_pd(dx1, sin_v), _mm256_mul_pd(dy1, cos_v));
+    let tx2 = _mm256_sub_pd(_mm256_mul_pd(dx2, sin_v), _mm256_mul_pd(dy2, cos_v));
+    let near = _mm256_set1_pd(0.05);
+    let reject_tz = _mm256_and_pd(
+        _mm256_cmp_pd::<_CMP_LT_OQ>(tz1, near),
+        _mm256_cmp_pd::<_CMP_LT_OQ>(tz2, near),
+    );
+    let slope_v = _mm256_set1_pd(slope);
+    let zero = _mm256_set1_pd(0.0);
+    let l1 = _mm256_add_pd(tx1, _mm256_mul_pd(slope_v, tz1));
+    let l2 = _mm256_add_pd(tx2, _mm256_mul_pd(slope_v, tz2));
+    let reject_left = _mm256_and_pd(
+        _mm256_cmp_pd::<_CMP_LT_OQ>(l1, zero),
+        _mm256_cmp_pd::<_CMP_LT_OQ>(l2, zero),
+    );
+    let r1 = _mm256_sub_pd(_mm256_mul_pd(slope_v, tz1), tx1);
+    let r2 = _mm256_sub_pd(_mm256_mul_pd(slope_v, tz2), tx2);
+    let reject_right = _mm256_and_pd(
+        _mm256_cmp_pd::<_CMP_LT_OQ>(r1, zero),
+        _mm256_cmp_pd::<_CMP_LT_OQ>(r2, zero),
+    );
+    let reject = _mm256_or_pd(
+        _mm256_or_pd(reject_cross, reject_tz),
+        _mm256_or_pd(reject_left, reject_right),
+    );
+    let reject_bits = _mm256_movemask_pd(reject) as u32;
+    ((!reject_bits) & 0xF) as u8
+}
+
+pub(crate) type SegProject4Fn = unsafe fn(
+    inv_z_x0: f64,
+    inv_z_dx: f64,
+    x0: i32,
+    half_h: f64,
+    top_proj: f64,
+    bot_proj: f64,
+    btop_proj: f64,
+    bbot_proj: f64,
+    uz_x0: f64,
+    uz_dx: f64,
+    flags: u32,
+    inv_z: &mut [f64; 4],
+    top_y: &mut [i32; 4],
+    bot_y: &mut [i32; 4],
+    btop_y: &mut [i32; 4],
+    bbot_y: &mut [i32; 4],
+    dist: &mut [f64; 4],
+    col_u: &mut [i32; 4],
+);
+
+/// Reference for the 4-column render_seg projection batch.
+pub(crate) unsafe fn seg_project4_scalar(
+    inv_z_x0: f64,
+    inv_z_dx: f64,
+    x0: i32,
+    half_h: f64,
+    top_proj: f64,
+    bot_proj: f64,
+    btop_proj: f64,
+    bbot_proj: f64,
+    uz_x0: f64,
+    uz_dx: f64,
+    flags: u32,
+    inv_z: &mut [f64; 4],
+    top_y: &mut [i32; 4],
+    bot_y: &mut [i32; 4],
+    btop_y: &mut [i32; 4],
+    bbot_y: &mut [i32; 4],
+    dist: &mut [f64; 4],
+    col_u: &mut [i32; 4],
+) {
+    for k in 0..4 {
+        let xf = (x0 + k as i32) as f64;
+        let iz = inv_z_x0 + xf * inv_z_dx;
+        inv_z[k] = iz;
+        if flags & SEG_PROJ_DIST_U != 0 {
+            let d = 1.0 / iz;
+            let uf = (uz_x0 + xf * uz_dx) * d;
+            dist[k] = d;
+            col_u[k] = if uf.is_finite() && uf.abs() < 1.0e9 {
+                floor_to_i32(uf)
+            } else {
+                i32::MIN
+            };
+        } else {
+            dist[k] = 0.0;
+            col_u[k] = 0;
+        }
+        top_y[k] = if flags & SEG_PROJ_TOP != 0 {
+            pixel_index_bounded(half_h - top_proj * iz)
+        } else {
+            0
+        };
+        bot_y[k] = if flags & SEG_PROJ_BOT != 0 {
+            pixel_index_bounded(half_h - bot_proj * iz)
+        } else {
+            0
+        };
+        btop_y[k] = if flags & SEG_PROJ_BTOP != 0 {
+            pixel_index_bounded(half_h - btop_proj * iz)
+        } else {
+            0
+        };
+        bbot_y[k] = if flags & SEG_PROJ_BBOT != 0 {
+            pixel_index_bounded(half_h - bbot_proj * iz)
+        } else {
+            0
+        };
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+pub(crate) unsafe fn seg_project4_sse41(
+    inv_z_x0: f64,
+    inv_z_dx: f64,
+    x0: i32,
+    half_h: f64,
+    top_proj: f64,
+    bot_proj: f64,
+    btop_proj: f64,
+    bbot_proj: f64,
+    uz_x0: f64,
+    uz_dx: f64,
+    flags: u32,
+    inv_z: &mut [f64; 4],
+    top_y: &mut [i32; 4],
+    bot_y: &mut [i32; 4],
+    btop_y: &mut [i32; 4],
+    bbot_y: &mut [i32; 4],
+    dist: &mut [f64; 4],
+    col_u: &mut [i32; 4],
+) {
+    use std::arch::x86_64::*;
+    let v_inv_x0 = _mm_set1_pd(inv_z_x0);
+    let v_inv_dx = _mm_set1_pd(inv_z_dx);
+    let v_half_h = _mm_set1_pd(half_h);
+    let v_one = _mm_set1_pd(1.0);
+    let v_half = _mm_set1_pd(0.5);
+    let v_lo = _mm_set1_pd(-1_000_000.0);
+    let v_hi = _mm_set1_pd(1_000_000.0);
+    let v_uz_x0 = _mm_set1_pd(uz_x0);
+    let v_uz_dx = _mm_set1_pd(uz_dx);
+    let v_top = _mm_set1_pd(top_proj);
+    let v_bot = _mm_set1_pd(bot_proj);
+    let v_btop = _mm_set1_pd(btop_proj);
+    let v_bbot = _mm_set1_pd(bbot_proj);
+    for pair in 0..2 {
+        let xa = (x0 + (pair * 2) as i32) as f64;
+        let xb = (x0 + (pair * 2 + 1) as i32) as f64;
+        let vx = _mm_set_pd(xb, xa);
+        let iz = _mm_add_pd(v_inv_x0, _mm_mul_pd(vx, v_inv_dx));
+        let off = pair * 2;
+        // SAFETY: `off` is 0 or 2, inside the fixed 4-element output arrays.
+        _mm_storeu_pd(inv_z.as_mut_ptr().add(off), iz);
+        if flags & SEG_PROJ_DIST_U != 0 {
+            let d = _mm_div_pd(v_one, iz);
+            let uf = _mm_mul_pd(_mm_add_pd(v_uz_x0, _mm_mul_pd(vx, v_uz_dx)), d);
+            _mm_storeu_pd(dist.as_mut_ptr().add(off), d);
+            let uf_floor = _mm_floor_pd(uf);
+            let u_i = _mm_cvttpd_epi32(uf_floor);
+            let mut u_tmp = [0i32; 4];
+            _mm_storeu_si128(u_tmp.as_mut_ptr() as *mut __m128i, u_i);
+            for lane in 0..2 {
+                let uf_lane = if lane == 0 {
+                    _mm_cvtsd_f64(uf_floor)
+                } else {
+                    _mm_cvtsd_f64(_mm_unpackhi_pd(uf_floor, uf_floor))
+                };
+                col_u[off + lane] = if uf_lane.is_finite() && uf_lane.abs() < 1.0e9 {
+                    u_tmp[lane]
+                } else {
+                    i32::MIN
+                };
+            }
+        }
+        macro_rules! edge {
+            ($mask:expr, $proj:expr, $out:expr) => {{
+                if flags & $mask != 0 {
+                    let coord = _mm_sub_pd(v_half_h, _mm_mul_pd($proj, iz));
+                    let v =
+                        _mm_min_pd(_mm_max_pd(_mm_sub_pd(coord, v_half), v_lo), v_hi);
+                    let y = _mm_cvttpd_epi32(_mm_ceil_pd(v));
+                    _mm_storel_epi64(
+                        $out.as_mut_ptr().add(off) as *mut __m128i,
+                        y,
+                    );
+                }
+            }};
+        }
+        edge!(SEG_PROJ_TOP, v_top, top_y);
+        edge!(SEG_PROJ_BOT, v_bot, bot_y);
+        edge!(SEG_PROJ_BTOP, v_btop, btop_y);
+        edge!(SEG_PROJ_BBOT, v_bbot, bbot_y);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+pub(crate) unsafe fn seg_project4_avx(
+    inv_z_x0: f64,
+    inv_z_dx: f64,
+    x0: i32,
+    half_h: f64,
+    top_proj: f64,
+    bot_proj: f64,
+    btop_proj: f64,
+    bbot_proj: f64,
+    uz_x0: f64,
+    uz_dx: f64,
+    flags: u32,
+    inv_z: &mut [f64; 4],
+    top_y: &mut [i32; 4],
+    bot_y: &mut [i32; 4],
+    btop_y: &mut [i32; 4],
+    bbot_y: &mut [i32; 4],
+    dist: &mut [f64; 4],
+    col_u: &mut [i32; 4],
+) {
+    use std::arch::x86_64::*;
+    let vx = _mm256_setr_pd(
+        x0 as f64,
+        (x0 + 1) as f64,
+        (x0 + 2) as f64,
+        (x0 + 3) as f64,
+    );
+    let iz = _mm256_add_pd(
+        _mm256_set1_pd(inv_z_x0),
+        _mm256_mul_pd(vx, _mm256_set1_pd(inv_z_dx)),
+    );
+    // SAFETY: output slices are fixed `[_; 4]` arrays.
+    _mm256_storeu_pd(inv_z.as_mut_ptr(), iz);
+    if flags & SEG_PROJ_DIST_U != 0 {
+        let d = _mm256_div_pd(_mm256_set1_pd(1.0), iz);
+        let uf = _mm256_mul_pd(
+            _mm256_add_pd(
+                _mm256_set1_pd(uz_x0),
+                _mm256_mul_pd(vx, _mm256_set1_pd(uz_dx)),
+            ),
+            d,
+        );
+        _mm256_storeu_pd(dist.as_mut_ptr(), d);
+        let uf_floor = _mm256_floor_pd(uf);
+        let u_i = _mm256_cvttpd_epi32(uf_floor);
+        let mut uf_arr = [0.0f64; 4];
+        _mm256_storeu_pd(uf_arr.as_mut_ptr(), uf_floor);
+        let mut u_arr = [0i32; 4];
+        _mm_storeu_si128(u_arr.as_mut_ptr() as *mut __m128i, u_i);
+        for lane in 0..4 {
+            col_u[lane] = if uf_arr[lane].is_finite() && uf_arr[lane].abs() < 1.0e9 {
+                u_arr[lane]
+            } else {
+                i32::MIN
+            };
+        }
+    }
+    let v_half_h = _mm256_set1_pd(half_h);
+    let v_half = _mm256_set1_pd(0.5);
+    let v_lo = _mm256_set1_pd(-1_000_000.0);
+    let v_hi = _mm256_set1_pd(1_000_000.0);
+    macro_rules! edge {
+        ($mask:expr, $proj:expr, $out:expr) => {{
+            if flags & $mask != 0 {
+                let coord = _mm256_sub_pd(v_half_h, _mm256_mul_pd($proj, iz));
+                let v = _mm256_min_pd(
+                    _mm256_max_pd(_mm256_sub_pd(coord, v_half), v_lo),
+                    v_hi,
+                );
+                let y = _mm256_cvttpd_epi32(_mm256_round_pd::<
+                    { _MM_FROUND_TO_POS_INF | _MM_FROUND_NO_EXC },
+                >(v));
+                _mm_storeu_si128($out.as_mut_ptr() as *mut __m128i, y);
+            }
+        }};
+    }
+    edge!(SEG_PROJ_TOP, _mm256_set1_pd(top_proj), top_y);
+    edge!(SEG_PROJ_BOT, _mm256_set1_pd(bot_proj), bot_y);
+    edge!(SEG_PROJ_BTOP, _mm256_set1_pd(btop_proj), btop_y);
+    edge!(SEG_PROJ_BBOT, _mm256_set1_pd(bbot_proj), bbot_y);
+}
+
+impl<'a> RenderCtx<'a> {
     fn render_subsector(&mut self, ss_idx: usize) {
         let Some(&(first, count)) = self.rmap.subsectors.get(ss_idx) else {
             return;
@@ -7409,10 +11375,40 @@ impl<'a> RenderCtx<'a> {
                 .put(front_sec_idx, planes.0, planes.1);
             planes
         };
-        for i in first..first.saturating_add(count).min(self.rmap.segs.len()) {
-            self.render_seg(i, floorplane, ceilingplane);
-            if self.solid_cols >= self.render_width {
-                return;
+        let seg_end = first.saturating_add(count).min(self.rmap.segs.len());
+        let simd_d = simd::dispatch();
+        let use_precull = simd_d.level >= simd::SimdLevel::Avx;
+        let mut i = first;
+        while i < seg_end {
+            if use_precull && i + 4 <= seg_end {
+                // SAFETY: `i..i+4` is inside `seg_geom` and the kernel is pure FP.
+                let mask = unsafe {
+                    (simd_d.seg_precull4)(
+                        &self.rmap.seg_geom[i..i + 4],
+                        self.vx,
+                        self.vy,
+                        self.cos_a,
+                        self.sin_a,
+                        self.frustum_slope,
+                    )
+                };
+                for k in 0..4usize {
+                    if mask & (1 << k) != 0 {
+                        self.render_seg(i + k, floorplane, ceilingplane);
+                    } else if let Some(s) = self.stats.as_deref_mut() {
+                        s.render_seg_calls += 1;
+                    }
+                    if self.solid_cols >= self.render_width {
+                        return;
+                    }
+                }
+                i += 4;
+            } else {
+                self.render_seg(i, floorplane, ceilingplane);
+                if self.solid_cols >= self.render_width {
+                    return;
+                }
+                i += 1;
             }
         }
     }
@@ -7450,14 +11446,16 @@ impl<'a> RenderCtx<'a> {
         }
 
         const NEAR: f64 = 0.05;
-        let mut tz1 = dx1 * self.cos_a + dy1 * self.sin_a;
-        let mut tz2 = dx2 * self.cos_a + dy2 * self.sin_a;
+        // SAFETY: pure floating-point endpoint transform over finite seg coords.
+        let (mut tx1, mut tz1, mut tx2, mut tz2) = unsafe {
+            (simd::dispatch().seg_transform)(
+                dx1, dy1, dx2, dy2, self.sin_a, self.cos_a,
+            )
+        };
         // Reject fully-behind segments before paying for the lateral transform.
         if tz1 < NEAR && tz2 < NEAR {
             return;
         }
-        let mut tx1 = dx1 * self.sin_a - dy1 * self.cos_a;
-        let mut tx2 = dx2 * self.sin_a - dy2 * self.cos_a;
         // Defer texture-coordinate clipping until the segment is actually
         // visible. Store the exact clip factors so replaying the same f64
         // updates in order yields bit-identical `u1`/`u2`.
@@ -8068,6 +12066,25 @@ impl<'a> RenderCtx<'a> {
         let loop_hi = ix2 as usize + 1;
         let first_word = loop_lo >> 6;
         let last_word = (loop_hi - 1) >> 6;
+        let simd_d = simd::dispatch();
+        let use_proj4 = simd_d.level >= simd::SimdLevel::Sse41;
+        let proj_flags = (if need_top_y { SEG_PROJ_TOP } else { 0 })
+            | (if need_bot_y { SEG_PROJ_BOT } else { 0 })
+            | (if has_upper { SEG_PROJ_BTOP } else { 0 })
+            | (if has_lower { SEG_PROJ_BBOT } else { 0 })
+            | (if back_info.is_none() || has_upper || has_lower || record_masked {
+                SEG_PROJ_DIST_U
+            } else {
+                0
+            });
+        let mut batch_x0: usize = usize::MAX;
+        let mut b_inv_z = [0.0f64; 4];
+        let mut b_top_y = [0i32; 4];
+        let mut b_bot_y = [0i32; 4];
+        let mut b_btop_y = [0i32; 4];
+        let mut b_bbot_y = [0i32; 4];
+        let mut b_dist = [0.0f64; 4];
+        let mut b_col_u = [0i32; 4];
         for wi in first_word..=last_word {
             let base = wi << 6;
             let word_lo = loop_lo.max(base);
@@ -8085,8 +12102,49 @@ impl<'a> RenderCtx<'a> {
             }
             while word != 0 {
             let bit = word.trailing_zeros() as usize;
-            word &= word - 1;
             let xu = base + bit;
+            let in_batch_slot = if batch_x0 != usize::MAX
+                && xu >= batch_x0
+                && xu < batch_x0 + 4
+            {
+                Some(xu - batch_x0)
+            } else {
+                if use_proj4
+                    && need_drawseg_cols
+                    && bit + 4 <= 64
+                    && ((word >> bit) & 0xF) == 0xF
+                {
+                    batch_x0 = xu;
+                    // SAFETY: pure per-column projection over 4 in-bounds
+                    // columns; output arrays are fixed 4-element stack arrays.
+                    unsafe {
+                        (simd_d.seg_project4)(
+                            inv_z_x0,
+                            inv_z_dx,
+                            xu as i32,
+                            half_h,
+                            top_proj,
+                            bot_proj,
+                            btop_proj,
+                            bbot_proj,
+                            uz_x0,
+                            uz_dx,
+                            proj_flags,
+                            &mut b_inv_z,
+                            &mut b_top_y,
+                            &mut b_bot_y,
+                            &mut b_btop_y,
+                            &mut b_bbot_y,
+                            &mut b_dist,
+                            &mut b_col_u,
+                        );
+                    }
+                    Some(0)
+                } else {
+                    None
+                }
+            };
+            word &= word - 1;
             let x = xu as i32;
             let xf = x as f64;
             let ds_col = (x - ix1) as usize;
@@ -8097,7 +12155,11 @@ impl<'a> RenderCtx<'a> {
                 continue;
             }
 
-            let inv_z = inv_z_x0 + xf * inv_z_dx;
+            let inv_z = if let Some(bi) = in_batch_slot {
+                b_inv_z[bi]
+            } else {
+                inv_z_x0 + xf * inv_z_dx
+            };
             if inv_z <= 0.0 {
                 solid_all_closed = false;
                 continue;
@@ -8114,9 +12176,13 @@ impl<'a> RenderCtx<'a> {
             // Non-masked drawseg columns only record `top`/`bot` in the 4-byte
             // `DrawSegCol` and defer `1.0 / inv_z`.
             let (col_dist_masked, mut col_u) = if record_masked {
-                let d = 1.0 / inv_z;
-                let u = floor_to_i32((uz_x0 + xf * uz_dx) * d);
-                (d, u)
+                if let Some(bi) = in_batch_slot {
+                    (b_dist[bi], b_col_u[bi])
+                } else {
+                    let d = 1.0 / inv_z;
+                    let u = floor_to_i32((uz_x0 + xf * uz_dx) * d);
+                    (d, u)
+                }
             } else {
                 (0.0, 0)
             };
@@ -8124,12 +12190,20 @@ impl<'a> RenderCtx<'a> {
             // Unified half-open vertical span for this column's pixel centers,
             // computed only when the corresponding edge is actually used.
             let top_y = if need_top_y {
-                pixel_index_bounded(half_h - top_proj * inv_z)
+                if let Some(bi) = in_batch_slot {
+                    b_top_y[bi]
+                } else {
+                    pixel_index_bounded(half_h - top_proj * inv_z)
+                }
             } else {
                 0
             };
             let bot_y = if need_bot_y {
-                pixel_index_bounded(half_h - bot_proj * inv_z)
+                if let Some(bi) = in_batch_slot {
+                    b_bot_y[bi]
+                } else {
+                    pixel_index_bounded(half_h - bot_proj * inv_z)
+                }
             } else {
                 0
             };
@@ -8160,9 +12234,13 @@ impl<'a> RenderCtx<'a> {
                     let y0 = top_y.max(cclip);
                     let y1 = bot_y.min(fclip);
                     if y0 < y1 {
-                        let dist = 1.0 / inv_z;
+                        let (dist, col_u) = if let Some(bi) = in_batch_slot {
+                            (b_dist[bi], b_col_u[bi])
+                        } else {
+                            let d = 1.0 / inv_z;
+                            (d, floor_to_i32((uz_x0 + xf * uz_dx) * d))
+                        };
                         let col_inv_focal = dist * inv_focal_y;
-                        let col_u = floor_to_i32((uz_x0 + xf * uz_dx) * dist);
                         let col_shade = front_light.shade_inv_z(inv_z);
                         wall_pixels_seg += self.draw_wall_tier(
                             xu,
@@ -8189,12 +12267,20 @@ impl<'a> RenderCtx<'a> {
                     // Same pixel-center rule for the inner tier boundaries,
                     // computed only when the corresponding tier exists.
                     let btop_y = if has_upper {
-                        pixel_index_bounded(half_h - btop_proj * inv_z)
+                        if let Some(bi) = in_batch_slot {
+                            b_btop_y[bi]
+                        } else {
+                            pixel_index_bounded(half_h - btop_proj * inv_z)
+                        }
                     } else {
                         0
                     };
                     let bbot_y = if has_lower {
-                        pixel_index_bounded(half_h - bbot_proj * inv_z)
+                        if let Some(bi) = in_batch_slot {
+                            b_bbot_y[bi]
+                        } else {
+                            pixel_index_bounded(half_h - bbot_proj * inv_z)
+                        }
                     } else {
                         0
                     };
@@ -8209,6 +12295,9 @@ impl<'a> RenderCtx<'a> {
                         if u_start < u_end {
                             let dist = if record_masked {
                                 col_dist_masked
+                            } else if let Some(bi) = in_batch_slot {
+                                col_u = b_col_u[bi];
+                                b_dist[bi]
                             } else {
                                 let d = 1.0 / inv_z;
                                 col_u = floor_to_i32((uz_x0 + xf * uz_dx) * d);
@@ -8240,6 +12329,9 @@ impl<'a> RenderCtx<'a> {
                             if !have_tier_props {
                                 let dist = if record_masked {
                                     col_dist_masked
+                                } else if let Some(bi) = in_batch_slot {
+                                    col_u = b_col_u[bi];
+                                    b_dist[bi]
                                 } else {
                                     let d = 1.0 / inv_z;
                                     col_u = floor_to_i32((uz_x0 + xf * uz_dx) * d);
@@ -8582,17 +12674,20 @@ impl<'a> RenderCtx<'a> {
             if idx == 0 {
                 group.start_x = x;
             }
-            group.cols[idx] = WallColDraw {
-                v_fixed,
-                v_step,
-                col_ptr,
-                row,
-                y0: y0c,
-                y1: y1_write,
-                height: height as u32,
-                dst_col: idx as u8,
-                pow2,
-            };
+            let (height_mask, h_fixed, h_minus1) =
+                wall_group_wrap_constants(height, pow2);
+            group.v_fixed[idx] = v_fixed;
+            group.v_step[idx] = v_step;
+            group.col_ptr[idx] = col_ptr;
+            group.rows[idx] = row;
+            group.y0[idx] = y0c;
+            group.y1[idx] = y1_write;
+            group.height[idx] = height as u32;
+            group.height_mask[idx] = height_mask;
+            group.h_fixed[idx] = h_fixed;
+            group.h_minus1[idx] = h_minus1;
+            group.pow2[idx] = pow2;
+            group.dst_col[idx] = idx as u8;
             if track {
                 group.index_rows[idx] = tables.index_row_for_colormap(view_colormap, shade);
             }
@@ -10001,9 +14096,53 @@ impl<'a> RenderCtx<'a> {
         let mut clip_grid = std::mem::take(&mut *self.drawseg_grid);
         let mut ds_candidates = std::mem::take(&mut *self.sprite_ds_candidates);
         let frustum_slope = self.frustum_slope;
+        let simd_d = simd::dispatch();
         // Conservative horizontal sprite margin (supports sprites up to 512
         // map units wide) combined with Vanilla's close-range `4 * tz` bound.
         const SPRITE_FRUSTUM_MARGIN: f64 = 256.0;
+        // Batch the main thing list four at a time through the vectorized
+        // transform/frustum pre-cull, preserving ascending index order.
+        let mut batch_wx = [0.0f64; 4];
+        let mut batch_wy = [0.0f64; 4];
+        let mut batch_meta: [(usize, f64, f64, f64); 4] = [(0, 0.0, 0.0, 0.0); 4];
+        let mut batch_len = 0usize;
+        let mut batch_tz = [0.0f64; 4];
+        let mut batch_tx = [0.0f64; 4];
+        let flush_thing_batch = |len: usize,
+                                 wx: &[f64; 4],
+                                 wy: &[f64; 4],
+                                 meta: &[(usize, f64, f64, f64); 4],
+                                 tz: &mut [f64; 4],
+                                 tx: &mut [f64; 4],
+                                 vis: &mut Vec<(SpriteSrc, f64, f64, f64, f64, f64)>| {
+            if len == 0 {
+                return;
+            }
+            // SAFETY: pure FP transform/cull over four fixed lanes; padding
+            // lanes beyond `len` are ignored via the `mask &= (1 << len)-1`.
+            let mut mask = unsafe {
+                (simd_d.thing_cull4)(
+                    wx,
+                    wy,
+                    self.vx,
+                    self.vy,
+                    self.cos_a,
+                    self.sin_a,
+                    frustum_slope,
+                    tz,
+                    tx,
+                )
+            };
+            if len < 4 {
+                mask &= (1u8 << len) - 1;
+            }
+            while mask != 0 {
+                let k = mask.trailing_zeros() as usize;
+                let (ti, wx, wy, wz) = meta[k];
+                vis.push((SpriteSrc::Thing(ti), tz[k], tx[k], wx, wy, wz));
+                mask &= mask - 1;
+            }
+        };
         for (ti, th) in self.level.things.iter().enumerate() {
             let frame_thing = self.frame.thing(ti);
             let active = frame_thing.map(|t| t.active).unwrap_or(th.active);
@@ -10020,18 +14159,32 @@ impl<'a> RenderCtx<'a> {
                     fixed_to_f64(th.y),
                     fixed_to_f64(th.z),
                 ));
-            let dx = wx - self.vx;
-            let dy = wy - self.vy;
-            let tz = dx * self.cos_a + dy * self.sin_a;
-            if tz < 4.0 {
-                continue;
+            batch_wx[batch_len] = wx;
+            batch_wy[batch_len] = wy;
+            batch_meta[batch_len] = (ti, wx, wy, wz);
+            batch_len += 1;
+            if batch_len == 4 {
+                flush_thing_batch(
+                    batch_len,
+                    &batch_wx,
+                    &batch_wy,
+                    &batch_meta,
+                    &mut batch_tz,
+                    &mut batch_tx,
+                    &mut vis,
+                );
+                batch_len = 0;
             }
-            let tx = dx * self.sin_a - dy * self.cos_a;
-            if tx.abs() > (tz * 4.0).min(tz * frustum_slope + SPRITE_FRUSTUM_MARGIN) {
-                continue;
-            }
-            vis.push((SpriteSrc::Thing(ti), tz, tx, wx, wy, wz));
         }
+        flush_thing_batch(
+            batch_len,
+            &batch_wx,
+            &batch_wy,
+            &batch_meta,
+            &mut batch_tz,
+            &mut batch_tx,
+            &mut vis,
+        );
         for (mi, m) in self.level.missiles.iter().enumerate() {
             if !m.active {
                 continue;
@@ -10224,51 +14377,20 @@ impl<'a> RenderCtx<'a> {
                 let cols_seg = &self.drawseg_cols[arena_off..arena_off + n];
                 let clip_top_out = &mut cliptop[sp_off..sp_off + n];
                 let clip_bot_out = &mut clipbot[sp_off..sp_off + n];
-                for i in 0..n {
-                    let col = cols_seg[i];
-                    if col.top == DRAWSEG_COL_UNDRAWN {
-                        continue;
-                    }
-                    let ds_top = col.top as i32;
-                    let ds_bot = col.bot as i32;
-                    let old_ct = clip_top_out[i];
-                    let old_cb = clip_bot_out[i];
-                    if ds_top >= ds_bot {
-                        if !sprite_col_closed(old_ct, old_cb, view_h) {
-                            closed_cols += 1;
-                        }
-                        if old_ct == CLIP_UNSET {
-                            unset_top -= 1;
-                        }
-                        if old_cb == CLIP_UNSET {
-                            unset_bot -= 1;
-                        }
-                        clip_top_out[i] = view_h;
-                        clip_bot_out[i] = 0;
-                        continue;
-                    }
-                    let mut new_ct = old_ct;
-                    let mut new_cb = old_cb;
-                    let mut changed = false;
-                    if clip_top && old_ct == CLIP_UNSET {
-                        new_ct = ds_top;
-                        clip_top_out[i] = ds_top;
-                        unset_top -= 1;
-                        changed = true;
-                    }
-                    if clip_bot && old_cb == CLIP_UNSET {
-                        new_cb = ds_bot;
-                        clip_bot_out[i] = ds_bot;
-                        unset_bot -= 1;
-                        changed = true;
-                    }
-                    if changed
-                        && !sprite_col_closed(old_ct, old_cb, view_h)
-                        && sprite_col_closed(new_ct, new_cb, view_h)
-                    {
-                        closed_cols += 1;
-                    }
-                }
+                // SAFETY: pure column-state merge over equal-length slices.
+                let (ut_dec, ub_dec, cl_inc) = unsafe {
+                    (simd_d.clip_merge)(
+                        cols_seg,
+                        clip_top_out,
+                        clip_bot_out,
+                        clip_top,
+                        clip_bot,
+                        view_h,
+                    )
+                };
+                unset_top = unset_top.saturating_sub(ut_dec as usize);
+                unset_bot = unset_bot.saturating_sub(ub_dec as usize);
+                closed_cols += cl_inc as usize;
                 if closed_cols == span_len {
                     break;
                 }
@@ -10279,30 +14401,26 @@ impl<'a> RenderCtx<'a> {
 
             // Boom `R_DrawSprite` heightsec clipping was resolved once during
             // projection; merge those bounds into this sprite's clip arrays.
-            if let Some(ct) = heightsec_top {
-                for slot in cliptop.iter_mut().take(span_len) {
-                    if *slot == CLIP_UNSET || ct > *slot {
-                        *slot = ct;
-                    }
+            if heightsec_top.is_some() || heightsec_bottom.is_some() {
+                // SAFETY: pure bound merge over equal-length clip slices.
+                unsafe {
+                    (simd_d.clip_heightsec)(
+                        &mut cliptop[..span_len],
+                        &mut clipbot[..span_len],
+                        heightsec_top.is_some(),
+                        heightsec_top.unwrap_or(0),
+                        heightsec_bottom.is_some(),
+                        heightsec_bottom.unwrap_or(0),
+                    );
                 }
             }
-            if let Some(h) = heightsec_bottom {
-                for slot in clipbot.iter_mut().take(span_len) {
-                    if *slot == CLIP_UNSET || h < *slot {
-                        *slot = h;
-                    }
-                }
-            }
-
-            for slot in cliptop.iter_mut() {
-                if *slot == CLIP_UNSET {
-                    *slot = 0;
-                }
-            }
-            for slot in clipbot.iter_mut() {
-                if *slot == CLIP_UNSET {
-                    *slot = view_h;
-                }
+            // SAFETY: pure sentinel finalization over equal-length clip slices.
+            unsafe {
+                (simd_d.clip_finalize)(
+                    &mut cliptop[..span_len],
+                    &mut clipbot[..span_len],
+                    view_h,
+                );
             }
 
             if fuzzy {
@@ -10829,12 +14947,14 @@ fn draw_psprite(
         return;
     }
 
-    for col_idx in sprite_col0..sprite_col1 {
+    let mut col_idx = sprite_col0;
+    while col_idx < sprite_col1 {
         let vx = (col_idx as usize) << detail_shift;
         let center_native = (vx as f64) + 0.5 * block;
         let virtual_x = 160.0 + (center_native - center_x) * inv_scale_x;
         let col = floor_to_i32(virtual_x - origin_x);
         if col < 0 || col >= width {
+            col_idx += 1;
             continue;
         }
         let Some(col_info) = decoded.columns.get(col as usize).copied() else {
@@ -10843,7 +14963,23 @@ fn draw_psprite(
         if !col_info.valid {
             break;
         }
-        let screen_x = view.x + vx;
+        // Group consecutive native columns that sample the same virtual
+        // texture column: they share the same post geometry and row map, so
+        // each output row is shaded once and written as one horizontal span.
+        let mut run_end = col_idx + 1;
+        while run_end < sprite_col1 {
+            let vx_next = (run_end as usize) << detail_shift;
+            let center_next = (vx_next as f64) + 0.5 * block;
+            let virtual_next = 160.0 + (center_next - center_x) * inv_scale_x;
+            let col_next = floor_to_i32(virtual_next - origin_x);
+            if col_next != col {
+                break;
+            }
+            run_end += 1;
+        }
+        let first_screen_x = view.x + vx;
+        let span_px = ((run_end - col_idx) as usize) << detail_shift;
+        let max_screen_x = fb.width.min(first_screen_x.saturating_add(span_px));
         let mut col_height = 0i32;
         let posts = decoded.column_posts(col as usize).unwrap_or(&[]);
         for post in posts {
@@ -10860,20 +14996,18 @@ fn draw_psprite(
                     floor_to_i32((((sy as f64) + 0.5) - center_y) * inv_scale_y - base_y);
                 if row >= 0 && (row as usize) < post.len {
                     let dst_y = view.y + (sy as usize);
-                    if dst_y >= fb.height || screen_x >= fb.width {
+                    if dst_y >= fb.height || first_screen_x >= max_screen_x {
                         continue;
                     }
-                    let dst_idx = dst_y * fb.width + screen_x;
                     let raw = patch[post.data_start + (row as usize)];
                     let px = shade_pixel(raw as usize, shade_row, bright);
-                    fb.pixels[dst_idx] = px;
-                    if detail_shift != 0 && screen_x + 1 < fb.width {
-                        fb.pixels[dst_idx + 1] = px;
-                    }
+                    let dst_idx = dst_y * fb.width + first_screen_x;
+                    fb.pixels[dst_idx..dst_idx + (max_screen_x - first_screen_x)].fill(px);
                 }
             }
         }
         fuzz.colheight = col_height;
+        col_idx = run_end;
     }
 }
 
@@ -11381,6 +15515,7 @@ pub fn render_viewport(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::simd::{self, SimdDispatch, SimdLevel};
     use crate::render::{test_solid_patch, Palette};
     use doom_sim::weapons::PspriteFrame;
 
@@ -11537,7 +15672,8 @@ mod tests {
             (1, 1, 11, 0.5, 8.0, wrap_col.as_ptr(), wrap_tex.height, false),
             (2, 2, 6, 2.0, 3.0, MISSING_WALL_COL.as_ptr(), 1, true),
         ];
-        let mut entries: [WallColDraw<'_>; 4] = std::array::from_fn(|i| {
+        let mut group = WallGroup::new();
+        for i in 0..4 {
             let (dst_col, y0, y1, inv_focal, v_anchor, col_ptr, height, pow2) = specs[i];
             let (v_fixed, v_step) = wall_v_dda_params(
                 v_anchor - vz,
@@ -11547,27 +15683,28 @@ mod tests {
                 height,
                 pow2,
             );
-            WallColDraw {
-                v_fixed,
-                v_step,
-                col_ptr,
-                row,
-                y0,
-                y1,
-                height: height as u32,
-                dst_col,
-                pow2,
-            }
-        });
-        let index_rows = [index_row; 4];
-        let brights = [None; 4];
+            let (height_mask, h_fixed, h_minus1) =
+                wall_group_wrap_constants(height, pow2);
+            group.v_fixed[i] = v_fixed;
+            group.v_step[i] = v_step;
+            group.col_ptr[i] = col_ptr;
+            group.rows[i] = row;
+            group.index_rows[i] = index_row;
+            group.y0[i] = y0;
+            group.y1[i] = y1;
+            group.height[i] = height as u32;
+            group.height_mask[i] = height_mask;
+            group.h_fixed[i] = h_fixed;
+            group.h_minus1[i] = h_minus1;
+            group.pow2[i] = pow2;
+            group.dst_col[i] = dst_col;
+        }
+        group.len = 4;
         let start_dst_x = 3usize;
         let fb_width = fb.width;
-        let n = entries.len();
+        let n = group.len;
         draw_wall_group_entries::<false, true, false>(
-            &mut entries,
-            &index_rows,
-            &brights,
+            &mut group,
             n,
             0,
             11,
@@ -11580,8 +15717,8 @@ mod tests {
             fb.palette_indices.as_mut_ptr(),
         );
 
-        for (i, &(dst_col, y0, y1, inv_focal, v_anchor, col_ptr, height, pow2)) in
-            specs.iter().enumerate()
+        for &(dst_col, y0, y1, inv_focal, v_anchor, col_ptr, height, pow2) in
+            specs.iter()
         {
             let x = start_dst_x + dst_col as usize;
             let col = unsafe { std::slice::from_raw_parts(col_ptr, height) };
@@ -11597,7 +15734,7 @@ mod tests {
                 let src = col[ty] as usize;
                 let dst = (view_y + y as usize) * fb_width + x;
                 expected_pixels[dst] = row[src];
-                expected_indices[dst] = index_rows[i][src];
+                expected_indices[dst] = index_row[src];
             }
         }
         assert_eq!(fb.pixels, expected_pixels);
@@ -14177,9 +18314,12 @@ mod tests {
                 closed[x as usize] = true;
             }
             // Invariant: ranges remain strictly sorted and non-adjacent.
-            for w in ss.ranges.windows(2) {
-                assert!(w[0].0 <= w[0].1);
-                assert!(w[0].1 + 1 < w[1].0);
+            assert_eq!(ss.first.len(), ss.last.len());
+            for w in 0..ss.first.len() {
+                assert!(ss.first[w] <= ss.last[w]);
+                if w + 1 < ss.first.len() {
+                    assert!(ss.last[w] + 1 < ss.first[w + 1]);
+                }
             }
             for x1 in (0..128i32).step_by(3) {
                 for x2 in (x1..128i32).step_by(5) {
@@ -14313,24 +18453,33 @@ mod tests {
                     col.len(),
                     pow2,
                 );
-                let mut entries = [WallColDraw {
-                    v_fixed: vf,
-                    v_step: vs,
-                    col_ptr: col.as_ptr(),
-                    row,
-                    y0,
-                    y1,
-                    height: col.len() as u32,
-                    dst_col: 0,
-                    pow2,
-                }];
-                let index_rows = [index_row];
-                let brights = [bright];
+                let mut group = WallGroup::new();
+                let (height_mask, h_fixed, h_minus1) =
+                    wall_group_wrap_constants(col.len(), pow2);
+                group.v_fixed[0] = vf;
+                group.v_step[0] = vs;
+                group.col_ptr[0] = col.as_ptr();
+                group.rows[0] = row;
+                group.index_rows[0] = index_row;
+                group.brights[0] = bright;
+                group.y0[0] = y0;
+                group.y1[0] = y1;
+                group.height[0] = col.len() as u32;
+                group.height_mask[0] = height_mask;
+                group.h_fixed[0] = h_fixed;
+                group.h_minus1[0] = h_minus1;
+                group.pow2[0] = pow2;
+                group.dst_col[0] = 0;
+                group.len = 1;
+                group.min_y = y0;
+                group.max_y = y1;
+                group.inner_min_y = y0;
+                group.inner_max_y = y1;
+                group.any_bright = true;
+                group.all_pow2 = pow2;
                 if pow2 {
                     draw_wall_group_entries::<true, true, true>(
-                        &mut entries,
-                        &index_rows,
-                        &brights,
+                        &mut group,
                         1,
                         y0,
                         y1,
@@ -14344,9 +18493,7 @@ mod tests {
                     );
                 } else {
                     draw_wall_group_entries::<true, true, false>(
-                        &mut entries,
-                        &index_rows,
-                        &brights,
+                        &mut group,
                         1,
                         y0,
                         y1,
@@ -14398,7 +18545,9 @@ mod tests {
         fb.palette_indices.fill(0xEE);
         let mut exp_px = fb.pixels.clone();
         let mut exp_ix = fb.palette_indices.clone();
-        let mut entries: [WallColDraw<'_>; 4] = std::array::from_fn(|i| {
+        let brights = [bright, None, bright, None];
+        let mut group = WallGroup::new();
+        for i in 0..4 {
             let (dst_col, y0, y1, inv_focal, v_anchor, col, pow2) = specs[i];
             let (vf, vs) = wall_v_dda_params(
                 v_anchor - vz,
@@ -14408,26 +18557,34 @@ mod tests {
                 col.len(),
                 pow2,
             );
-            WallColDraw {
-                v_fixed: vf,
-                v_step: vs,
-                col_ptr: col.as_ptr(),
-                row,
-                y0,
-                y1,
-                height: col.len() as u32,
-                dst_col,
-                pow2,
-            }
-        });
-        let index_rows = [index_row; 4];
-        let brights = [bright, None, bright, None];
+            let (height_mask, h_fixed, h_minus1) =
+                wall_group_wrap_constants(col.len(), pow2);
+            group.v_fixed[i] = vf;
+            group.v_step[i] = vs;
+            group.col_ptr[i] = col.as_ptr();
+            group.rows[i] = row;
+            group.index_rows[i] = index_row;
+            group.brights[i] = brights[i];
+            group.y0[i] = y0;
+            group.y1[i] = y1;
+            group.height[i] = col.len() as u32;
+            group.height_mask[i] = height_mask;
+            group.h_fixed[i] = h_fixed;
+            group.h_minus1[i] = h_minus1;
+            group.pow2[i] = pow2;
+            group.dst_col[i] = dst_col;
+        }
+        group.len = 4;
+        group.min_y = 1;
+        group.max_y = 22;
+        group.inner_min_y = 5;
+        group.inner_max_y = 18;
+        group.any_bright = true;
+        group.all_pow2 = false;
         // min_y=1, max_y=22, inner_min_y=max(y0)=5, inner_max_y=min(y1)=18
         // -> blocks [5..9), [9..13), [13..17) hit the uniform interior loop!
         draw_wall_group_entries::<true, true, false>(
-            &mut entries,
-            &index_rows,
-            &brights,
+            &mut group,
             4,
             1,
             22,
@@ -14465,5 +18622,2573 @@ mod tests {
         }
         assert_eq!(fb.pixels, exp_px, "uniform-interior pixels mismatch");
         assert_eq!(fb.palette_indices, exp_ix, "uniform-interior indices mismatch");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_flat(
+        d: &SimdDispatch,
+        bright_on: bool,
+        track_on: bool,
+        flat: &[u8; 4096],
+        row_run: &[u32; 256],
+        index_run: &[u8; 256],
+        bright: &BrightLookup<'_, '_>,
+        u: u64,
+        v: u64,
+        du: u64,
+        dv: u64,
+        dst: &mut [u32],
+        dst_idx: &mut [u8],
+    ) {
+        let idx = (bright_on as usize) * 2 + (track_on as usize);
+        unsafe {
+            (d.flat_row[idx])(
+                flat, row_run, index_run, bright, u, v, du, dv, dst, dst_idx,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_sky(
+        d: &SimdDispatch,
+        track: bool,
+        cyl: bool,
+        pow2: bool,
+        xs: usize,
+        len: usize,
+        delta: f64,
+        mid: f64,
+        sky_y: usize,
+        vfactor: &[f64],
+        col_offset: &[u32],
+        columns: &[u8],
+        height: usize,
+        mask: usize,
+        dst: &mut [u32],
+        dst_idx: &mut [u8],
+        color_row: &[u32; 256],
+        index_row: &[u8; 256],
+    ) {
+        let idx = ((track as usize) << 2) | ((cyl as usize) << 1) | (pow2 as usize);
+        unsafe {
+            (d.sky_run[idx])(
+                xs,
+                len,
+                delta,
+                mid,
+                sky_y,
+                vfactor,
+                col_offset,
+                columns,
+                height,
+                mask,
+                dst,
+                dst_idx,
+                color_row,
+                index_row,
+            );
+        }
+    }
+
+    #[test]
+    fn f64_to_u6_58_tier_parity_matches_scalar() {
+        let values = [
+            0.0f64,
+            -0.0,
+            0.0001,
+            -0.0001,
+            0.5,
+            -0.5,
+            1.0,
+            -1.0,
+            63.9999,
+            -63.9999,
+            64.0,
+            -64.0,
+            193.25,
+            -512.75,
+            4095.125,
+            -4095.125,
+            1.0000000000000002,
+            -1.0000000000000002,
+            1.0e12 + 0.25,
+            -1.0e12 - 0.25,
+            2.9e17,
+            -2.9e17,
+            1.0e18,
+            -1.0e18,
+        ];
+        for level in simd::supported_levels() {
+            let d = SimdDispatch::for_level(level);
+            let _g = simd::set_test_level(level);
+            for &v in &values {
+                let got = unsafe { (d.to_u6_58)(v) };
+                let want = unsafe { f64_to_u6_58_scalar(v) };
+                assert_eq!(got, want, "level={:?} v={v:?}", level.name());
+                let small = f64_to_u6_58_small(v);
+                assert_eq!(small, want, "small level={:?} v={v:?}", level.name());
+            }
+        }
+    }
+
+    #[test]
+    fn flat_row_tier_parity_matches_scalar() {
+        let flat: [u8; 4096] =
+            std::array::from_fn(|i| ((i.wrapping_mul(37) + (i >> 6) * 11) & 0xFF) as u8);
+        let row_run: [u32; 256] =
+            std::array::from_fn(|i| 0x0010_0000 ^ ((i as u32).wrapping_mul(0x0001_0307)));
+        let index_run: [u8; 256] =
+            std::array::from_fn(|i| (i as u8).wrapping_mul(29).wrapping_add(7));
+        let bright_mask: [u8; 256] = std::array::from_fn(|i| u8::from((i * 13) % 5 == 0));
+        let bright_row: [u32; 256] =
+            std::array::from_fn(|i| 0x00F0_0000 ^ ((i as u32).wrapping_mul(0x0000_0101)));
+        let bright_index: [u8; 256] =
+            std::array::from_fn(|i| (i as u8).wrapping_mul(17).wrapping_add(3));
+        let bright = BrightLookup {
+            mask: &bright_mask,
+            row: &bright_row,
+            index_row: &bright_index,
+            raw_row: None,
+        };
+        let lengths = [
+            0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 1920,
+        ];
+        let starts = [
+            (
+                0x0123_4567_89AB_CDEFu64,
+                0xFEDC_BA98_7654_3210u64,
+                0x1F2E_3D4C_5B6A_7988u64,
+                0x9A8B_7C6D_5E4F_3021u64,
+            ),
+            (0u64, 0u64, 0x4000_0000_0000_0000u64, 0xFC00_0000_0000_0000u64),
+            (u64::MAX, 0, 1, u64::MAX),
+            (
+                0x8000_0000_0000_0000,
+                0x8000_0000_0000_0000,
+                u64::MAX,
+                1,
+            ),
+        ];
+        let levels = simd::supported_levels();
+        let scalar = SimdDispatch::for_level(SimdLevel::Scalar);
+        for &(u, v, du, dv) in &starts {
+            for &len in &lengths {
+                for offset in [0usize, 1, 2, 3] {
+                    for bright_on in [false, true] {
+                        for track_on in [false, true] {
+                            let run = |d: &SimdDispatch| {
+                                let mut dst = vec![0xA5A5_A5A5u32; offset + len + 4];
+                                let mut idx = vec![0x5Au8; offset + len + 4];
+                                if track_on {
+                                    invoke_flat(
+                                        d,
+                                        bright_on,
+                                        true,
+                                        &flat,
+                                        &row_run,
+                                        &index_run,
+                                        &bright,
+                                        u,
+                                        v,
+                                        du,
+                                        dv,
+                                        &mut dst[offset..offset + len],
+                                        &mut idx[offset..offset + len],
+                                    );
+                                } else {
+                                    invoke_flat(
+                                        d,
+                                        bright_on,
+                                        false,
+                                        &flat,
+                                        &row_run,
+                                        &index_run,
+                                        &bright,
+                                        u,
+                                        v,
+                                        du,
+                                        dv,
+                                        &mut dst[offset..offset + len],
+                                        &mut [],
+                                    );
+                                }
+                                (dst, idx)
+                            };
+                            let want = run(&scalar);
+                            for &level in &levels {
+                                let d = SimdDispatch::for_level(level);
+                                let got = run(&d);
+                                assert_eq!(
+                                    got.0, want.0,
+                                    "level={:?} len={len} off={offset} bright={bright_on} track={track_on} u={u:016x} v={v:016x}",
+                                    level.name()
+                                );
+                                if track_on {
+                                    assert_eq!(
+                                        got.1, want.1,
+                                        "idx level={:?} len={len} off={offset} bright={bright_on}",
+                                        level.name()
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sky_run_tier_parity_matches_scalar() {
+        let color_row: [u32; 256] =
+            std::array::from_fn(|i| 0x0020_0000 ^ ((i as u32).wrapping_mul(0x0003_0507)));
+        let index_row: [u8; 256] =
+            std::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(11));
+        let vfactor: Vec<f64> = (0..2048)
+            .map(|i| match i % 19 {
+                0 => 0.0,
+                1 => -0.0,
+                2 => -0.5,
+                3 => 0.25,
+                4 => -1.0 - 1.0 / 1024.0,
+                5 => 3.75,
+                6 => -1000.25,
+                7 => 1024.5,
+                8 => 0.5,
+                _ => (i as f64) * 0.137 - 77.3,
+            })
+            .collect();
+        let col_offset: Vec<u32> = (0..2048)
+            .map(|x| (((x * 7 + x / 3) % 32) * 16) as u32)
+            .collect();
+        let col_offset_wrap: Vec<u32> = (0..2048)
+            .map(|x| (((x * 5 + x / 5) % 32) * 7) as u32)
+            .collect();
+        let columns_pow2: Vec<u8> = (0..32 * 16)
+            .map(|i| ((i * 13 + (i / 16) * 7 + 5) & 0xFF) as u8)
+            .collect();
+        let columns_wrap: Vec<u8> = (0..32 * 7)
+            .map(|i| ((i * 11 + (i / 7) * 3 + 9) & 0xFF) as u8)
+            .collect();
+        let lengths = [
+            0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 1920,
+        ];
+        let levels = simd::supported_levels();
+        let scalar = SimdDispatch::for_level(SimdLevel::Scalar);
+        for &len in &lengths {
+            for xs in [0usize, 1, 3] {
+                for offset in [0usize, 1, 2, 3] {
+                    for track in [false, true] {
+                        for cyl in [false, true] {
+                            for pow2 in [false, true] {
+                                let (offsets, columns, height, mask) = if pow2 {
+                                    (
+                                        col_offset.as_slice(),
+                                        columns_pow2.as_slice(),
+                                        16usize,
+                                        15usize,
+                                    )
+                                } else {
+                                    (
+                                        col_offset_wrap.as_slice(),
+                                        columns_wrap.as_slice(),
+                                        7usize,
+                                        0usize,
+                                    )
+                                };
+                                let sky_y = 3usize;
+                                let run = |d: &SimdDispatch| {
+                                    let mut dst = vec![0xDEAD_BEEFu32; offset + len + 4];
+                                    let mut idx = vec![0xEEu8; offset + len + 4];
+                                    let delta = 0.875_f64;
+                                    let mid = 17.25_f64;
+                                    if track {
+                                        invoke_sky(
+                                            d,
+                                            true,
+                                            cyl,
+                                            pow2,
+                                            xs,
+                                            len,
+                                            delta,
+                                            mid,
+                                            sky_y,
+                                            &vfactor,
+                                            offsets,
+                                            columns,
+                                            height,
+                                            mask,
+                                            &mut dst[offset..offset + len],
+                                            &mut idx[offset..offset + len],
+                                            &color_row,
+                                            &index_row,
+                                        );
+                                    } else {
+                                        invoke_sky(
+                                            d,
+                                            false,
+                                            cyl,
+                                            pow2,
+                                            xs,
+                                            len,
+                                            delta,
+                                            mid,
+                                            sky_y,
+                                            &vfactor,
+                                            offsets,
+                                            columns,
+                                            height,
+                                            mask,
+                                            &mut dst[offset..offset + len],
+                                            &mut [],
+                                            &color_row,
+                                            &index_row,
+                                        );
+                                    }
+                                    (dst, idx)
+                                };
+                                let want = run(&scalar);
+                                for &level in &levels {
+                                    let d = SimdDispatch::for_level(level);
+                                    let got = run(&d);
+                                    assert_eq!(
+                                        got.0, want.0,
+                                        "sky level={:?} len={len} xs={xs} off={offset} track={track} cyl={cyl} pow2={pow2}",
+                                        level.name()
+                                    );
+                                    if track {
+                                        assert_eq!(
+                                            got.1, want.1,
+                                            "sky idx level={:?} len={len} xs={xs} off={offset} cyl={cyl} pow2={pow2}",
+                                            level.name()
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plane_span_marked_tier_parity_matches_scalar() {
+        let levels = simd::supported_levels();
+        let lengths = [
+            0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 1920,
+        ];
+        for &level in &levels {
+            let d = SimdDispatch::for_level(level);
+            for &len in &lengths {
+                for offset in [0usize, 1, 2, 3] {
+                    let base = vec![VISPLANE_COL_EMPTY; offset + len + 4];
+                    for mark in [None, Some(0usize), Some(len / 2), Some(len.saturating_sub(1))] {
+                        let mut backing = base.clone();
+                        if let Some(pos) = mark {
+                            if pos < len {
+                                backing[offset + pos] = pack_visplane_col(4, 9);
+                            }
+                        }
+                        let slice = &backing[offset..offset + len];
+                        let got = unsafe { (d.plane_span_marked)(slice) };
+                        let want = unsafe { plane_span_marked_scalar(slice) };
+                        assert_eq!(
+                            got, want,
+                            "level={} len={len} off={offset} mark={mark:?}",
+                            level.name()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn visplane_skip_and_make_spans_tier_parity_matches_scalar() {
+        let levels = simd::supported_levels();
+        let scalar = SimdDispatch::for_level(SimdLevel::Scalar);
+        let patterns: Vec<Vec<u32>> = (0..16usize)
+            .map(|seed| {
+                let w = 64 + seed * 5;
+                let mut cols = vec![VISPLANE_COL_EMPTY; w + 2];
+                for x in 0..w {
+                    let v = match (x + seed * 3) % 11 {
+                        0 => pack_visplane_col(2, 5),
+                        1 => pack_visplane_col(2, 5),
+                        2 => VISPLANE_COL_EMPTY,
+                        3 => VISPLANE_COL_EMPTY,
+                        4 => pack_visplane_col(0, 7),
+                        5 => pack_visplane_col(6, 6),
+                        6 => pack_visplane_col(4, 3),
+                        _ => pack_visplane_col((x % 8) as u16, (x % 8 + 2) as u16),
+                    };
+                    cols[x + 1] = v;
+                }
+                cols
+            })
+            .collect();
+        for cols in &patterns {
+            let w = cols.len() - 2;
+            for prev in [VISPLANE_COL_EMPTY, pack_visplane_col(2, 5), 0u32, u32::MAX - 1] {
+                for start in [0usize, 1, 3, w / 2, w.saturating_sub(1)] {
+                    for end in [start, (start + 1).min(w - 1), (start + 7).min(w - 1), w - 1] {
+                        if start > end || end >= w {
+                            continue;
+                        }
+                        let want = unsafe { (scalar.visplane_skip)(cols, start, end, prev) };
+                        for &level in &levels {
+                            let d = SimdDispatch::for_level(level);
+                            let got = unsafe { (d.visplane_skip)(cols, start, end, prev) };
+                            assert_eq!(
+                                got, want,
+                                "skip level={} start={start} end={end} prev={prev:#x}",
+                                level.name()
+                            );
+                        }
+                    }
+                }
+            }
+            let view_h = 8usize;
+            let ref_spans = {
+                let _g = simd::set_test_level(SimdLevel::Scalar);
+                let mut spanstart = vec![0u32; view_h];
+                let mut out = Vec::new();
+                for_each_visplane_span(cols, 0, w - 1, view_h, &mut spanstart, |y, xs, xe| {
+                    out.push((y, xs, xe));
+                });
+                (spanstart, out)
+            };
+            for &level in &levels {
+                let _g = simd::set_test_level(level);
+                let mut spanstart = vec![0u32; view_h];
+                let mut out = Vec::new();
+                for_each_visplane_span(cols, 0, w - 1, view_h, &mut spanstart, |y, xs, xe| {
+                    out.push((y, xs, xe));
+                });
+                assert_eq!(
+                    (spanstart, out),
+                    ref_spans,
+                    "make_spans level={}",
+                    level.name()
+                );
+            }
+        }
+    }
+
+    fn synthetic_patch(
+        width: usize,
+        height: usize,
+        col_post: impl Fn(usize) -> Option<(u8, u8, u8)>,
+    ) -> Vec<u8> {
+        let mut patch = vec![0u8; 8 + width * 4];
+        patch[0..2].copy_from_slice(&(width as i16).to_le_bytes());
+        patch[2..4].copy_from_slice(&(height as i16).to_le_bytes());
+        // Center sprite patches horizontally and anchor their top at the
+        // thing's spawn height, matching Doom sprite patch conventions.
+        patch[4..6].copy_from_slice(&((width / 2) as i16).to_le_bytes());
+        patch[6..8].copy_from_slice(&(height as i16).to_le_bytes());
+        for col in 0..width {
+            let ofs = patch.len() as u32;
+            patch[8 + col * 4..8 + col * 4 + 4].copy_from_slice(&ofs.to_le_bytes());
+            if let Some((top, len, base)) = col_post(col) {
+                patch.push(top);
+                patch.push(len);
+                patch.push(0);
+                for k in 0..len as usize {
+                    patch.push(base.wrapping_add(((col * 23 + k * 31) & 0xFF) as u8));
+                }
+                patch.push(0);
+            }
+            patch.push(0xff);
+        }
+        patch
+    }
+
+    fn synthetic_texture_lump(names: &[(&str, u16, u16)]) -> Vec<u8> {
+        let n = names.len();
+        let mut lump = vec![0u8; 4 + n * 4];
+        lump[0..4].copy_from_slice(&(n as u32).to_le_bytes());
+        for (i, &(name, w, h)) in names.iter().enumerate() {
+            let ofs = lump.len() as u32;
+            lump[4 + i * 4..8 + i * 4].copy_from_slice(&ofs.to_le_bytes());
+            let mut rec = [0u8; 32];
+            let nb = name.as_bytes();
+            rec[..nb.len()].copy_from_slice(nb);
+            rec[12..14].copy_from_slice(&w.to_le_bytes());
+            rec[14..16].copy_from_slice(&h.to_le_bytes());
+            rec[20..22].copy_from_slice(&1u16.to_le_bytes());
+            rec[26..28].copy_from_slice(&(i as u16).to_le_bytes());
+            lump.extend_from_slice(&rec);
+        }
+        lump
+    }
+
+    fn name8(name: &str) -> [u8; 8] {
+        let mut out = [0u8; 8];
+        let b = name.as_bytes();
+        let n = b.len().min(8);
+        out[..n].copy_from_slice(&b[..n]);
+        out
+    }
+
+    #[test]
+    fn full_frame_checksum_tier_parity() {
+        use crate::config::SkyProjection;
+        use crate::render::brightmaps::BrightmapSet;
+        use crate::render::framebuffer_checksum;
+        use doom_sim::boom::BoomState;
+        use doom_sim::compat::BOOM_LEVEL_BASE;
+        use doom_sim::game_tables::GameTables;
+        use doom_sim::player::NetGameConfig;
+        use doom_sim::rng::DoomRng;
+        use doom_wad::map::{
+            MapLinedef, MapSector, MapSeg, MapSidedef, MapSubsector, MapThing, MapVertex,
+            ML_TWOSIDED, NO_INDEX,
+        };
+
+        // --- Synthetic WAD stack: palette, colormap, textures, flats, sprite, brightmaps ---
+        let mut playpal = vec![0u8; 768];
+        for i in 0..256usize {
+            playpal[i * 3] = (i * 7 + 3) as u8;
+            playpal[i * 3 + 1] = (i * 13 + 11) as u8;
+            playpal[i * 3 + 2] = (i * 29 + 5) as u8;
+        }
+        let mut colormap = vec![0u8; 34 * 256];
+        for row in 0..34usize {
+            for c in 0..256usize {
+                colormap[row * 256 + c] = if row == 0 {
+                    c as u8
+                } else if row == 32 {
+                    (255 - c) as u8
+                } else {
+                    ((c * (33 - row.min(33))) / 33) as u8
+                };
+            }
+        }
+        let mut pnames = vec![0u8; 4 + 3 * 8];
+        pnames[0..4].copy_from_slice(&3u32.to_le_bytes());
+        for (i, name) in ["WALL_A", "MASK_A", "SKY1"].iter().enumerate() {
+            let b = name.as_bytes();
+            pnames[4 + i * 8..4 + i * 8 + b.len()].copy_from_slice(b);
+        }
+        let textures = synthetic_texture_lump(&[
+            ("WALL_A", 64, 64),
+            ("MASK_A", 64, 64),
+            ("SKY1", 64, 64),
+        ]);
+        let wall_patch = synthetic_patch(64, 64, |c| {
+            Some((0, 64, 176u8.wrapping_add((c & 7) as u8 * 9)))
+        });
+        // Masked mid: every 3rd column is solid, others transparent, with holes in
+        // the solid columns so both the masked and Boom-translucent paths are hit.
+        let mask_patch = synthetic_patch(64, 64, |c| {
+            if c % 3 == 0 {
+                Some(((c % 13) as u8, 40 + (c % 17) as u8, 200u8))
+            } else {
+                None
+            }
+        });
+        let sky_patch = synthetic_patch(64, 64, |c| {
+            Some((0, 64, 210u8.wrapping_add((c & 15) as u8 * 2)))
+        });
+        let imp_patch = synthetic_patch(32, 56, |c| {
+            if c % 4 == 0 {
+                None
+            } else {
+                Some(((c % 9) as u8, 40, 195u8))
+            }
+        });
+        let flat: Vec<u8> = (0..4096usize)
+            .map(|i| 188u8.wrapping_add(((i * 11 + (i >> 6) * 7) & 0x3F) as u8))
+            .collect();
+        let brightmap_text = b"\
+BRIGHTMAP NOTGRAY 176-255
+TEXTURE WALL_A NOTGRAY
+TEXTURE MASK_A NOTGRAY
+TEXTURE SKY1 NOTGRAY
+FLAT FLAT_A NOTGRAY
+SPRITE TROO NOTGRAY
+";
+
+        let mut stack = WadStack::new();
+        stack.add_single_lump("PLAYPAL", playpal.clone());
+        stack.add_single_lump("COLORMAP", colormap.clone());
+        stack.add_single_lump("PNAMES", pnames);
+        stack.add_single_lump("TEXTURE1", textures);
+        stack.add_single_lump("WALL_A", wall_patch);
+        stack.add_single_lump("MASK_A", mask_patch);
+        stack.add_single_lump("SKY1", sky_patch);
+        stack.add_single_lump("F_START", Vec::new());
+        stack.add_single_lump("FLAT_A", flat);
+        stack.add_single_lump("F_END", Vec::new());
+        stack.add_single_lump("S_START", Vec::new());
+        for rot in 0..8u8 {
+            stack.add_single_lump(&format!("TROOA{rot}"), imp_patch.clone());
+        }
+        stack.add_single_lump("S_END", Vec::new());
+        stack.add_single_lump("BRGHTMPS", brightmap_text.to_vec());
+
+        // --- Minimal two-sector map: square room, sky ceiling, one masked portal ---
+        let verts = vec![
+            MapVertex::from_map_units(256, -256),
+            MapVertex::from_map_units(-256, -256),
+            MapVertex::from_map_units(-256, 256),
+            MapVertex::from_map_units(256, 256),
+            MapVertex::from_map_units(100, 128),
+            MapVertex::from_map_units(100, -128),
+        ];
+        let empty_side = MapSidedef {
+            texture_offset: 0,
+            row_offset: 0,
+            top_texture: [0; 8],
+            bottom_texture: [0; 8],
+            mid_texture: [0; 8],
+            sector: 0,
+        };
+        let wall_side = MapSidedef {
+            mid_texture: [b'W', b'A', b'L', b'L', b'_', b'A', 0, 0],
+            ..empty_side
+        };
+        let portal_front = MapSidedef {
+            mid_texture: [b'M', b'A', b'S', b'K', b'_', b'A', 0, 0],
+            sector: 0,
+            ..empty_side
+        };
+        let portal_back = MapSidedef {
+            sector: 1,
+            ..empty_side
+        };
+        let mk_line = |v1: u16, v2: u16, flags: u16, sides: [u16; 2]| MapLinedef {
+            v1,
+            v2,
+            flags,
+            special: 0,
+            tag: 0,
+            sidenum: sides,
+        };
+        let sector0 = MapSector {
+            floor_height: 0,
+            ceiling_height: 128,
+            floor_pic: name8("FLAT_A"),
+            ceiling_pic: name8("F_SKY1"),
+            light_level: 176,
+            special: 0,
+            tag: 0,
+        };
+        let sector1 = MapSector {
+            light_level: 144,
+            ..sector0
+        };
+        let mk_seg = |v1: u32, v2: u32, linedef: u16| MapSeg {
+            v1,
+            v2,
+            angle: 0,
+            linedef,
+            side: 0,
+            offset: 0,
+        };
+        let lumps = MapLumps {
+            things: vec![
+                MapThing {
+                    x: 48,
+                    y: 0,
+                    angle: 0,
+                    thing_type: 3001,
+                    options: 7,
+                },
+                MapThing {
+                    x: 60,
+                    y: 32,
+                    angle: 180,
+                    thing_type: 3001,
+                    options: 7,
+                },
+            ],
+            linedefs: vec![
+                mk_line(0, 1, 0, [0, NO_INDEX]),
+                mk_line(1, 2, 0, [1, NO_INDEX]),
+                mk_line(2, 3, 0, [2, NO_INDEX]),
+                mk_line(3, 0, 0, [3, NO_INDEX]),
+                mk_line(4, 5, ML_TWOSIDED, [4, 5]),
+            ],
+            sidedefs: vec![
+                wall_side,
+                wall_side,
+                wall_side,
+                wall_side,
+                portal_front,
+                portal_back,
+            ],
+            vertexes: verts.clone(),
+            blockmap_vertexes: verts,
+            // Portal first so the BSP-order walk reaches it before the solid
+            // right wall closes every column.
+            segs: vec![
+                mk_seg(4, 5, 4),
+                mk_seg(0, 1, 0),
+                mk_seg(1, 2, 1),
+                mk_seg(2, 3, 2),
+                mk_seg(3, 0, 3),
+            ],
+            subsectors: vec![MapSubsector {
+                num_segs: 5,
+                first_seg: 0,
+            }],
+            nodes: Vec::new(),
+            sectors: vec![sector0, sector1],
+            reject: Vec::new(),
+            blockmap: Vec::new(),
+        };
+
+        let compat = BOOM_LEVEL_BASE;
+        let mut rng = DoomRng::new();
+        let mut level = Level::from_map_lumps_with_netgame_tables_boom(
+            &lumps,
+            3,
+            false,
+            NetGameConfig::default(),
+            compat,
+            GameTables::vanilla(),
+            BoomState {
+                general_translucency: true,
+                ..BoomState::default()
+            },
+            &mut rng,
+        )
+        .expect("synthetic test level");
+        level.boom.general_translucency = true;
+        // Boom main TRANMAP on the masked portal line (lump 0 = main tranmap).
+        level.lines[4].tranlump = 0;
+
+        let mut atlas =
+            TextureAtlas::load_with_tables_compat(&stack, &level.tables, compat);
+        let brightmap_set = BrightmapSet::load(
+            &stack,
+            &[],
+            GameMode::Commercial,
+            &level.tables.sprnames,
+        );
+        assert!(
+            brightmap_set.definition_count() > 1,
+            "brightmap definitions failed to parse"
+        );
+        let rmap = RenderMap::build(
+            &lumps,
+            &level,
+            &stack,
+            &mut atlas,
+            GameMode::Commercial,
+            1,
+            1,
+        );
+
+        let pal = Palette::from_playpal(&playpal);
+        let body = PlayerBody::spawn_with_tables(
+            &level.tables,
+            Fixed::from_int(0),
+            Fixed::from_int(0),
+            Fixed::from_int(0),
+            Fixed::from_int(128),
+            0,
+        );
+        let frame = RenderFrameState {
+            level_epoch: 0,
+            render_level_time: 0.0,
+            view_x: 0.0,
+            view_y: 0.0,
+            view_z: 41.0,
+            body_angle: 0,
+            body_angle_rad: 0.0,
+            ps_sx: 0.0,
+            ps_sy: 0.0,
+            sectors: level
+                .sectors
+                .iter()
+                .map(|s| crate::render::interp::SectorFrame {
+                    floor: fixed_to_f64(s.floor_height),
+                    ceiling: fixed_to_f64(s.ceiling_height),
+                    floor_xoffs: fixed_to_f64(s.floor_xoffs),
+                    floor_yoffs: fixed_to_f64(s.floor_yoffs),
+                    ceiling_xoffs: fixed_to_f64(s.ceiling_xoffs),
+                    ceiling_yoffs: fixed_to_f64(s.ceiling_yoffs),
+                })
+                .collect(),
+            sides: level
+                .sides
+                .iter()
+                .map(|s| crate::render::interp::SideFrame {
+                    texture_offset: fixed_to_f64(s.texture_offset),
+                    row_offset: fixed_to_f64(s.row_offset),
+                })
+                .collect(),
+            things: level
+                .things
+                .iter()
+                .map(|t| crate::render::interp::ThingFrame {
+                    active: t.active,
+                    x: fixed_to_f64(t.x),
+                    y: fixed_to_f64(t.y),
+                    z: fixed_to_f64(t.z),
+                    angle: t.angle,
+                    angle_rad: (t.angle as f64) * std::f64::consts::TAU / 4294967296.0,
+                })
+                .collect(),
+            fogs: Vec::new(),
+        };
+
+        let render = |level: &mut Level,
+                      tables: &ColorTables,
+                      aniso: bool,
+                      sky: SkyProjection,
+                      brightmaps: Option<&BrightmapSet>,
+                      stats: bool|
+         -> (u64, ViewportStats) {
+            let mut fb = Framebuffer::with_size_and_widescreen(640, 480, false);
+            fb.pixels.fill(0x0011_2233);
+            fb.palette_indices.fill(0x5A);
+            let mut renderer = ViewportRenderer::new();
+            renderer.reset_mapped(level);
+            let mut st = ViewportStats::default();
+            render_viewport(
+                &mut fb,
+                &mut renderer,
+                tables,
+                &body,
+                level,
+                &frame,
+                &rmap,
+                &atlas,
+                11,
+                0,
+                aniso,
+                sky,
+                brightmaps,
+                false,
+                stats.then_some(&mut st),
+            );
+            (framebuffer_checksum(&fb.pixels), st)
+        };
+
+        // Sanity: the scene must actually exercise every targeted renderer path.
+        let scalar = SimdLevel::Scalar;
+        let mut probe_level = level.clone();
+        let probe_tables = ColorTables::build_with_extra_colormaps_mode(
+            &pal,
+            &colormap,
+            &[],
+            0,
+            LightingMode::TrueColor,
+        );
+        let (probe_ck, probe_stats) = {
+            let _g = simd::set_test_level(scalar);
+            render(
+                &mut probe_level,
+                &probe_tables,
+                true,
+                SkyProjection::Cylindrical,
+                Some(&brightmap_set),
+                true,
+            )
+        };
+        assert_ne!(probe_ck, 0);
+        assert!(probe_stats.wall_pixels > 0, "no wall pixels");
+        assert!(probe_stats.flat_pixels > 0, "no flat pixels");
+        assert!(probe_stats.sky_pixels > 0, "no sky pixels");
+        assert!(probe_stats.sprite_pixels > 0, "no sprite pixels");
+        assert!(probe_stats.masked_pixels > 0, "no masked-mid pixels");
+
+        let modes = [
+            LightingMode::Vanilla,
+            LightingMode::Smooth,
+            LightingMode::Interpolated,
+            LightingMode::TrueColor,
+        ];
+        let skies = [
+            SkyProjection::Cylindrical,
+            SkyProjection::Linear,
+            SkyProjection::Vanilla,
+        ];
+        let max_level = simd::max_detected();
+        let mut cases = 0usize;
+        let mut scalar_level = level.clone();
+        let mut max_level_data = level.clone();
+        for &mode in &modes {
+            let tables = ColorTables::build_with_extra_colormaps_mode(
+                &pal,
+                &colormap,
+                &[],
+                0,
+                mode,
+            );
+            for &sky in &skies {
+                for aniso in [false, true] {
+                    for use_brightmap in [false, true] {
+                        let bm = use_brightmap.then_some(&brightmap_set);
+                        let (want, _) = {
+                            let _g = simd::set_test_level(scalar);
+                            render(&mut scalar_level, &tables, aniso, sky, bm, false)
+                        };
+                        let (got, _) = {
+                            let _g = simd::set_test_level(max_level);
+                            render(&mut max_level_data, &tables, aniso, sky, bm, false)
+                        };
+                        assert_eq!(
+                            got, want,
+                            "checksum mismatch mode={:?} sky={:?} aniso={} brightmaps={} max={:?}",
+                            mode,
+                            sky,
+                            aniso,
+                            use_brightmap,
+                            max_level.name()
+                        );
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 48);
+    }
+
+    #[test]
+    fn solid_occluded_tier_parity_matches_scalar() {
+        let cases: [(&[i32], &[i32]); 5] = [
+            (&[], &[]),
+            (&[5], &[9]),
+            (&[0, 10, 25, 40, 55, 70, 85, 100, 111], &[2, 12, 30, 45, 60, 75, 90, 105, 120]),
+            (&[10, 11, 12], &[10, 11, 12]),
+            (&[4, 20], &[20, 21]),
+        ];
+        for level in simd::supported_levels() {
+            let d = SimdDispatch::for_level(level);
+            let _g = simd::set_test_level(level);
+            for (first, last) in cases {
+                for x1 in -1..=122 {
+                    for x2 in [x1, x1 + 1, x1 + 5, x1 + 40, 121] {
+                        if x2 < x1 {
+                            continue;
+                        }
+                        let got = unsafe { (d.solid_occluded)(first, last, x1, x2) };
+                        let want = unsafe { solid_occluded_scalar(first, last, x1, x2) };
+                        assert_eq!(
+                            got, want,
+                            "level={} first={first:?} last={last:?} x1={x1} x2={x2}",
+                            level.name()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn seg_transform_tier_parity_matches_scalar() {
+        let vals = [
+            0.0, -0.0, 0.5, -0.5, 1.0, -1.0, 3.25, -7.75, 1024.0, -4096.5, 1e-6, -1e-6,
+        ];
+        let angles: [(f64, f64); 5] = [
+            (0.0, 1.0),
+            (1.0, 0.0),
+            (std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::FRAC_1_SQRT_2),
+            (-0.7071067811865476, 0.7071067811865475),
+            (0.573576436351046, 0.8191520442889918),
+        ];
+        for level in simd::supported_levels() {
+            let d = SimdDispatch::for_level(level);
+            let _g = simd::set_test_level(level);
+            for &dx1 in &vals {
+                for &dy1 in &[vals[2], vals[5], vals[8]] {
+                    for &dx2 in &[vals[3], vals[6], vals[10]] {
+                        for &dy2 in &[vals[1], vals[4], vals[9]] {
+                            for &(sin_a, cos_a) in &angles {
+                                let got =
+                                    unsafe { (d.seg_transform)(dx1, dy1, dx2, dy2, sin_a, cos_a) };
+                                let want = unsafe {
+                                    seg_transform_scalar(dx1, dy1, dx2, dy2, sin_a, cos_a)
+                                };
+                                assert_eq!(
+                                    (got.0.to_bits(), got.1.to_bits(), got.2.to_bits(), got.3.to_bits()),
+                                    (want.0.to_bits(), want.1.to_bits(), want.2.to_bits(), want.3.to_bits()),
+                                    "level={} dx1={dx1} dy1={dy1} dx2={dx2} dy2={dy2} sin={sin_a} cos={cos_a}",
+                                    level.name()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn seg_project4_tier_parity_matches_scalar() {
+        let inputs = [
+            // inv_z_x0, inv_z_dx, x0, half_h, top_proj, bot_proj, btop_proj, bbot_proj, uz_x0, uz_dx
+            (0.01f64, 0.0001f64, 0i32, 540.0f64, 640.0f64, -640.0f64, 128.0f64, -128.0f64, 3.25f64, 1.5f64),
+            (0.02, -1e-5, 1917, 453.5, -512.0, 256.0, 0.0, 0.0, -17.5, -2.25),
+            (0.5, 0.01, 17, 100.0, 33.3, -77.7, 12.5, -6.25, 100.0, 0.125),
+            (1.0 / 65536.0, 1.0 / 65536.0, 0, 540.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+            (0.003, 0.0007, -8, 540.0, 1.0e6, -1.0e6, 1.0e6, -1.0e6, -1000.0, 0.75),
+            (0.75, -0.0003, 960, 540.0, 0.5, -0.5, 0.25, -0.25, 0.5, -0.5),
+        ];
+        let flag_variants = [
+            SEG_PROJ_TOP | SEG_PROJ_BOT | SEG_PROJ_DIST_U,
+            SEG_PROJ_TOP
+                | SEG_PROJ_BOT
+                | SEG_PROJ_BTOP
+                | SEG_PROJ_BBOT
+                | SEG_PROJ_DIST_U,
+            SEG_PROJ_TOP | SEG_PROJ_BBOT,
+            SEG_PROJ_BTOP | SEG_PROJ_BBOT | SEG_PROJ_DIST_U,
+            0,
+        ];
+        for level in simd::supported_levels() {
+            let d = SimdDispatch::for_level(level);
+            let _g = simd::set_test_level(level);
+            for &(
+                inv_z_x0,
+                inv_z_dx,
+                x0,
+                half_h,
+                top_proj,
+                bot_proj,
+                btop_proj,
+                bbot_proj,
+                uz_x0,
+                uz_dx,
+            ) in &inputs
+            {
+                for &flags in &flag_variants {
+                    let mut w_inv = [0.0f64; 4];
+                    let mut w_top = [0i32; 4];
+                    let mut w_bot = [0i32; 4];
+                    let mut w_btop = [0i32; 4];
+                    let mut w_bbot = [0i32; 4];
+                    let mut w_dist = [0.0f64; 4];
+                    let mut w_u = [0i32; 4];
+                    let mut g_inv = [0.0f64; 4];
+                    let mut g_top = [0i32; 4];
+                    let mut g_bot = [0i32; 4];
+                    let mut g_btop = [0i32; 4];
+                    let mut g_bbot = [0i32; 4];
+                    let mut g_dist = [0.0f64; 4];
+                    let mut g_u = [0i32; 4];
+                    unsafe {
+                        seg_project4_scalar(
+                            inv_z_x0, inv_z_dx, x0, half_h, top_proj, bot_proj,
+                            btop_proj, bbot_proj, uz_x0, uz_dx, flags, &mut w_inv,
+                            &mut w_top, &mut w_bot, &mut w_btop, &mut w_bbot,
+                            &mut w_dist, &mut w_u,
+                        );
+                        (d.seg_project4)(
+                            inv_z_x0, inv_z_dx, x0, half_h, top_proj, bot_proj,
+                            btop_proj, bbot_proj, uz_x0, uz_dx, flags, &mut g_inv,
+                            &mut g_top, &mut g_bot, &mut g_btop, &mut g_bbot,
+                            &mut g_dist, &mut g_u,
+                        );
+                    }
+                    let bits = |a: &[f64; 4]| a.map(f64::to_bits);
+                    assert_eq!(
+                        bits(&g_inv),
+                        bits(&w_inv),
+                        "inv_z level={} flags={flags}",
+                        level.name()
+                    );
+                    assert_eq!(
+                        bits(&g_dist),
+                        bits(&w_dist),
+                        "dist level={} flags={flags}",
+                        level.name()
+                    );
+                    assert_eq!(g_top, w_top, "top level={} x0={x0}", level.name());
+                    assert_eq!(g_bot, w_bot, "bot level={} x0={x0}", level.name());
+                    assert_eq!(g_btop, w_btop, "btop level={} x0={x0}", level.name());
+                    assert_eq!(g_bbot, w_bbot, "bbot level={} x0={x0}", level.name());
+                    assert_eq!(g_u, w_u, "col_u level={} x0={x0}", level.name());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wall_group_interior_tier_parity_matches_scalar() {
+        let identity: Vec<u8> = (0..33 * 256).map(|i| (i % 256) as u8).collect();
+        let tables = test_color_tables(&identity);
+        let row = &tables.pal_u32;
+        let index_row = &IDENTITY_INDEX_ROW;
+        let mut bright_row_arr = tables.pal_u32;
+        bright_row_arr[20] = 0x00FF_00AA;
+        bright_row_arr[150] = 0x00AA_FF00;
+        let mut bright_idx_arr = IDENTITY_INDEX_ROW;
+        bright_idx_arr[20] = 201;
+        bright_idx_arr[150] = 202;
+        let mut bright_mask = [0u8; 256];
+        bright_mask[20] = 1;
+        bright_mask[150] = 1;
+        let bright = Some(BrightLookup {
+            mask: &bright_mask,
+            row: &bright_row_arr,
+            index_row: &bright_idx_arr,
+            raw_row: Some(&bright_idx_arr),
+        });
+        let pow2_col = [10u8, 20, 30, 40, 50, 60, 70, 80];
+        let wrap_col = [50u8, 150, 250, 90, 190];
+        let half_h = 16.0f64;
+        let vz = 41.0f64;
+        let view_y = 3usize;
+        let start_dst_x = 5usize;
+        let mut expected_pixels: Vec<u32> = Vec::new();
+        let mut expected_indices: Vec<u8> = Vec::new();
+        let mut expected_vf: Vec<u64> = Vec::new();
+        for (run_idx, level) in simd::supported_levels().into_iter().enumerate() {
+            let _g = simd::set_test_level(level);
+            let mut fb = Framebuffer::new(32, 34);
+            fb.pixels.fill(0xDEAD_BEEF);
+            fb.palette_indices.fill(0xEE);
+            let mut group = WallGroup::new();
+            for i in 0..16usize {
+                let (col, pow2): (&[u8], bool) = if i % 3 == 1 {
+                    (&wrap_col[..], false)
+                } else {
+                    (&pow2_col[..], true)
+                };
+                let height = col.len();
+                let y0 = 2 + (i % 3) as i32;
+                let y1 = 24 - (i % 2) as i32;
+                let inv_focal = 0.5 + (i as f64) * 0.07;
+                let v_anchor = -3.25 + (i as f64) * 2.5;
+                let (vf, vs) = wall_v_dda_params(
+                    v_anchor - vz,
+                    y0,
+                    half_h,
+                    inv_focal,
+                    height,
+                    pow2,
+                );
+                let (height_mask, h_fixed, h_minus1) =
+                    wall_group_wrap_constants(height, pow2);
+                group.v_fixed[i] = vf;
+                group.v_step[i] = vs;
+                group.col_ptr[i] = col.as_ptr();
+                group.rows[i] = row;
+                group.index_rows[i] = index_row;
+                group.brights[i] = if i % 4 == 0 { bright } else { None };
+                group.y0[i] = y0;
+                group.y1[i] = y1;
+                group.height[i] = height as u32;
+                group.height_mask[i] = height_mask;
+                group.h_fixed[i] = h_fixed;
+                group.h_minus1[i] = h_minus1;
+                group.pow2[i] = pow2;
+                group.dst_col[i] = i as u8;
+            }
+            group.len = 16;
+            group.min_y = 2;
+            group.max_y = 24;
+            group.inner_min_y = 4;
+            group.inner_max_y = 23;
+            group.any_bright = true;
+            group.all_pow2 = false;
+            draw_wall_group_entries::<true, true, false>(
+                &mut group,
+                16,
+                2,
+                24,
+                4,
+                23,
+                start_dst_x,
+                view_y,
+                fb.width,
+                fb.pixels.as_mut_ptr(),
+                fb.palette_indices.as_mut_ptr(),
+            );
+            if run_idx == 0 {
+                expected_pixels = fb.pixels.clone();
+                expected_indices = fb.palette_indices.clone();
+                expected_vf = group.v_fixed[..16].to_vec();
+            } else {
+                assert_eq!(fb.pixels, expected_pixels, "pixels level={}", level.name());
+                assert_eq!(
+                    fb.palette_indices, expected_indices,
+                    "indices level={}",
+                    level.name()
+                );
+                assert_eq!(
+                    &group.v_fixed[..16],
+                    &expected_vf[..],
+                    "v_fixed level={}",
+                    level.name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_wall_group_interior_tiers() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let identity: Vec<u8> = (0..33 * 256).map(|i| (i % 256) as u8).collect();
+        let tables = test_color_tables(&identity);
+        let row = &tables.pal_u32;
+        let index_row = &IDENTITY_INDEX_ROW;
+        let col = [10u8, 20, 30, 40, 50, 60, 70, 80];
+        let mut fb = Framebuffer::new(128, 128);
+        for level in [
+            SimdLevel::Scalar,
+            SimdLevel::Sse2,
+            SimdLevel::Sse41,
+            SimdLevel::Avx,
+            SimdLevel::Avx2,
+        ] {
+            let _g = simd::set_test_level(level);
+            let mut best = u128::MAX;
+            let iters = 2000usize;
+            for _ in 0..5 {
+                let mut group = WallGroup::new();
+                for i in 0..16usize {
+                    let pow2 = i % 2 == 0;
+                    let height = if pow2 { 8 } else { 5 };
+                    let (vf, vs) = wall_v_dda_params(3.25, 0, 64.0, 0.83, height, pow2);
+                    let (height_mask, h_fixed, h_minus1) =
+                        wall_group_wrap_constants(height, pow2);
+                    group.v_fixed[i] = vf;
+                    group.v_step[i] = vs;
+                    group.col_ptr[i] = col.as_ptr();
+                    group.rows[i] = row;
+                    group.index_rows[i] = index_row;
+                    group.y0[i] = 0;
+                    group.y1[i] = 120;
+                    group.height[i] = height as u32;
+                    group.height_mask[i] = height_mask;
+                    group.h_fixed[i] = h_fixed;
+                    group.h_minus1[i] = h_minus1;
+                    group.pow2[i] = pow2;
+                    group.dst_col[i] = i as u8;
+                }
+                group.len = 16;
+                group.min_y = 0;
+                group.max_y = 120;
+                group.inner_min_y = 0;
+                group.inner_max_y = 120;
+                group.all_pow2 = false;
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    // Keep v_fixed in range without measuring setup cost.
+                    for i in 0..16 {
+                        group.v_fixed[i] = 0;
+                    }
+                    draw_wall_group_entries::<false, false, false>(
+                        black_box(&mut group),
+                        16,
+                        0,
+                        120,
+                        0,
+                        120,
+                        8,
+                        4,
+                        fb.width,
+                        fb.pixels.as_mut_ptr(),
+                        fb.palette_indices.as_mut_ptr(),
+                    );
+                    black_box(fb.pixels[0]);
+                }
+                best = best.min(t0.elapsed().as_nanos());
+            }
+            let px = iters * 16 * 120;
+            eprintln!(
+                "wall_group tier={:6} {:.4} ns/px",
+                level.name(),
+                best as f64 / px as f64
+            );
+        }
+    }
+
+    #[test]
+    fn seg_precull4_tier_parity_matches_scalar() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as i32) as f64 * 0.01
+        };
+        let angles = [0.0f64, 0.7, 1.9, -2.4, std::f64::consts::FRAC_PI_2];
+        let slopes = [1.0f64, 1.3333, 0.5];
+        let vxs = [-17.5f64, 0.0, 123.25];
+        let vys = [42.0f64, -9.5, 0.0];
+        for level in simd::supported_levels() {
+            let d = SimdDispatch::for_level(level);
+            let _g = simd::set_test_level(level);
+            for ai in 0..angles.len() {
+                for &slope in &slopes {
+                    for &vx in &vxs {
+                        for &vy in &vys {
+                            let mut geom = [SegGeom { x1: 0.0, y1: 0.0, x2: 0.0, y2: 0.0 }; 4];
+                            for g in geom.iter_mut() {
+                                g.x1 = next();
+                                g.y1 = next();
+                                g.x2 = next();
+                                g.y2 = next();
+                            }
+                            let a = angles[ai];
+                            let cos_a = a.cos();
+                            let sin_a = a.sin();
+                            // SAFETY: pure FP kernels over 4 valid geometries.
+                            let want = unsafe {
+                                seg_precull4_scalar(&geom, vx, vy, cos_a, sin_a, slope)
+                            };
+                            let got = unsafe {
+                                (d.seg_precull4)(&geom, vx, vy, cos_a, sin_a, slope)
+                            };
+                            assert_eq!(
+                                got, want,
+                                "precull level={} a={a} slope={slope}",
+                                level.name()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn drawseg_filter_tier_parity_matches_scalar() {
+        let mut scale_hi = Vec::new();
+        let mut ds_idx = Vec::new();
+        for i in 0..70usize {
+            let s = match i % 10 {
+                0 => f32::NAN,
+                1 => f32::INFINITY,
+                2 => f32::NEG_INFINITY,
+                3 => 0.0,
+                4 => -0.0,
+                5 => 1.0,
+                6 => 1.0 + f32::EPSILON,
+                _ => ((i * 37) % 100) as f32 * 0.137 - 2.5,
+            };
+            scale_hi.push(s);
+            ds_idx.push((i * 3 + 1) as u32);
+        }
+        let lengths = [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 69];
+        let offsets = [0usize, 1];
+        let mins = [-1.0f32, 0.0, 1.0, 1.0 + f32::EPSILON, f32::INFINITY, f32::NAN];
+        for level in simd::supported_levels() {
+            let d = SimdDispatch::for_level(level);
+            for &off in &offsets {
+                for &len in &lengths {
+                    if off + len > scale_hi.len() {
+                        continue;
+                    }
+                    let sh = &scale_hi[off..off + len];
+                    let di = &ds_idx[off..off + len];
+                    for &min in &mins {
+                        let mut want_out = Vec::new();
+                        // SAFETY: pure scale filter over equal-length slices.
+                        unsafe {
+                            drawseg_filter_out_scalar(sh, di, min, &mut want_out);
+                        }
+                        let mut got_out = Vec::new();
+                        // SAFETY: same pure operation on the selected tier.
+                        unsafe {
+                            (d.drawseg_filter_out)(sh, di, min, &mut got_out);
+                        }
+                        assert_eq!(
+                            got_out, want_out,
+                            "out level={} off={off} len={len} min={min}",
+                            level.name()
+                        );
+                        for &index_count in &[0usize, 17, 70, 150] {
+                            let words = (index_count + 63) / 64;
+                            let mut want_seen = vec![0u64; words];
+                            let want_pos = unsafe {
+                                drawseg_filter_seen_scalar(
+                                    sh,
+                                    di,
+                                    min,
+                                    &mut want_seen,
+                                    index_count,
+                                )
+                            };
+                            let mut got_seen = vec![0u64; words];
+                            let got_pos = unsafe {
+                                (d.drawseg_filter_seen)(
+                                    sh,
+                                    di,
+                                    min,
+                                    &mut got_seen,
+                                    index_count,
+                                )
+                            };
+                            assert_eq!(
+                                got_seen, want_seen,
+                                "seen level={} off={off} len={len} min={min} count={index_count}",
+                                level.name()
+                            );
+                            if want_pos.0 == usize::MAX {
+                                assert_eq!(got_pos.0, usize::MAX);
+                            } else {
+                                assert_eq!(
+                                    got_pos, want_pos,
+                                    "range level={} off={off} len={len} count={index_count}",
+                                    level.name()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clip_merge_tier_parity_matches_scalar() {
+        for &view_h in &[1i32, 100, 200, 300] {
+            for &clip_top in &[false, true] {
+                for &clip_bot in &[false, true] {
+                    for len in 0..=35usize {
+                        let mut cols = Vec::with_capacity(len);
+                        let mut init_top = Vec::with_capacity(len);
+                        let mut init_bot = Vec::with_capacity(len);
+                        for i in 0..len {
+                            let top = match i % 7 {
+                                0 => DRAWSEG_COL_UNDRAWN,
+                                1 => (view_h as i16).min(i16::MAX - 1),
+                                2 => (i as i16) - 3,
+                                3 => 0,
+                                _ => ((i * 13) % 257) as i16 - 32,
+                            };
+                            let bot = match (i + 3) % 6 {
+                                0 => i16::MIN,
+                                1 => 0,
+                                2 => view_h as i16,
+                                3 => (i as i16) - 3,
+                                _ => (top.wrapping_add((i as i16) - 5)).clamp(i16::MIN, i16::MAX),
+                            };
+                            cols.push(DrawSegCol { top, bot });
+                            init_top.push(match i % 8 {
+                                0 => -2,
+                                1 => 0,
+                                2 => view_h,
+                                3 => view_h + 7,
+                                4 => -9,
+                                _ => ((i * 7) % 251) as i32 - 20,
+                            });
+                            init_bot.push(match (i + 2) % 8 {
+                                0 => -2,
+                                1 => 0,
+                                2 => view_h,
+                                3 => view_h + 7,
+                                4 => -9,
+                                _ => ((i * 11) % 251) as i32 - 20,
+                            });
+                        }
+                        let mut want_top = init_top.clone();
+                        let mut want_bot = init_bot.clone();
+                        let want = clip_merge_scalar_impl(
+                            &cols,
+                            &mut want_top,
+                            &mut want_bot,
+                            clip_top,
+                            clip_bot,
+                            view_h,
+                        );
+                        for level in simd::supported_levels() {
+                            let d = SimdDispatch::for_level(level);
+                            let mut got_top = init_top.clone();
+                            let mut got_bot = init_bot.clone();
+                            // SAFETY: pure column merge over equal-length slices.
+                            let got = unsafe {
+                                (d.clip_merge)(
+                                    &cols,
+                                    &mut got_top,
+                                    &mut got_bot,
+                                    clip_top,
+                                    clip_bot,
+                                    view_h,
+                                )
+                            };
+                            assert_eq!(
+                                got, want,
+                                "counts level={} len={len} view_h={view_h} ct={clip_top} cb={clip_bot}",
+                                level.name()
+                            );
+                            assert_eq!(
+                                got_top, want_top,
+                                "top level={} len={len} view_h={view_h} ct={clip_top} cb={clip_bot}",
+                                level.name()
+                            );
+                            assert_eq!(
+                                got_bot, want_bot,
+                                "bot level={} len={len} view_h={view_h} ct={clip_top} cb={clip_bot}",
+                                level.name()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clip_heightsec_and_finalize_tier_parity_matches_scalar() {
+        for len in 0..=35usize {
+            let mut init_top = Vec::with_capacity(len);
+            let mut init_bot = Vec::with_capacity(len);
+            for i in 0..len {
+                init_top.push(match i % 7 {
+                    0 => -2,
+                    1 => -9,
+                    2 => 0,
+                    3 => 200,
+                    4 => 250,
+                    _ => ((i * 17) % 251) as i32 - 20,
+                });
+                init_bot.push(match (i + 3) % 7 {
+                    0 => -2,
+                    1 => -9,
+                    2 => 0,
+                    3 => 200,
+                    4 => 250,
+                    _ => ((i * 23) % 251) as i32 - 20,
+                });
+            }
+            for &set_top in &[false, true] {
+                for &set_bottom in &[false, true] {
+                    for &(top, bottom) in &[(-20i32, 10i32), (0, 0), (100, 150), (250, -5)] {
+                        let mut want_top = init_top.clone();
+                        let mut want_bot = init_bot.clone();
+                        unsafe {
+                            clip_heightsec_scalar(
+                                &mut want_top,
+                                &mut want_bot,
+                                set_top,
+                                top,
+                                set_bottom,
+                                bottom,
+                            );
+                        }
+                        for level in simd::supported_levels() {
+                            let d = SimdDispatch::for_level(level);
+                            let mut got_top = init_top.clone();
+                            let mut got_bot = init_bot.clone();
+                            unsafe {
+                                (d.clip_heightsec)(
+                                    &mut got_top,
+                                    &mut got_bot,
+                                    set_top,
+                                    top,
+                                    set_bottom,
+                                    bottom,
+                                );
+                            }
+                            assert_eq!(
+                                got_top, want_top,
+                                "heightsec top level={} len={len} st={set_top} sb={set_bottom}",
+                                level.name()
+                            );
+                            assert_eq!(
+                                got_bot, want_bot,
+                                "heightsec bot level={} len={len} st={set_top} sb={set_bottom}",
+                                level.name()
+                            );
+                        }
+                    }
+                }
+            }
+            let mut want_top = init_top.clone();
+            let mut want_bot = init_bot.clone();
+            unsafe {
+                clip_finalize_scalar(&mut want_top, &mut want_bot, 200);
+            }
+            for level in simd::supported_levels() {
+                let d = SimdDispatch::for_level(level);
+                let mut got_top = init_top.clone();
+                let mut got_bot = init_bot.clone();
+                unsafe {
+                    (d.clip_finalize)(&mut got_top, &mut got_bot, 200);
+                }
+                assert_eq!(
+                    got_top, want_top,
+                    "finalize top level={} len={len}",
+                    level.name()
+                );
+                assert_eq!(
+                    got_bot, want_bot,
+                    "finalize bot level={} len={len}",
+                    level.name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn psprite_horizontal_span_matches_scalar_reference() {
+        let identity: Vec<u8> = (0..33 * 256).map(|i| (i % 256) as u8).collect();
+        let tables = test_color_tables(&identity);
+        let mut atlas = TextureAtlas::test_atlas(identity.clone());
+        let width = 4i32;
+        let height = 4i32;
+        let mut patch_data = vec![0u8; 8 + width as usize * 4];
+        patch_data[0..2].copy_from_slice(&(width as i16).to_le_bytes());
+        patch_data[2..4].copy_from_slice(&(height as i16).to_le_bytes());
+        for col in 0..width as usize {
+            let ofs = patch_data.len() as u32;
+            patch_data[8 + col * 4..8 + col * 4 + 4].copy_from_slice(&ofs.to_le_bytes());
+            patch_data.push(0);
+            patch_data.push(height as u8);
+            patch_data.push(0);
+            for row in 0..height as usize {
+                patch_data.push((17 + col * 23 + row * 37) as u8);
+            }
+            patch_data.push(0);
+            patch_data.push(0xff);
+        }
+        let sprite = *b"WEAP";
+        let frame_id = 0u8;
+        atlas.insert_psprite_for_test(sprite, frame_id, patch_data);
+        let reference_render = |fb: &mut Framebuffer,
+                                layout: FrameLayout,
+                                view: ViewRect,
+                                detail_shift: usize| {
+            let (patch, decoded) = atlas.get_psprite_decoded(sprite, frame_id).unwrap();
+            let width_d = decoded.width;
+            let left_offset = decoded.left_offset;
+            let top_offset = decoded.top_offset;
+            let stage_w = if layout.hor_plus() {
+                layout.target_width.max(1)
+            } else {
+                layout.content.width.max(1)
+            } as f64;
+            let view_scale = view.width as f64 / stage_w;
+            let scale_x =
+                (layout.content.width as f64) / (VIRTUAL_WIDTH as f64) * view_scale;
+            let inv_scale_x = 1.0 / scale_x;
+            let scale_y =
+                (layout.content.height as f64) / (VIRTUAL_HEIGHT as f64) * view_scale;
+            let inv_scale_y = 1.0 / scale_y;
+            let center_x = (view.width as f64) * 0.5;
+            let center_y = (view.height as f64) * 0.5;
+            let ps_sx = 100.0f64;
+            let ps_sy = 100.0f64;
+            let origin_x = ps_sx - (left_offset as f64);
+            let render_w = view.width >> detail_shift;
+            let block = (1usize << detail_shift) as f64;
+            let sx_left_native = center_x + (origin_x - 160.0) * scale_x;
+            let sx_right_native = center_x + (origin_x + width_d as f64 - 160.0) * scale_x;
+            let (sprite_col0, sprite_col1) = pixel_span(
+                sx_left_native / block,
+                sx_right_native / block,
+                render_w as i32,
+            )
+            .unwrap();
+            let shade_row = tables.row_for_colormap(0, ShadeRow::Fixed(0));
+            for col_idx in sprite_col0..sprite_col1 {
+                let vx = (col_idx as usize) << detail_shift;
+                let center_native = (vx as f64) + 0.5 * block;
+                let virtual_x = 160.0 + (center_native - center_x) * inv_scale_x;
+                let col = floor_to_i32(virtual_x - origin_x);
+                if col < 0 || col >= width_d {
+                    continue;
+                }
+                let Some(col_info) = decoded.columns.get(col as usize).copied() else {
+                    break;
+                };
+                if !col_info.valid {
+                    break;
+                }
+                let screen_x = view.x + vx;
+                let posts = decoded.column_posts(col as usize).unwrap_or(&[]);
+                for post in posts {
+                    let base_y = ps_sy - 100.0 - (top_offset as f64) + (post.top as f64);
+                    let sy0 = pixel_index(center_y + base_y * scale_y);
+                    let sy1 = pixel_index(center_y + (base_y + (post.len as f64)) * scale_y);
+                    let cy0 = sy0.max(0);
+                    let cy1 = sy1.min(view.height as i32);
+                    for sy in cy0..cy1 {
+                        let row = floor_to_i32(
+                            (((sy as f64) + 0.5) - center_y) * inv_scale_y - base_y,
+                        );
+                        if row >= 0 && (row as usize) < post.len {
+                            let dst_y = view.y + (sy as usize);
+                            if dst_y >= fb.height || screen_x >= fb.width {
+                                continue;
+                            }
+                            let dst_idx = dst_y * fb.width + screen_x;
+                            let raw = patch[post.data_start + (row as usize)];
+                            let px = shade_pixel(raw as usize, shade_row, None);
+                            fb.pixels[dst_idx] = px;
+                            if detail_shift != 0 && screen_x + 1 < fb.width {
+                                fb.pixels[dst_idx + 1] = px;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        for &(w, h, detail_shift) in &[(640usize, 480usize, 0usize), (640, 480, 1), (1920, 1080, 0)] {
+            let mut fb = Framebuffer::new(w, h);
+            fb.pixels.fill(0xDEAD_BEEF);
+            let layout = fb.layout();
+            let view = ViewRect::from_layout(layout, 11);
+            let mut fuzz = FuzzState::default();
+            draw_psprite(
+                &mut fb,
+                &tables,
+                &atlas,
+                layout,
+                view,
+                detail_shift,
+                PspriteFrame {
+                    sprite,
+                    frame: frame_id,
+                    fullbright: true,
+                },
+                100.0,
+                100.0,
+                ShadeRow::Fixed(0),
+                None,
+                0,
+                None,
+                false,
+                &mut fuzz,
+            );
+            let mut ref_fb = Framebuffer::new(w, h);
+            ref_fb.pixels.fill(0xDEAD_BEEF);
+            let mut ref_fuzz = FuzzState::default();
+            let _ = &mut ref_fuzz;
+            reference_render(&mut ref_fb, layout, view, detail_shift);
+            assert_eq!(fb.pixels, ref_fb.pixels, "w={w} h={h} detail_shift={detail_shift}");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_clip_merge_tiers() {
+        let view_h = 200i32;
+        let total_cols = 200_000usize;
+        let mut state = 0x1234_5678_9ABC_DEF0u64;
+        let mut rnd = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for &n in &[4usize, 8, 16, 32, 64] {
+            let blocks = total_cols / n;
+            let mut cols = Vec::with_capacity(blocks * n);
+            let mut init_top = Vec::with_capacity(blocks * n);
+            let mut init_bot = Vec::with_capacity(blocks * n);
+            for _ in 0..blocks * n {
+                let r = rnd();
+                let c = match r % 10 {
+                    0 | 1 => DrawSegCol {
+                        top: DRAWSEG_COL_UNDRAWN,
+                        bot: 0,
+                    },
+                    2..=5 => DrawSegCol {
+                        top: view_h as i16,
+                        bot: 0,
+                    },
+                    _ => DrawSegCol {
+                        top: (40 + (r % 80) as i16),
+                        bot: (120 + (r % 60) as i16),
+                    },
+                };
+                cols.push(c);
+                let s = (r >> 32) % 4;
+                init_top.push(match s {
+                    0 => -2,
+                    1 => 0,
+                    2 => 200,
+                    _ => (10 + (r % 100) as i32) as i32,
+                });
+                init_bot.push(match s {
+                    0 => -2,
+                    1 => view_h,
+                    2 => 100,
+                    _ => (150 + (r % 50) as i32) as i32,
+                });
+            }
+            let mut line = format!("n={n:2}:");
+            let mut scalar_ns = 0.0f64;
+            for level in simd::supported_levels() {
+                let d = SimdDispatch::for_level(level);
+                let trials = 7usize;
+                let mut best = f64::INFINITY;
+                let mut work_top = init_top.clone();
+                let mut work_bot = init_bot.clone();
+                for _ in 0..trials {
+                    work_top.copy_from_slice(&init_top);
+                    work_bot.copy_from_slice(&init_bot);
+                    let start = std::time::Instant::now();
+                    let mut acc = (0u32, 0u32, 0u32);
+                    for b in 0..blocks {
+                        let off = b * n;
+                        let (ut, ub, cl) = unsafe {
+                            (d.clip_merge)(
+                                &cols[off..off + n],
+                                &mut work_top[off..off + n],
+                                &mut work_bot[off..off + n],
+                                true,
+                                true,
+                                view_h,
+                            )
+                        };
+                        acc.0 = acc.0.wrapping_add(ut);
+                        acc.1 = acc.1.wrapping_add(ub);
+                        acc.2 = acc.2.wrapping_add(cl);
+                    }
+                    std::hint::black_box(acc);
+                    let ns = start.elapsed().as_nanos() as f64 / (blocks * n) as f64;
+                    if ns < best {
+                        best = ns;
+                    }
+                }
+                if level == SimdLevel::Scalar {
+                    scalar_ns = best;
+                }
+                line.push_str(&format!(
+                    " {}={best:.4}{}",
+                    level.name(),
+                    if level == SimdLevel::Scalar {
+                        String::new()
+                    } else {
+                        format!("({:.2}x)", scalar_ns / best)
+                    }
+                ));
+            }
+            println!("{line}");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_s3_filters_and_thing_cull() {
+        let mut state = 0xCAFE_BABE_1234_5678u64;
+        let mut rnd = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for &n in &[1usize, 2, 3, 5, 8, 16, 32] {
+            for &pass_div in &[10u64, 2, 1] {
+                let blocks = 4000usize;
+                let mut sh = Vec::with_capacity(blocks * n);
+                let mut di = Vec::with_capacity(blocks * n);
+                for i in 0..blocks * n {
+                    let pass = rnd() % pass_div == 0;
+                    sh.push(if pass { 2.0 } else { 0.5 });
+                    di.push((i % 1024) as u32);
+                }
+                let mut line = format!("filter n={n:2} pass=1/{pass_div}:");
+                let mut scalar_ns = 0.0f64;
+                let vals = [(-1i32, 0.0f64)];
+                let _ = vals;
+                let mut scalar_out_ns = 0.0f64;
+                for level in simd::supported_levels() {
+                    let d = SimdDispatch::for_level(level);
+                    let trials = 5usize;
+                    let mut best_out = f64::INFINITY;
+                    let mut best_seen = f64::INFINITY;
+                    for _ in 0..trials {
+                        let mut out = Vec::with_capacity(n);
+                        let mut seen = vec![0u64; 16];
+                        let start = std::time::Instant::now();
+                        let mut cnt = 0usize;
+                        for b in 0..blocks {
+                            out.clear();
+                            let off = b * n;
+                            unsafe {
+                                (d.drawseg_filter_out)(
+                                    &sh[off..off + n],
+                                    &di[off..off + n],
+                                    1.0,
+                                    &mut out,
+                                );
+                            }
+                            cnt += out.len();
+                        }
+                        std::hint::black_box((&out, cnt));
+                        let ns = start.elapsed().as_nanos() as f64 / (blocks * n) as f64;
+                        if ns < best_out {
+                            best_out = ns;
+                        }
+                        for v in seen.iter_mut() {
+                            *v = 0;
+                        }
+                        let start = std::time::Instant::now();
+                        let mut touched = 0usize;
+                        for b in 0..blocks {
+                            let off = b * n;
+                            let (lo, hi) = unsafe {
+                                (d.drawseg_filter_seen)(
+                                    &sh[off..off + n],
+                                    &di[off..off + n],
+                                    1.0,
+                                    &mut seen,
+                                    1024,
+                                )
+                            };
+                            if lo != usize::MAX {
+                                touched += hi - lo + 1;
+                            }
+                        }
+                        std::hint::black_box((&seen, touched));
+                        let ns = start.elapsed().as_nanos() as f64 / (blocks * n) as f64;
+                        if ns < best_seen {
+                            best_seen = ns;
+                        }
+                    }
+                    if level == SimdLevel::Scalar {
+                        scalar_ns = best_out;
+                        scalar_out_ns = best_seen;
+                    }
+                    line.push_str(&format!(
+                        " {}={best_out:.3}/{best_seen:.3}",
+                        level.name()
+                    ));
+                }
+                let _ = (scalar_ns, scalar_out_ns);
+                println!("{line}");
+            }
+        }
+        let blocks = 100_000usize;
+        let mut wx_all = Vec::with_capacity(blocks * 4);
+        let mut wy_all = Vec::with_capacity(blocks * 4);
+        for _ in 0..blocks * 4 {
+            wx_all.push((rnd() % 8000) as f64 - 4000.0);
+            wy_all.push((rnd() % 8000) as f64 - 4000.0);
+        }
+        let mut line = String::from("thing_cull4:");
+        for level in simd::supported_levels() {
+            let d = SimdDispatch::for_level(level);
+            let mut best = f64::INFINITY;
+            for _ in 0..5 {
+                let mut tz = [0.0f64; 4];
+                let mut tx = [0.0f64; 4];
+                let start = std::time::Instant::now();
+                let mut acc = 0u32;
+                for b in 0..blocks {
+                    let off = b * 4;
+                    let wx: &[f64; 4] = wx_all[off..off + 4].try_into().unwrap();
+                    let wy: &[f64; 4] = wy_all[off..off + 4].try_into().unwrap();
+                    let m = unsafe {
+                        (d.thing_cull4)(
+                            wx, wy, 13.0, -7.0, 0.6, -0.8, 1.6, &mut tz, &mut tx,
+                        )
+                    };
+                    acc = acc.wrapping_add(m as u32);
+                }
+                std::hint::black_box(acc);
+                let ns = start.elapsed().as_nanos() as f64 / (blocks * 4) as f64;
+                if ns < best {
+                    best = ns;
+                }
+            }
+            line.push_str(&format!(" {}={best:.3}", level.name()));
+        }
+        println!("{line}");
+    }
+
+    #[test]
+    fn thing_cull4_tier_parity_matches_scalar() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let u = (state >> 11) as f64 / ((1u64 << 53) as f64);
+            u * 4000.0 - 2000.0
+        };
+        let specials = [
+            0.0,
+            -0.0,
+            1.5,
+            -1.5,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MIN_POSITIVE,
+            1e300,
+            -1e300,
+        ];
+        for &vx in &[-256.0f64, 0.0, 1.25] {
+            for &vy in &[-128.0f64, 0.0, 3.5] {
+                for &(cos_a, sin_a) in &[
+                    (1.0f64, 0.0f64),
+                    (0.0, 1.0),
+                    (0.6, -0.8),
+                    (-0.7071067811865475, 0.7071067811865476),
+                ] {
+                    for &slope in &[1.0f64, 1.6, 2.5, f64::INFINITY] {
+                        for _ in 0..200 {
+                            let mut wx = [0.0f64; 4];
+                            let mut wy = [0.0f64; 4];
+                            for k in 0..4 {
+                                if next() > 1900.0 {
+                                    wx[k] = specials[((next() * 0.5 + 1000.0) as usize)
+                                        % specials.len()];
+                                    wy[k] = specials[((next() * 0.5 + 1000.0) as usize)
+                                        % specials.len()];
+                                } else {
+                                    wx[k] = next();
+                                    wy[k] = next();
+                                }
+                            }
+                            let mut want_tz = [0.0f64; 4];
+                            let mut want_tx = [0.0f64; 4];
+                            // SAFETY: pure FP kernel over 4-element arrays.
+                            let want = unsafe {
+                                thing_cull4_scalar(
+                                    &wx,
+                                    &wy,
+                                    vx,
+                                    vy,
+                                    cos_a,
+                                    sin_a,
+                                    slope,
+                                    &mut want_tz,
+                                    &mut want_tx,
+                                )
+                            };
+                            for level in simd::supported_levels() {
+                                let d = SimdDispatch::for_level(level);
+                                let mut got_tz = [0.0f64; 4];
+                                let mut got_tx = [0.0f64; 4];
+                                let got = unsafe {
+                                    (d.thing_cull4)(
+                                        &wx,
+                                        &wy,
+                                        vx,
+                                        vy,
+                                        cos_a,
+                                        sin_a,
+                                        slope,
+                                        &mut got_tz,
+                                        &mut got_tx,
+                                    )
+                                };
+                                assert_eq!(
+                                    got, want,
+                                    "mask level={} wx={wx:?} wy={wy:?}",
+                                    level.name()
+                                );
+                                for k in 0..4 {
+                                    assert_eq!(
+                                        got_tz[k].to_bits(),
+                                        want_tz[k].to_bits(),
+                                        "tz[{k}] level={}",
+                                        level.name()
+                                    );
+                                    assert_eq!(
+                                        got_tx[k].to_bits(),
+                                        want_tx[k].to_bits(),
+                                        "tx[{k}] level={}",
+                                        level.name()
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flat_sample4_tier_parity_matches_scalar() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_u32 = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 32) as u32
+        };
+        let mut tex = [0u8; 4096];
+        for b in tex.iter_mut() {
+            *b = (next_u32() & 0xFF) as u8;
+        }
+        let mut row = [0u32; 256];
+        for (i, slot) in row.iter_mut().enumerate() {
+            *slot = (((i * 73 + 11) as u32 & 0xFF) << 16)
+                | (((i * 151 + 17) as u32 & 0xFF) << 8)
+                | ((i * 199 + 5) as u32 & 0xFF);
+        }
+        let mut bright_row = [0u32; 256];
+        for (i, slot) in bright_row.iter_mut().enumerate() {
+            *slot = (((255 - i) as u32 & 0xFF) << 16)
+                | (((i * 29 + 3) as u32 & 0xFF) << 8)
+                | ((i * 7 + 9) as u32 & 0xFF);
+        }
+        let mut bright_mask = [0u8; 256];
+        for (i, slot) in bright_mask.iter_mut().enumerate() {
+            *slot = (i % 7 == 0) as u8;
+        }
+        let bright = BrightLookup {
+            mask: &bright_mask,
+            row: &bright_row,
+            index_row: &IDENTITY_INDEX_ROW,
+            raw_row: None,
+        };
+        let mut filters = Vec::new();
+        for &(first_dist, step) in &[
+            (0.0f64, 0.0f64),
+            (123.5, 0.0),
+            (-17.25, 0.0),
+            (0.5, 12.75),
+            (-31.0, -4.5),
+        ] {
+            filters.push(FlatFilter {
+                level: 0,
+                taps: 1,
+                first_dist,
+                step,
+            });
+            for taps in 2usize..=8 {
+                filters.push(FlatFilter {
+                    level: 0,
+                    taps,
+                    first_dist,
+                    step,
+                });
+            }
+        }
+        let special_dirs = [
+            0.0f64,
+            -0.0,
+            0.5,
+            -0.5,
+            1.0,
+            -1.0,
+            31.99,
+            -32.01,
+            63.75,
+            -64.25,
+            127.5,
+            -127.5,
+            511.25,
+            1023.75,
+        ];
+        let mut want = [0u32; 4];
+        let mut got = [0u32; 4];
+        for level in simd::supported_levels() {
+            let d = SimdDispatch::for_level(level);
+            for filter in &filters {
+                for coord_shift in 0..=6u32 {
+                    let row_shift = 6 - coord_shift;
+                    let mask = (64u32 >> coord_shift) - 1;
+                    for bright_opt in [None, Some(bright)] {
+                        for case in 0..10usize {
+                            let vx = (next_u32() % 4000) as f64 * 0.25 - 500.0;
+                            let neg_vy = (next_u32() % 4000) as f64 * 0.25 - 500.0;
+                            let mut dx = [0.0f64; 4];
+                            let mut dy = [0.0f64; 4];
+                            for k in 0..4 {
+                                dx[k] = if (case + k) % 3 == 0 {
+                                    special_dirs[(next_u32() as usize + k) % special_dirs.len()]
+                                } else {
+                                    (next_u32() % 8000) as f64 * 0.015625 - 64.0
+                                };
+                                dy[k] = if (case + k) % 4 == 0 {
+                                    special_dirs[(next_u32() as usize + k * 3)
+                                        % special_dirs.len()]
+                                } else {
+                                    (next_u32() % 8000) as f64 * 0.015625 - 64.0
+                                };
+                            }
+                            // SAFETY: pure 4-pixel filters over valid buffers.
+                            unsafe {
+                                flat_sample4_scalar(
+                                    &tex,
+                                    coord_shift,
+                                    row_shift,
+                                    mask,
+                                    &row,
+                                    bright_opt,
+                                    vx,
+                                    neg_vy,
+                                    &dx,
+                                    &dy,
+                                    filter,
+                                    &mut want,
+                                );
+                                (d.flat_sample4)(
+                                    &tex,
+                                    coord_shift,
+                                    row_shift,
+                                    mask,
+                                    &row,
+                                    bright_opt,
+                                    vx,
+                                    neg_vy,
+                                    &dx,
+                                    &dy,
+                                    filter,
+                                    &mut got,
+                                );
+                            }
+                            assert_eq!(
+                                got,
+                                want,
+                                "level={} taps={} cshift={} bright={} vx={vx} ny={neg_vy} dx={dx:?} dy={dy:?}",
+                                level.name(),
+                                filter.taps,
+                                coord_shift,
+                                bright_opt.is_some()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plane_setup_tier_parity_matches_scalar() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next_f = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 40) as i32) as f64 * 0.0001
+        };
+        let lengths = [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33];
+        for level in simd::supported_levels() {
+            let d = SimdDispatch::for_level(level);
+            // prepare_directions
+            for &len in &lengths {
+                for &off in &[0usize, 1, 2, 3] {
+                    let total = len + off;
+                    let mut want_x = vec![0.0f64; total];
+                    let mut want_y = vec![0.0f64; total];
+                    let mut got_x = vec![0.0f64; total];
+                    let mut got_y = vec![0.0f64; total];
+                    // SAFETY: pure coordinate fills over equal-length slices.
+                    unsafe {
+                        prepare_directions_scalar(
+                            &mut want_x[off..],
+                            &mut want_y[off..],
+                            960.0,
+                            960.0,
+                            0.6,
+                            -0.8,
+                        );
+                        (d.prepare_directions)(
+                            &mut got_x[off..],
+                            &mut got_y[off..],
+                            960.0,
+                            960.0,
+                            0.6,
+                            -0.8,
+                        );
+                    }
+                    for i in 0..len {
+                        assert_eq!(
+                            got_x[off + i].to_bits(),
+                            want_x[off + i].to_bits(),
+                            "dir_x level={} len={len} off={off} i={i}",
+                            level.name()
+                        );
+                        assert_eq!(
+                            got_y[off + i].to_bits(),
+                            want_y[off + i].to_bits(),
+                            "dir_y level={} len={len} off={off} i={i}",
+                            level.name()
+                        );
+                    }
+                    assert!(got_x[..off].iter().all(|&v| v == 0.0));
+                }
+            }
+            // prepare_sky_cols linear + theta
+            for &len in &lengths {
+                for &sky_width in &[1usize, 2, 7, 64, 128, 256, 320, 1024] {
+                    for flip_mode in 0..=2u8 {
+                        let mut want = vec![usize::MAX; len];
+                        let mut got = vec![usize::MAX; len];
+                        // SAFETY: pure column computations into equal slices.
+                        unsafe {
+                            prepare_sky_cols_linear_scalar(
+                                &mut want,
+                                960.0,
+                                0.0123,
+                                -1.7,
+                                sky_width,
+                                flip_mode,
+                            );
+                            (d.prepare_sky_cols_linear)(
+                                &mut got,
+                                960.0,
+                                0.0123,
+                                -1.7,
+                                sky_width,
+                                flip_mode,
+                            );
+                        }
+                        assert_eq!(
+                            got, want,
+                            "sky linear level={} len={len} width={sky_width} flip={flip_mode}",
+                            level.name()
+                        );
+                        let theta: Vec<f64> = (0..len).map(|_| next_f()).collect();
+                        let mut want = vec![usize::MAX; len];
+                        let mut got = vec![usize::MAX; len];
+                        // SAFETY: pure column computations into equal slices.
+                        unsafe {
+                            prepare_sky_cols_theta_scalar(
+                                &mut want, &theta, -1.7, sky_width, flip_mode,
+                            );
+                            (d.prepare_sky_cols_theta)(
+                                &mut got, &theta, -1.7, sky_width, flip_mode,
+                            );
+                        }
+                        assert_eq!(
+                            got, want,
+                            "sky theta level={} len={len} width={sky_width} flip={flip_mode}",
+                            level.name()
+                        );
+                    }
+                }
+            }
+            // prepare_sky_col_offsets
+            for &len in &lengths {
+                for &sky_height in &[0usize, 1, 7, 128, 1000] {
+                    let cols: Vec<usize> = (0..len)
+                        .map(|i| ((i * 37 + 11) % 257) as usize)
+                        .collect();
+                    let mut want = vec![0u32; len];
+                    let mut got = vec![0u32; len];
+                    // SAFETY: pure multiply over equal slice lengths.
+                    unsafe {
+                        prepare_sky_col_offsets_scalar(&cols, sky_height, &mut want);
+                        (d.prepare_sky_col_offsets)(&cols, sky_height, &mut got);
+                    }
+                    assert_eq!(
+                        got, want,
+                        "sky offsets level={} len={len} h={sky_height}",
+                        level.name()
+                    );
+                }
+            }
+            // prepare_inv_dy
+            for &len in &lengths {
+                for &half_h in &[0.0f64, 0.5, 120.0, 360.5] {
+                    for &focal_y in &[1.0f64, 960.0] {
+                        let mut want_c = vec![0.0f64; len];
+                        let mut want_f = vec![0.0f64; len];
+                        let mut got_c = vec![0.0f64; len];
+                        let mut got_f = vec![0.0f64; len];
+                        // SAFETY: pure row inv-dy computations.
+                        unsafe {
+                            prepare_inv_dy_scalar(&mut want_c, &mut want_f, half_h, focal_y);
+                            (d.prepare_inv_dy)(&mut got_c, &mut got_f, half_h, focal_y);
+                        }
+                        for i in 0..len {
+                            assert_eq!(
+                                got_c[i].to_bits(),
+                                want_c[i].to_bits(),
+                                "inv_dy ceil level={} len={len} half_h={half_h} focal={focal_y} i={i}",
+                                level.name()
+                            );
+                            assert_eq!(
+                                got_f[i].to_bits(),
+                                want_f[i].to_bits(),
+                                "inv_dy floor level={} len={len} half_h={half_h} focal={focal_y} i={i}",
+                                level.name()
+                            );
+                        }
+                    }
+                }
+            }
+            // max_dir
+            for &len in &lengths {
+                let dir_x: Vec<f64> = (0..len).map(|_| next_f() * 0.01).collect();
+                let dir_y: Vec<f64> = (0..len).map(|_| next_f() * 0.01).collect();
+                // SAFETY: pure max/sqrt over equal-length slices.
+                let want = unsafe { max_dir_scalar(&dir_x, &dir_y) };
+                let got = unsafe { (d.max_dir)(&dir_x, &dir_y) };
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "max_dir level={} len={len}",
+                    level.name()
+                );
+            }
+            for &(dx, dy) in &[
+                (0.0f64, 0.0f64),
+                (0.5, 0.5),
+                (0.75, 0.0),
+                (1.0, 0.0),
+                (-3.5, 2.25),
+                (1234.5, -0.125),
+            ] {
+                let xs = [dx; 5];
+                let ys = [dy; 5];
+                // SAFETY: pure max/sqrt over equal-length slices.
+                let want = unsafe { max_dir_scalar(&xs, &ys) };
+                let got = unsafe { (d.max_dir)(&xs, &ys) };
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "max_dir const level={} ({dx},{dy})",
+                    level.name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_s8_flat_sampling_and_plane_setup() {
+        let mut tex = [0u8; 4096];
+        for (i, b) in tex.iter_mut().enumerate() {
+            *b = ((i * 37 + 11) & 0xFF) as u8;
+        }
+        let mut row = [0u32; 256];
+        for (i, slot) in row.iter_mut().enumerate() {
+            *slot = (((i * 73 + 11) as u32 & 0xFF) << 16)
+                | (((i * 151 + 17) as u32 & 0xFF) << 8)
+                | ((i * 199 + 5) as u32 & 0xFF);
+        }
+        let dx = [0.75f64, -1.25, 0.5, 2.25];
+        let dy = [0.25f64, 1.5, -0.75, 0.125];
+        let filters = [
+            FlatFilter {
+                level: 0,
+                taps: 1,
+                first_dist: 12.5,
+                step: 0.0,
+            },
+            FlatFilter {
+                level: 0,
+                taps: 4,
+                first_dist: -7.25,
+                step: 3.5,
+            },
+            FlatFilter {
+                level: 0,
+                taps: 8,
+                first_dist: 0.5,
+                step: 1.25,
+            },
+        ];
+        let mut out = [0u32; 4];
+        let levels = simd::supported_levels();
+        for filter in &filters {
+            let mut line = format!("flat_sample4 taps={} ns/px:", filter.taps);
+            for &level in &levels {
+                let d = SimdDispatch::for_level(level);
+                let iters = 100_000usize;
+                let mut best = f64::INFINITY;
+                for _ in 0..5 {
+                    let start = std::time::Instant::now();
+                    for _ in 0..iters {
+                        // SAFETY: pure 4-pixel filter over fixed buffers.
+                        unsafe {
+                            (d.flat_sample4)(
+                                &tex, 0, 6, 63, &row, None, 123.5, -45.25, &dx, &dy, filter,
+                                &mut out,
+                            );
+                        }
+                        std::hint::black_box(out[0]);
+                    }
+                    let ns = start.elapsed().as_nanos() as f64 / (iters * 4) as f64;
+                    if ns < best {
+                        best = ns;
+                    }
+                }
+                line.push_str(&format!(" {}={best:.4}", level.name()));
+            }
+            println!("{line}");
+        }
+
+        let n = 1920usize;
+        let mut dir_x = vec![0.0f64; n];
+        let mut dir_y = vec![0.0f64; n];
+        let mut sky_col = vec![0usize; n];
+        let mut sky_off = vec![0u32; n];
+        let mut inv_ceil = vec![0.0f64; 1080];
+        let mut inv_floor = vec![0.0f64; 1080];
+        let mut line =
+            String::from("plane setup ns/call: dir(1920) max(1920) sky(1920) skyoff(1920) invdy(1080):");
+        for &level in &levels {
+            let d = SimdDispatch::for_level(level);
+            let mut best_dir = f64::INFINITY;
+            let mut best_max = f64::INFINITY;
+            let mut best_sky = f64::INFINITY;
+            let mut best_off = f64::INFINITY;
+            let mut best_inv = f64::INFINITY;
+            let iters = 2000usize;
+            for _ in 0..3 {
+                let start = std::time::Instant::now();
+                for _ in 0..iters {
+                    // SAFETY: equal-length output slices of length 1920.
+                    unsafe {
+                        (d.prepare_directions)(&mut dir_x, &mut dir_y, 960.0, 960.0, 0.6, -0.8)
+                    };
+                }
+                std::hint::black_box(dir_x[0]);
+                best_dir = best_dir.min(
+                    start.elapsed().as_nanos() as f64 / iters as f64,
+                );
+                let start = std::time::Instant::now();
+                for _ in 0..iters {
+                    // SAFETY: equal-length input slices.
+                    let v = unsafe { (d.max_dir)(&dir_x, &dir_y) };
+                    std::hint::black_box(v);
+                }
+                best_max = best_max.min(
+                    start.elapsed().as_nanos() as f64 / iters as f64,
+                );
+                let start = std::time::Instant::now();
+                for _ in 0..iters {
+                    // SAFETY: pure column computation into 1920 entries.
+                    unsafe {
+                        (d.prepare_sky_cols_linear)(
+                            &mut sky_col,
+                            960.0,
+                            0.0123,
+                            -1.7,
+                            256,
+                            0,
+                        )
+                    };
+                }
+                std::hint::black_box(sky_col[0]);
+                best_sky = best_sky.min(
+                    start.elapsed().as_nanos() as f64 / iters as f64,
+                );
+                let start = std::time::Instant::now();
+                for _ in 0..iters {
+                    // SAFETY: equal-length sky col/offset slices.
+                    unsafe { (d.prepare_sky_col_offsets)(&sky_col, 128, &mut sky_off) };
+                    std::hint::black_box(sky_off[0]);
+                }
+                best_off = best_off.min(
+                    start.elapsed().as_nanos() as f64 / iters as f64,
+                );
+                let start = std::time::Instant::now();
+                for _ in 0..iters {
+                    // SAFETY: equal-length output vectors of length 1080.
+                    unsafe {
+                        (d.prepare_inv_dy)(
+                            &mut inv_ceil,
+                            &mut inv_floor,
+                            180.0,
+                            960.0,
+                        )
+                    };
+                }
+                std::hint::black_box(inv_ceil[0]);
+                best_inv = best_inv.min(
+                    start.elapsed().as_nanos() as f64 / iters as f64,
+                );
+            }
+            line.push_str(&format!(
+                " {}={best_dir:.1}/{best_max:.1}/{best_sky:.1}/{best_off:.1}/{best_inv:.1}",
+                level.name()
+            ));
+        }
+        println!("{line}");
     }
 }

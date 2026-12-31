@@ -6,9 +6,13 @@
 //! fixed 35 Hz authority.
 
 use doom_sim::fixed::Fixed;
-use doom_sim::level::Level;
+use doom_sim::level::{Level, Sector, SideDef};
+use doom_sim::things::Mobj;
 use doom_sim::player::PlayerBody;
 use doom_sim::info::StateNum;
+use doom_sim::weapons::TeleportFog;
+
+use crate::render::simd;
 
 /// Conservative per-tic displacement threshold (map units) above which a
 /// thing/body is treated as teleported and snapped instead of streaked.
@@ -60,21 +64,21 @@ fn interp_bam(prev: u32, curr: u32, frac: f64) -> u32 {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct ThingSnap {
-    active: bool,
-    x: f64,
-    y: f64,
-    z: f64,
-    angle: u32,
+pub(crate) struct ThingSnap {
+    pub(crate) active: bool,
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) z: f64,
+    pub(crate) angle: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct FogSnap {
-    origin_id: u32,
-    active: bool,
-    x: f64,
-    y: f64,
-    z: f64,
+pub(crate) struct FogSnap {
+    pub(crate) origin_id: u32,
+    pub(crate) active: bool,
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) z: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,8 +89,8 @@ struct PspriteKey {
 
 // Snapshot sectors/sides share the presentation frame layout so unchanged
 // entries can be copied as contiguous slices.
-type SectorSnap = SectorFrame;
-type SideSnap = SideFrame;
+pub(crate) type SectorSnap = SectorFrame;
+pub(crate) type SideSnap = SideFrame;
 
 #[derive(Debug, Clone, PartialEq)]
 struct RenderSnapshot {
@@ -261,6 +265,506 @@ fn derived_view_z(body: &PlayerBody, level: &Level) -> f64 {
         .min(fixed_to_f64(body.ceilingz) - 4.0)
 }
 
+pub(crate) type CaptureSectorsFn = unsafe fn(&[Sector], &mut [SectorSnap]);
+pub(crate) type CaptureSidesFn = unsafe fn(&[SideDef], &mut [SideSnap]);
+pub(crate) type CaptureThingsFn = unsafe fn(&[Mobj], &mut [ThingSnap]);
+pub(crate) type CaptureFogsFn = unsafe fn(&[TeleportFog], &mut [FogSnap]);
+
+pub(crate) unsafe fn capture_sectors_scalar(src: &[Sector], dst: &mut [SectorSnap]) {
+    let n = src.len().min(dst.len());
+    debug_assert_eq!(src.len(), dst.len());
+    for i in 0..n {
+        let sec = src.get_unchecked(i);
+        *dst.get_unchecked_mut(i) = SectorSnap {
+            floor: fixed_to_f64(sec.floor_height),
+            ceiling: fixed_to_f64(sec.ceiling_height),
+            floor_xoffs: fixed_to_f64(sec.floor_xoffs),
+            floor_yoffs: fixed_to_f64(sec.floor_yoffs),
+            ceiling_xoffs: fixed_to_f64(sec.ceiling_xoffs),
+            ceiling_yoffs: fixed_to_f64(sec.ceiling_yoffs),
+        };
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+pub(crate) unsafe fn capture_sectors_sse2(src: &[Sector], dst: &mut [SectorSnap]) {
+    use std::arch::x86_64::*;
+    let n = src.len().min(dst.len());
+    debug_assert_eq!(src.len(), dst.len());
+    let scale = _mm_set1_pd(1.0 / 65536.0);
+    let mut pair = [0.0f64; 2];
+    for i in 0..n {
+        let sec = src.get_unchecked(i);
+        let v = _mm_mul_pd(
+            _mm_cvtepi32_pd(_mm_set_epi32(
+                0,
+                0,
+                sec.ceiling_height.0,
+                sec.floor_height.0,
+            )),
+            scale,
+        );
+        _mm_storeu_pd(pair.as_mut_ptr(), v);
+        let floor = pair[0];
+        let ceiling = pair[1];
+        let v = _mm_mul_pd(
+            _mm_cvtepi32_pd(_mm_set_epi32(
+                0,
+                0,
+                sec.floor_yoffs.0,
+                sec.floor_xoffs.0,
+            )),
+            scale,
+        );
+        _mm_storeu_pd(pair.as_mut_ptr(), v);
+        let floor_xoffs = pair[0];
+        let floor_yoffs = pair[1];
+        let v = _mm_mul_pd(
+            _mm_cvtepi32_pd(_mm_set_epi32(
+                0,
+                0,
+                sec.ceiling_yoffs.0,
+                sec.ceiling_xoffs.0,
+            )),
+            scale,
+        );
+        _mm_storeu_pd(pair.as_mut_ptr(), v);
+        *dst.get_unchecked_mut(i) = SectorSnap {
+            floor,
+            ceiling,
+            floor_xoffs,
+            floor_yoffs,
+            ceiling_xoffs: pair[0],
+            ceiling_yoffs: pair[1],
+        };
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+pub(crate) unsafe fn capture_sectors_avx(src: &[Sector], dst: &mut [SectorSnap]) {
+    use std::arch::x86_64::*;
+    let n = src.len().min(dst.len());
+    debug_assert_eq!(src.len(), dst.len());
+    let scale4 = _mm256_set1_pd(1.0 / 65536.0);
+    let scale2 = _mm_set1_pd(1.0 / 65536.0);
+    let mut quad = [0.0f64; 4];
+    let mut pair = [0.0f64; 2];
+    for i in 0..n {
+        let sec = src.get_unchecked(i);
+        let v4 = _mm256_mul_pd(
+            _mm256_cvtepi32_pd(_mm_setr_epi32(
+                sec.floor_height.0,
+                sec.ceiling_height.0,
+                sec.floor_xoffs.0,
+                sec.floor_yoffs.0,
+            )),
+            scale4,
+        );
+        _mm256_storeu_pd(quad.as_mut_ptr(), v4);
+        let v2 = _mm_mul_pd(
+            _mm_cvtepi32_pd(_mm_set_epi32(
+                0,
+                0,
+                sec.ceiling_yoffs.0,
+                sec.ceiling_xoffs.0,
+            )),
+            scale2,
+        );
+        _mm_storeu_pd(pair.as_mut_ptr(), v2);
+        *dst.get_unchecked_mut(i) = SectorSnap {
+            floor: quad[0],
+            ceiling: quad[1],
+            floor_xoffs: quad[2],
+            floor_yoffs: quad[3],
+            ceiling_xoffs: pair[0],
+            ceiling_yoffs: pair[1],
+        };
+    }
+}
+
+pub(crate) unsafe fn capture_sides_scalar(src: &[SideDef], dst: &mut [SideSnap]) {
+    let n = src.len().min(dst.len());
+    debug_assert_eq!(src.len(), dst.len());
+    for i in 0..n {
+        let side = src.get_unchecked(i);
+        *dst.get_unchecked_mut(i) = SideSnap {
+            texture_offset: fixed_to_f64(side.texture_offset),
+            row_offset: fixed_to_f64(side.row_offset),
+        };
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+pub(crate) unsafe fn capture_sides_sse2(src: &[SideDef], dst: &mut [SideSnap]) {
+    use std::arch::x86_64::*;
+    let n = src.len().min(dst.len());
+    debug_assert_eq!(src.len(), dst.len());
+    let scale = _mm_set1_pd(1.0 / 65536.0);
+    let mut pair = [0.0f64; 2];
+    for i in 0..n {
+        let side = src.get_unchecked(i);
+        let v = _mm_mul_pd(
+            _mm_cvtepi32_pd(_mm_set_epi32(
+                0,
+                0,
+                side.row_offset.0,
+                side.texture_offset.0,
+            )),
+            scale,
+        );
+        _mm_storeu_pd(pair.as_mut_ptr(), v);
+        *dst.get_unchecked_mut(i) = SideSnap {
+            texture_offset: pair[0],
+            row_offset: pair[1],
+        };
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+pub(crate) unsafe fn capture_sides_avx(src: &[SideDef], dst: &mut [SideSnap]) {
+    use std::arch::x86_64::*;
+    let n = src.len().min(dst.len());
+    debug_assert_eq!(src.len(), dst.len());
+    let scale = _mm256_set1_pd(1.0 / 65536.0);
+    let mut quad = [0.0f64; 4];
+    let mut i = 0usize;
+    while i + 2 <= n {
+        let a = src.get_unchecked(i);
+        let b = src.get_unchecked(i + 1);
+        let v = _mm256_mul_pd(
+            _mm256_cvtepi32_pd(_mm_setr_epi32(
+                a.texture_offset.0,
+                a.row_offset.0,
+                b.texture_offset.0,
+                b.row_offset.0,
+            )),
+            scale,
+        );
+        _mm256_storeu_pd(quad.as_mut_ptr(), v);
+        *dst.get_unchecked_mut(i) = SideSnap {
+            texture_offset: quad[0],
+            row_offset: quad[1],
+        };
+        *dst.get_unchecked_mut(i + 1) = SideSnap {
+            texture_offset: quad[2],
+            row_offset: quad[3],
+        };
+        i += 2;
+    }
+    while i < n {
+        let side = src.get_unchecked(i);
+        *dst.get_unchecked_mut(i) = SideSnap {
+            texture_offset: fixed_to_f64(side.texture_offset),
+            row_offset: fixed_to_f64(side.row_offset),
+        };
+        i += 1;
+    }
+}
+
+pub(crate) unsafe fn capture_things_scalar(src: &[Mobj], dst: &mut [ThingSnap]) {
+    let n = src.len().min(dst.len());
+    debug_assert_eq!(src.len(), dst.len());
+    for i in 0..n {
+        let th = src.get_unchecked(i);
+        *dst.get_unchecked_mut(i) = ThingSnap {
+            active: th.active,
+            x: fixed_to_f64(th.x),
+            y: fixed_to_f64(th.y),
+            z: fixed_to_f64(th.z),
+            angle: th.angle,
+        };
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+pub(crate) unsafe fn capture_things_sse2(src: &[Mobj], dst: &mut [ThingSnap]) {
+    use std::arch::x86_64::*;
+    let n = src.len().min(dst.len());
+    debug_assert_eq!(src.len(), dst.len());
+    let scale = _mm_set1_pd(1.0 / 65536.0);
+    let mut tx = [0.0f64; 2];
+    let mut ty = [0.0f64; 2];
+    let mut tz = [0.0f64; 2];
+    let mut i = 0usize;
+    while i + 2 <= n {
+        let a = src.get_unchecked(i);
+        let b = src.get_unchecked(i + 1);
+        _mm_storeu_pd(
+            tx.as_mut_ptr(),
+            _mm_mul_pd(_mm_cvtepi32_pd(_mm_set_epi32(0, 0, b.x.0, a.x.0)), scale),
+        );
+        _mm_storeu_pd(
+            ty.as_mut_ptr(),
+            _mm_mul_pd(_mm_cvtepi32_pd(_mm_set_epi32(0, 0, b.y.0, a.y.0)), scale),
+        );
+        _mm_storeu_pd(
+            tz.as_mut_ptr(),
+            _mm_mul_pd(_mm_cvtepi32_pd(_mm_set_epi32(0, 0, b.z.0, a.z.0)), scale),
+        );
+        *dst.get_unchecked_mut(i) = ThingSnap {
+            active: a.active,
+            x: tx[0],
+            y: ty[0],
+            z: tz[0],
+            angle: a.angle,
+        };
+        *dst.get_unchecked_mut(i + 1) = ThingSnap {
+            active: b.active,
+            x: tx[1],
+            y: ty[1],
+            z: tz[1],
+            angle: b.angle,
+        };
+        i += 2;
+    }
+    while i < n {
+        let th = src.get_unchecked(i);
+        *dst.get_unchecked_mut(i) = ThingSnap {
+            active: th.active,
+            x: fixed_to_f64(th.x),
+            y: fixed_to_f64(th.y),
+            z: fixed_to_f64(th.z),
+            angle: th.angle,
+        };
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+pub(crate) unsafe fn capture_things_avx(src: &[Mobj], dst: &mut [ThingSnap]) {
+    use std::arch::x86_64::*;
+    let n = src.len().min(dst.len());
+    debug_assert_eq!(src.len(), dst.len());
+    let scale = _mm256_set1_pd(1.0 / 65536.0);
+    let mut tx = [0.0f64; 4];
+    let mut ty = [0.0f64; 4];
+    let mut tz = [0.0f64; 4];
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let a = src.get_unchecked(i);
+        let b = src.get_unchecked(i + 1);
+        let c = src.get_unchecked(i + 2);
+        let d = src.get_unchecked(i + 3);
+        _mm256_storeu_pd(
+            tx.as_mut_ptr(),
+            _mm256_mul_pd(
+                _mm256_cvtepi32_pd(_mm_setr_epi32(a.x.0, b.x.0, c.x.0, d.x.0)),
+                scale,
+            ),
+        );
+        _mm256_storeu_pd(
+            ty.as_mut_ptr(),
+            _mm256_mul_pd(
+                _mm256_cvtepi32_pd(_mm_setr_epi32(a.y.0, b.y.0, c.y.0, d.y.0)),
+                scale,
+            ),
+        );
+        _mm256_storeu_pd(
+            tz.as_mut_ptr(),
+            _mm256_mul_pd(
+                _mm256_cvtepi32_pd(_mm_setr_epi32(a.z.0, b.z.0, c.z.0, d.z.0)),
+                scale,
+            ),
+        );
+        *dst.get_unchecked_mut(i) = ThingSnap {
+            active: a.active,
+            x: tx[0],
+            y: ty[0],
+            z: tz[0],
+            angle: a.angle,
+        };
+        *dst.get_unchecked_mut(i + 1) = ThingSnap {
+            active: b.active,
+            x: tx[1],
+            y: ty[1],
+            z: tz[1],
+            angle: b.angle,
+        };
+        *dst.get_unchecked_mut(i + 2) = ThingSnap {
+            active: c.active,
+            x: tx[2],
+            y: ty[2],
+            z: tz[2],
+            angle: c.angle,
+        };
+        *dst.get_unchecked_mut(i + 3) = ThingSnap {
+            active: d.active,
+            x: tx[3],
+            y: ty[3],
+            z: tz[3],
+            angle: d.angle,
+        };
+        i += 4;
+    }
+    while i < n {
+        let th = src.get_unchecked(i);
+        *dst.get_unchecked_mut(i) = ThingSnap {
+            active: th.active,
+            x: fixed_to_f64(th.x),
+            y: fixed_to_f64(th.y),
+            z: fixed_to_f64(th.z),
+            angle: th.angle,
+        };
+        i += 1;
+    }
+}
+
+pub(crate) unsafe fn capture_fogs_scalar(src: &[TeleportFog], dst: &mut [FogSnap]) {
+    let n = src.len().min(dst.len());
+    debug_assert_eq!(src.len(), dst.len());
+    for i in 0..n {
+        let f = src.get_unchecked(i);
+        *dst.get_unchecked_mut(i) = FogSnap {
+            origin_id: f.origin_id,
+            active: f.active,
+            x: fixed_to_f64(f.x),
+            y: fixed_to_f64(f.y),
+            z: fixed_to_f64(f.z),
+        };
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+pub(crate) unsafe fn capture_fogs_sse2(src: &[TeleportFog], dst: &mut [FogSnap]) {
+    use std::arch::x86_64::*;
+    let n = src.len().min(dst.len());
+    debug_assert_eq!(src.len(), dst.len());
+    let scale = _mm_set1_pd(1.0 / 65536.0);
+    let mut tx = [0.0f64; 2];
+    let mut ty = [0.0f64; 2];
+    let mut tz = [0.0f64; 2];
+    let mut i = 0usize;
+    while i + 2 <= n {
+        let a = src.get_unchecked(i);
+        let b = src.get_unchecked(i + 1);
+        _mm_storeu_pd(
+            tx.as_mut_ptr(),
+            _mm_mul_pd(_mm_cvtepi32_pd(_mm_set_epi32(0, 0, b.x.0, a.x.0)), scale),
+        );
+        _mm_storeu_pd(
+            ty.as_mut_ptr(),
+            _mm_mul_pd(_mm_cvtepi32_pd(_mm_set_epi32(0, 0, b.y.0, a.y.0)), scale),
+        );
+        _mm_storeu_pd(
+            tz.as_mut_ptr(),
+            _mm_mul_pd(_mm_cvtepi32_pd(_mm_set_epi32(0, 0, b.z.0, a.z.0)), scale),
+        );
+        *dst.get_unchecked_mut(i) = FogSnap {
+            origin_id: a.origin_id,
+            active: a.active,
+            x: tx[0],
+            y: ty[0],
+            z: tz[0],
+        };
+        *dst.get_unchecked_mut(i + 1) = FogSnap {
+            origin_id: b.origin_id,
+            active: b.active,
+            x: tx[1],
+            y: ty[1],
+            z: tz[1],
+        };
+        i += 2;
+    }
+    while i < n {
+        let f = src.get_unchecked(i);
+        *dst.get_unchecked_mut(i) = FogSnap {
+            origin_id: f.origin_id,
+            active: f.active,
+            x: fixed_to_f64(f.x),
+            y: fixed_to_f64(f.y),
+            z: fixed_to_f64(f.z),
+        };
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+pub(crate) unsafe fn capture_fogs_avx(src: &[TeleportFog], dst: &mut [FogSnap]) {
+    use std::arch::x86_64::*;
+    let n = src.len().min(dst.len());
+    debug_assert_eq!(src.len(), dst.len());
+    let scale = _mm256_set1_pd(1.0 / 65536.0);
+    let mut tx = [0.0f64; 4];
+    let mut ty = [0.0f64; 4];
+    let mut tz = [0.0f64; 4];
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let a = src.get_unchecked(i);
+        let b = src.get_unchecked(i + 1);
+        let c = src.get_unchecked(i + 2);
+        let d = src.get_unchecked(i + 3);
+        _mm256_storeu_pd(
+            tx.as_mut_ptr(),
+            _mm256_mul_pd(
+                _mm256_cvtepi32_pd(_mm_setr_epi32(a.x.0, b.x.0, c.x.0, d.x.0)),
+                scale,
+            ),
+        );
+        _mm256_storeu_pd(
+            ty.as_mut_ptr(),
+            _mm256_mul_pd(
+                _mm256_cvtepi32_pd(_mm_setr_epi32(a.y.0, b.y.0, c.y.0, d.y.0)),
+                scale,
+            ),
+        );
+        _mm256_storeu_pd(
+            tz.as_mut_ptr(),
+            _mm256_mul_pd(
+                _mm256_cvtepi32_pd(_mm_setr_epi32(a.z.0, b.z.0, c.z.0, d.z.0)),
+                scale,
+            ),
+        );
+        *dst.get_unchecked_mut(i) = FogSnap {
+            origin_id: a.origin_id,
+            active: a.active,
+            x: tx[0],
+            y: ty[0],
+            z: tz[0],
+        };
+        *dst.get_unchecked_mut(i + 1) = FogSnap {
+            origin_id: b.origin_id,
+            active: b.active,
+            x: tx[1],
+            y: ty[1],
+            z: tz[1],
+        };
+        *dst.get_unchecked_mut(i + 2) = FogSnap {
+            origin_id: c.origin_id,
+            active: c.active,
+            x: tx[2],
+            y: ty[2],
+            z: tz[2],
+        };
+        *dst.get_unchecked_mut(i + 3) = FogSnap {
+            origin_id: d.origin_id,
+            active: d.active,
+            x: tx[3],
+            y: ty[3],
+            z: tz[3],
+        };
+        i += 4;
+    }
+    while i < n {
+        let f = src.get_unchecked(i);
+        *dst.get_unchecked_mut(i) = FogSnap {
+            origin_id: f.origin_id,
+            active: f.active,
+            x: fixed_to_f64(f.x),
+            y: fixed_to_f64(f.y),
+            z: fixed_to_f64(f.z),
+        };
+        i += 1;
+    }
+}
+
 fn capture_into(snap: &mut RenderSnapshot, body: &PlayerBody, level: &Level, epoch: u64) {
     snap.level_epoch = epoch;
     snap.level_time = level.level_time;
@@ -276,25 +780,18 @@ fn capture_into(snap: &mut RenderSnapshot, body: &PlayerBody, level: &Level, epo
         state: body.weapons.ps_state,
     };
 
+    let dispatch = simd::dispatch();
     snap.sectors
         .resize(level.sectors.len(), SectorSnap::default());
-    for (dst, sec) in snap.sectors.iter_mut().zip(level.sectors.iter()) {
-        *dst = SectorSnap {
-            floor: fixed_to_f64(sec.floor_height),
-            ceiling: fixed_to_f64(sec.ceiling_height),
-            floor_xoffs: fixed_to_f64(sec.floor_xoffs),
-            floor_yoffs: fixed_to_f64(sec.floor_yoffs),
-            ceiling_xoffs: fixed_to_f64(sec.ceiling_xoffs),
-            ceiling_yoffs: fixed_to_f64(sec.ceiling_yoffs),
-        };
+    // SAFETY: pure Fixed -> f64 snapshot conversion over equal-length slices.
+    unsafe {
+        (dispatch.capture_sectors)(&level.sectors, &mut snap.sectors);
     }
 
     snap.sides.resize(level.sides.len(), SideSnap::default());
-    for (dst, side) in snap.sides.iter_mut().zip(level.sides.iter()) {
-        *dst = SideSnap {
-            texture_offset: fixed_to_f64(side.texture_offset),
-            row_offset: fixed_to_f64(side.row_offset),
-        };
+    // SAFETY: pure Fixed -> f64 snapshot conversion over equal-length slices.
+    unsafe {
+        (dispatch.capture_sides)(&level.sides, &mut snap.sides);
     }
 
     snap.things.resize(
@@ -307,14 +804,9 @@ fn capture_into(snap: &mut RenderSnapshot, body: &PlayerBody, level: &Level, epo
             angle: 0,
         },
     );
-    for (dst, th) in snap.things.iter_mut().zip(level.things.iter()) {
-        *dst = ThingSnap {
-            active: th.active,
-            x: fixed_to_f64(th.x),
-            y: fixed_to_f64(th.y),
-            z: fixed_to_f64(th.z),
-            angle: th.angle,
-        };
+    // SAFETY: pure Fixed -> f64 snapshot conversion over equal-length slices.
+    unsafe {
+        (dispatch.capture_things)(&level.things, &mut snap.things);
     }
 
     snap.fogs.resize(
@@ -327,14 +819,9 @@ fn capture_into(snap: &mut RenderSnapshot, body: &PlayerBody, level: &Level, epo
             z: 0.0,
         },
     );
-    for (dst, f) in snap.fogs.iter_mut().zip(level.teleport_fogs.iter()) {
-        *dst = FogSnap {
-            origin_id: f.origin_id,
-            active: f.active,
-            x: fixed_to_f64(f.x),
-            y: fixed_to_f64(f.y),
-            z: fixed_to_f64(f.z),
-        };
+    // SAFETY: pure Fixed -> f64 snapshot conversion over equal-length slices.
+    unsafe {
+        (dispatch.capture_fogs)(&level.teleport_fogs, &mut snap.fogs);
     }
 }
 
@@ -1265,5 +1752,145 @@ mod tests {
         interp.after_tic(&body, &level);
         let live = interp.sample_with_yaw(0.25, Some(16_384.0)).clone();
         assert_eq!(live.body_angle, 0x6000_0000);
+    }
+
+    #[test]
+    fn capture_conversion_kernels_match_scalar_across_tiers() {
+        use crate::render::simd::{self, SimdDispatch};
+        use doom_sim::rng::DoomRng;
+
+        let mut level = level_with_sector();
+        let sec0 = level.sectors[0].clone();
+        let raw_vals = [
+            0i32,
+            1,
+            -1,
+            65536,
+            -65536,
+            123_456_789,
+            -987_654_321,
+            i32::MAX,
+            i32::MIN,
+            0x3FFF_FFFF,
+            -0x2000_0001,
+        ];
+        let mut sectors = Vec::new();
+        for i in 0..11usize {
+            let mut s = sec0.clone();
+            s.floor_height = Fixed(raw_vals[i]);
+            s.ceiling_height = Fixed(raw_vals[(i + 1) % 11]);
+            s.floor_xoffs = Fixed(raw_vals[(i + 2) % 11]);
+            s.floor_yoffs = Fixed(raw_vals[(i + 3) % 11]);
+            s.ceiling_xoffs = Fixed(raw_vals[(i + 4) % 11]);
+            s.ceiling_yoffs = Fixed(raw_vals[(i + 5) % 11]);
+            sectors.push(s);
+        }
+
+        let mut sides = Vec::new();
+        for i in 0..11usize {
+            sides.push(SideDef {
+                texture_offset: Fixed(raw_vals[(i + 3) % 11]),
+                row_offset: Fixed(raw_vals[(i + 7) % 11]),
+                top_tex: [0; 8],
+                bottom_tex: [0; 8],
+                mid_tex: [0; 8],
+                sector: i,
+                special: i as i32,
+            });
+        }
+
+        let mut rng = DoomRng::new();
+        let idx = doom_sim::mobj::spawn_mobj(
+            &mut level,
+            Fixed::ZERO,
+            Fixed::ZERO,
+            Fixed::ZERO,
+            doom_sim::info::MobjType::MT_BARREL,
+            &mut rng,
+        );
+        let base_thing = level.things[idx];
+        let mut things = Vec::new();
+        for i in 0..11usize {
+            let mut th = base_thing;
+            th.active = i % 3 != 0;
+            th.x = Fixed(raw_vals[(i + 1) % 11]);
+            th.y = Fixed(raw_vals[(i + 4) % 11]);
+            th.z = Fixed(raw_vals[(i + 6) % 11]);
+            th.angle = (i as u32).wrapping_mul(0x1F1F_1F1F);
+            things.push(th);
+        }
+
+        let mut fogs = Vec::new();
+        for i in 0..11usize {
+            fogs.push(TeleportFog {
+                x: Fixed(raw_vals[(i + 2) % 11]),
+                y: Fixed(raw_vals[(i + 5) % 11]),
+                z: Fixed(raw_vals[(i + 8) % 11]),
+                step: i as u8,
+                tics: i as i16,
+                active: i % 4 != 0,
+                origin_id: 0x1000 + i as u32,
+            });
+        }
+
+        let lengths = [0usize, 1, 2, 3, 4, 5, 7, 9, 11];
+        for level in simd::supported_levels() {
+            let d = SimdDispatch::for_level(level);
+            for &len in &lengths {
+                let mut want = vec![SectorSnap::default(); len];
+                let mut got = vec![SectorSnap::default(); len];
+                // SAFETY: pure Fixed -> f64 conversion over equal slices.
+                unsafe {
+                    capture_sectors_scalar(&sectors[..len], &mut want);
+                    (d.capture_sectors)(&sectors[..len], &mut got);
+                }
+                assert_eq!(got, want, "sectors level={} len={len}", level.name());
+
+                let mut want = vec![SideSnap::default(); len];
+                let mut got = vec![SideSnap::default(); len];
+                // SAFETY: pure Fixed -> f64 conversion over equal slices.
+                unsafe {
+                    capture_sides_scalar(&sides[..len], &mut want);
+                    (d.capture_sides)(&sides[..len], &mut got);
+                }
+                assert_eq!(got, want, "sides level={} len={len}", level.name());
+
+                let mut want = vec![
+                    ThingSnap {
+                        active: false,
+                        x: 0.0,
+                        y: 0.0,
+                        z: 0.0,
+                        angle: 0,
+                    };
+                    len
+                ];
+                let mut got = want.clone();
+                // SAFETY: pure Fixed -> f64 conversion over equal slices.
+                unsafe {
+                    capture_things_scalar(&things[..len], &mut want);
+                    (d.capture_things)(&things[..len], &mut got);
+                }
+                assert_eq!(got, want, "things level={} len={len}", level.name());
+
+                let mut want = vec![
+                    FogSnap {
+                        origin_id: 0,
+                        active: false,
+                        x: 0.0,
+                        y: 0.0,
+                        z: 0.0,
+                    };
+                    len
+                ];
+                let mut got = want.clone();
+                // SAFETY: pure Fixed -> f64 conversion over equal slices.
+                unsafe {
+                    capture_fogs_scalar(&fogs[..len], &mut want);
+                    (d.capture_fogs)(&fogs[..len], &mut got);
+                }
+                assert_eq!(got, want, "fogs level={} len={len}", level.name());
+            }
+        }
     }
 }

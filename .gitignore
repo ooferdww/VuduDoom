@@ -5,6 +5,7 @@
 !/vudu/
 !/Cargo.toml
 !/Cargo.lock
+!/.cargo/
 !/README.md
 !/.gitignore
 

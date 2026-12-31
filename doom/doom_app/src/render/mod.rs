@@ -6,6 +6,7 @@ pub mod hud;
 pub mod interp;
 pub mod intermission;
 pub mod menu;
+pub mod simd;
 pub mod statusbar;
 pub mod textures;
 pub mod viewport;
@@ -717,6 +718,7 @@ impl BoomColorTables {
             *slot = index_row(row);
         }
         let index_invuln_row = index_row(32);
+        let lerp_row = simd::dispatch().lerp_rgb_row;
         let mut smooth_vec = vec![[0u32; 256]; 256];
         for (lvl, out_row) in smooth_vec.iter_mut().enumerate() {
             let t = lvl as f64 * 31.0 / 255.0;
@@ -726,9 +728,8 @@ impl BoomColorTables {
             let w = ((f * 256.0).round() as u32).min(256);
             let a_row = &source_rows[r0];
             let b_row = &source_rows[r1];
-            for c in 0..256 {
-                out_row[c] = lerp_rgb_u32(a_row[c], b_row[c], w);
-            }
+            // SAFETY: 256-entry rows and a `w` in 0..=256.
+            unsafe { lerp_row(a_row, b_row, out_row, w) };
         }
         let smooth_rows: Box<[[u32; 256]; 256]> = smooth_vec
             .into_boxed_slice()
@@ -745,8 +746,9 @@ impl BoomColorTables {
                 } else {
                     let factor = k as f64 / 248.0;
                     let w = ((factor * 256.0).round() as u32).min(256);
-                    for c in 0..256 {
-                        out_row[c] = lerp_rgb_u32(source_rows[0][c], source_rows[31][c], w);
+                    // SAFETY: 256-entry rows and a `w` in 0..=256.
+                    unsafe {
+                        lerp_row(&source_rows[0], &source_rows[31], out_row, w);
                     }
                 }
             }
@@ -791,7 +793,33 @@ impl BoomColorTables {
 
 const PAL_HASH_SIZE: usize = 1024;
 const PAL_HASH_EMPTY: u32 = u32::MAX;
-const NEAREST_PAL_5BIT_SIZE: usize = 32 * 32 * 32;
+pub(crate) const NEAREST_PAL_5BIT_SIZE: usize = 32 * 32 * 32;
+
+/// Palette channels packed for SIMD distance evaluation: `rg` holds four
+/// entries per 128-bit load as `[r, g]` signed 16-bit pairs, `b0` holds
+/// `[b, 0]` pairs. All channels are 0..=255 so differences fit `i16` and
+/// squared-distance sums fit positive `i32`.
+pub(crate) struct PackedPalette {
+    pub(crate) rg: [[i16; 2]; 256],
+    pub(crate) b0: [[i16; 2]; 256],
+}
+
+impl PackedPalette {
+    pub(crate) fn from_pal_u32(pal_u32: &[u32; 256]) -> Self {
+        let mut rg = [[0i16; 2]; 256];
+        let mut b0 = [[0i16; 2]; 256];
+        for (i, &color) in pal_u32.iter().enumerate() {
+            rg[i] = [((color >> 16) & 0xFF) as i16, ((color >> 8) & 0xFF) as i16];
+            b0[i] = [(color & 0xFF) as i16, 0];
+        }
+        Self { rg, b0 }
+    }
+}
+
+pub(crate) type LerpRgbRowFn = unsafe fn(&[u32], &[u32], &mut [u32], u32);
+pub(crate) type NearestPalIndexFn = unsafe fn(&PackedPalette, i32, i32, i32) -> u8;
+pub(crate) type BuildNearestPal5BitFn =
+    unsafe fn(&PackedPalette, &mut [u8; NEAREST_PAL_5BIT_SIZE]);
 
 /// Fast deterministic open-addressing hash slot for a packed `0x00RRGGBB`
 /// palette color. Used instead of `HashMap` on the per-pixel translucent
@@ -808,15 +836,336 @@ fn pal_hash_slot(color: u32) -> usize {
 /// smooth-shaded/interpolated framebuffer colors that cannot be mapped back
 /// byte-for-byte.
 fn build_nearest_pal_5bit(pal_u32: &[u32; 256]) -> Box<[u8; NEAREST_PAL_5BIT_SIZE]> {
-    let mut pal_rgb = [(0i32, 0i32, 0i32); 256];
-    for (slot, &color) in pal_rgb.iter_mut().zip(pal_u32.iter()) {
-        *slot = (
-            ((color >> 16) & 0xFF) as i32,
-            ((color >> 8) & 0xFF) as i32,
-            (color & 0xFF) as i32,
-        );
-    }
+    let packed = PackedPalette::from_pal_u32(pal_u32);
     let mut lut = Box::new([0u8; NEAREST_PAL_5BIT_SIZE]);
+    // SAFETY: pure computation over the packed 256-entry palette and the
+    // 32x32x32 output buffer; no aliasing or invalid indices.
+    unsafe {
+        (simd::dispatch().build_nearest_pal_5bit)(&packed, &mut lut);
+    }
+    lut
+}
+
+/// Scalar reference for one nearest-palette lookup. Ties keep the lowest
+/// palette index; an exact match (`dist == 0`) ends the scan early.
+pub(crate) unsafe fn nearest_pal_index_scalar(
+    pal: &PackedPalette,
+    r: i32,
+    g: i32,
+    b: i32,
+) -> u8 {
+    let mut best = 0usize;
+    let mut best_dist = u32::MAX;
+    for (idx, entry) in pal.rg.iter().enumerate() {
+        let dr = r - entry[0] as i32;
+        let dg = g - entry[1] as i32;
+        let db = b - pal.b0[idx][0] as i32;
+        let dist = (dr * dr + dg * dg + db * db) as u32;
+        if dist < best_dist {
+            best_dist = dist;
+            best = idx;
+            if dist == 0 {
+                break;
+            }
+        }
+    }
+    best as u8
+}
+
+#[inline(always)]
+unsafe fn reduce_nearest_lanes<const N: usize>(
+    dists: [i32; N],
+    indices: [i32; N],
+) -> u8 {
+    let mut best = usize::MAX;
+    let mut best_dist = u32::MAX;
+    for lane in 0..N {
+        let d = dists[lane] as u32;
+        let idx = indices[lane] as u32 as usize;
+        if d < best_dist || (d == best_dist && idx < best) {
+            best_dist = d;
+            best = idx;
+        }
+    }
+    best as u8
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+pub(crate) unsafe fn nearest_pal_index_sse2(
+    pal: &PackedPalette,
+    r: i32,
+    g: i32,
+    b: i32,
+) -> u8 {
+    use std::arch::x86_64::*;
+    debug_assert!((0..=255).contains(&r) && (0..=255).contains(&g) && (0..=255).contains(&b));
+    let q_rg = _mm_set1_epi32(((r as u32) | ((g as u32) << 16)) as i32);
+    let q_b0 = _mm_set1_epi32((b as u16) as i32);
+    let mut best_d = _mm_set1_epi32(i32::MAX);
+    let mut best_i = _mm_setzero_si128();
+    let mut cur = _mm_setr_epi32(0, 1, 2, 3);
+    let step = _mm_set1_epi32(4);
+    let zero = _mm_setzero_si128();
+    let rg_ptr = pal.rg.as_ptr() as *const __m128i;
+    let b0_ptr = pal.b0.as_ptr() as *const __m128i;
+    for chunk in 0..64usize {
+        let p_rg = _mm_loadu_si128(rg_ptr.add(chunk));
+        let p_b0 = _mm_loadu_si128(b0_ptr.add(chunk));
+        let diff_rg = _mm_sub_epi16(p_rg, q_rg);
+        let diff_b0 = _mm_sub_epi16(p_b0, q_b0);
+        let dist = _mm_add_epi32(
+            _mm_madd_epi16(diff_rg, diff_rg),
+            _mm_madd_epi16(diff_b0, diff_b0),
+        );
+        let mask = _mm_cmpgt_epi32(best_d, dist);
+        best_d = _mm_or_si128(_mm_and_si128(mask, dist), _mm_andnot_si128(mask, best_d));
+        best_i = _mm_or_si128(_mm_and_si128(mask, cur), _mm_andnot_si128(mask, best_i));
+        if _mm_movemask_epi8(_mm_cmpeq_epi32(dist, zero)) != 0 {
+            break;
+        }
+        cur = _mm_add_epi32(cur, step);
+    }
+    let mut dists = [0i32; 4];
+    let mut indices = [0i32; 4];
+    _mm_storeu_si128(dists.as_mut_ptr() as *mut __m128i, best_d);
+    _mm_storeu_si128(indices.as_mut_ptr() as *mut __m128i, best_i);
+    reduce_nearest_lanes(dists, indices)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+pub(crate) unsafe fn nearest_pal_index_sse41(
+    pal: &PackedPalette,
+    r: i32,
+    g: i32,
+    b: i32,
+) -> u8 {
+    use std::arch::x86_64::*;
+    debug_assert!((0..=255).contains(&r) && (0..=255).contains(&g) && (0..=255).contains(&b));
+    let q_rg = _mm_set1_epi32(((r as u32) | ((g as u32) << 16)) as i32);
+    let q_b0 = _mm_set1_epi32((b as u16) as i32);
+    let mut best_d = _mm_set1_epi32(i32::MAX);
+    let mut best_i = _mm_setzero_si128();
+    let mut cur = _mm_setr_epi32(0, 1, 2, 3);
+    let step = _mm_set1_epi32(4);
+    let zero = _mm_setzero_si128();
+    let rg_ptr = pal.rg.as_ptr() as *const __m128i;
+    let b0_ptr = pal.b0.as_ptr() as *const __m128i;
+    for chunk in 0..64usize {
+        let p_rg = _mm_loadu_si128(rg_ptr.add(chunk));
+        let p_b0 = _mm_loadu_si128(b0_ptr.add(chunk));
+        let diff_rg = _mm_sub_epi16(p_rg, q_rg);
+        let diff_b0 = _mm_sub_epi16(p_b0, q_b0);
+        let dist = _mm_add_epi32(
+            _mm_madd_epi16(diff_rg, diff_rg),
+            _mm_madd_epi16(diff_b0, diff_b0),
+        );
+        let mask = _mm_cmpgt_epi32(best_d, dist);
+        best_d = _mm_blendv_epi8(best_d, dist, mask);
+        best_i = _mm_blendv_epi8(best_i, cur, mask);
+        if _mm_movemask_epi8(_mm_cmpeq_epi32(dist, zero)) != 0 {
+            break;
+        }
+        cur = _mm_add_epi32(cur, step);
+    }
+    let mut dists = [0i32; 4];
+    let mut indices = [0i32; 4];
+    _mm_storeu_si128(dists.as_mut_ptr() as *mut __m128i, best_d);
+    _mm_storeu_si128(indices.as_mut_ptr() as *mut __m128i, best_i);
+    reduce_nearest_lanes(dists, indices)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn nearest_pal_index_avx2(
+    pal: &PackedPalette,
+    r: i32,
+    g: i32,
+    b: i32,
+) -> u8 {
+    use std::arch::x86_64::*;
+    debug_assert!((0..=255).contains(&r) && (0..=255).contains(&g) && (0..=255).contains(&b));
+    let q_rg = _mm256_set1_epi32(((r as u32) | ((g as u32) << 16)) as i32);
+    let q_b0 = _mm256_set1_epi32((b as u16) as i32);
+    let mut best_d = _mm256_set1_epi32(i32::MAX);
+    let mut best_i = _mm256_setzero_si256();
+    let mut cur = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    let step = _mm256_set1_epi32(8);
+    let zero = _mm256_setzero_si256();
+    let rg_ptr = pal.rg.as_ptr() as *const __m256i;
+    let b0_ptr = pal.b0.as_ptr() as *const __m256i;
+    for chunk in 0..32usize {
+        let p_rg = _mm256_loadu_si256(rg_ptr.add(chunk));
+        let p_b0 = _mm256_loadu_si256(b0_ptr.add(chunk));
+        let diff_rg = _mm256_sub_epi16(p_rg, q_rg);
+        let diff_b0 = _mm256_sub_epi16(p_b0, q_b0);
+        let dist = _mm256_add_epi32(
+            _mm256_madd_epi16(diff_rg, diff_rg),
+            _mm256_madd_epi16(diff_b0, diff_b0),
+        );
+        let mask = _mm256_cmpgt_epi32(best_d, dist);
+        best_d = _mm256_blendv_epi8(best_d, dist, mask);
+        best_i = _mm256_blendv_epi8(best_i, cur, mask);
+        let eq_zero = _mm256_cmpeq_epi32(dist, zero);
+        if _mm256_testz_si256(eq_zero, eq_zero) == 0 {
+            break;
+        }
+        cur = _mm256_add_epi32(cur, step);
+    }
+    let mut dists = [0i32; 8];
+    let mut indices = [0i32; 8];
+    _mm256_storeu_si256(dists.as_mut_ptr() as *mut __m256i, best_d);
+    _mm256_storeu_si256(indices.as_mut_ptr() as *mut __m256i, best_i);
+    reduce_nearest_lanes(dists, indices)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn lerp_rgb_row_scalar(
+    a: &[u32],
+    b: &[u32],
+    out: &mut [u32],
+    w: u32,
+) {
+    let n = out.len();
+    debug_assert!(a.len() >= n && b.len() >= n && w <= 256);
+    for i in 0..n {
+        out[i] = lerp_rgb_u32(*a.get_unchecked(i), *b.get_unchecked(i), w);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+pub(crate) unsafe fn lerp_rgb_row_sse2(a: &[u32], b: &[u32], out: &mut [u32], w: u32) {
+    use std::arch::x86_64::*;
+    let n = out.len();
+    debug_assert!(a.len() >= n && b.len() >= n && w <= 256);
+    let inv = 256u32 - w;
+    let v_inv = _mm_set1_epi16(inv as i16);
+    let v_w = _mm_set1_epi16(w as i16);
+    let v_round = _mm_set1_epi16(128);
+    let zero = _mm_setzero_si128();
+    let a_ptr = a.as_ptr();
+    let b_ptr = b.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let a4 = _mm_loadu_si128(a_ptr.add(i) as *const __m128i);
+        let b4 = _mm_loadu_si128(b_ptr.add(i) as *const __m128i);
+        let alo = _mm_unpacklo_epi8(a4, zero);
+        let ahi = _mm_unpackhi_epi8(a4, zero);
+        let blo = _mm_unpacklo_epi8(b4, zero);
+        let bhi = _mm_unpackhi_epi8(b4, zero);
+        let lo = _mm_srli_epi16::<8>(_mm_add_epi16(
+            _mm_add_epi16(_mm_mullo_epi16(alo, v_inv), _mm_mullo_epi16(blo, v_w)),
+            v_round,
+        ));
+        let hi = _mm_srli_epi16::<8>(_mm_add_epi16(
+            _mm_add_epi16(_mm_mullo_epi16(ahi, v_inv), _mm_mullo_epi16(bhi, v_w)),
+            v_round,
+        ));
+        _mm_storeu_si128(out_ptr.add(i) as *mut __m128i, _mm_packus_epi16(lo, hi));
+        i += 4;
+    }
+    while i < n {
+        *out_ptr.add(i) = lerp_rgb_u32(*a_ptr.add(i), *b_ptr.add(i), w);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+pub(crate) unsafe fn lerp_rgb_row_sse41(a: &[u32], b: &[u32], out: &mut [u32], w: u32) {
+    use std::arch::x86_64::*;
+    let n = out.len();
+    debug_assert!(a.len() >= n && b.len() >= n && w <= 256);
+    let inv = 256u32 - w;
+    let v_inv = _mm_set1_epi16(inv as i16);
+    let v_w = _mm_set1_epi16(w as i16);
+    let v_round = _mm_set1_epi16(128);
+    let a_ptr = a.as_ptr();
+    let b_ptr = b.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let a4 = _mm_loadu_si128(a_ptr.add(i) as *const __m128i);
+        let b4 = _mm_loadu_si128(b_ptr.add(i) as *const __m128i);
+        let a_hi = _mm_srli_si128::<8>(a4);
+        let b_hi = _mm_srli_si128::<8>(b4);
+        let alo = _mm_cvtepu8_epi16(a4);
+        let ahi = _mm_cvtepu8_epi16(a_hi);
+        let blo = _mm_cvtepu8_epi16(b4);
+        let bhi = _mm_cvtepu8_epi16(b_hi);
+        let lo = _mm_srli_epi16::<8>(_mm_add_epi16(
+            _mm_add_epi16(_mm_mullo_epi16(alo, v_inv), _mm_mullo_epi16(blo, v_w)),
+            v_round,
+        ));
+        let hi = _mm_srli_epi16::<8>(_mm_add_epi16(
+            _mm_add_epi16(_mm_mullo_epi16(ahi, v_inv), _mm_mullo_epi16(bhi, v_w)),
+            v_round,
+        ));
+        _mm_storeu_si128(out_ptr.add(i) as *mut __m128i, _mm_packus_epi16(lo, hi));
+        i += 4;
+    }
+    while i < n {
+        *out_ptr.add(i) = lerp_rgb_u32(*a_ptr.add(i), *b_ptr.add(i), w);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn lerp_rgb_row_avx2(a: &[u32], b: &[u32], out: &mut [u32], w: u32) {
+    use std::arch::x86_64::*;
+    let n = out.len();
+    debug_assert!(a.len() >= n && b.len() >= n && w <= 256);
+    let inv = 256u32 - w;
+    let v_inv = _mm256_set1_epi16(inv as i16);
+    let v_w = _mm256_set1_epi16(w as i16);
+    let v_round = _mm256_set1_epi16(128);
+    let a_ptr = a.as_ptr();
+    let b_ptr = b.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+    let lerp4 = |a4: __m128i, b4: __m128i| -> __m128i {
+        let av = _mm256_cvtepu8_epi16(a4);
+        let bv = _mm256_cvtepu8_epi16(b4);
+        let sum = _mm256_add_epi16(
+            _mm256_add_epi16(_mm256_mullo_epi16(av, v_inv), _mm256_mullo_epi16(bv, v_w)),
+            v_round,
+        );
+        let shifted = _mm256_srli_epi16::<8>(sum);
+        let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(shifted, shifted));
+        _mm256_castsi256_si128(packed)
+    };
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let a8 = _mm256_loadu_si256(a_ptr.add(i) as *const __m256i);
+        let b8 = _mm256_loadu_si256(b_ptr.add(i) as *const __m256i);
+        let lo = lerp4(_mm256_castsi256_si128(a8), _mm256_castsi256_si128(b8));
+        let hi = lerp4(
+            _mm256_extracti128_si256::<1>(a8),
+            _mm256_extracti128_si256::<1>(b8),
+        );
+        let out8 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), hi);
+        _mm256_storeu_si256(out_ptr.add(i) as *mut __m256i, out8);
+        i += 8;
+    }
+    if i + 4 <= n {
+        let a4 = _mm_loadu_si128(a_ptr.add(i) as *const __m128i);
+        let b4 = _mm_loadu_si128(b_ptr.add(i) as *const __m128i);
+        _mm_storeu_si128(out_ptr.add(i) as *mut __m128i, lerp4(a4, b4));
+        i += 4;
+    }
+    while i < n {
+        *out_ptr.add(i) = lerp_rgb_u32(*a_ptr.add(i), *b_ptr.add(i), w);
+        i += 1;
+    }
+}
+
+pub(crate) unsafe fn build_nearest_pal_5bit_scalar(
+    pal: &PackedPalette,
+    out: &mut [u8; NEAREST_PAL_5BIT_SIZE],
+) {
     let mut out_idx = 0usize;
     for rb in 0..32i32 {
         let r = (rb << 3) + 4;
@@ -824,27 +1173,71 @@ fn build_nearest_pal_5bit(pal_u32: &[u32; 256]) -> Box<[u8; NEAREST_PAL_5BIT_SIZ
             let g = (gb << 3) + 4;
             for bb in 0..32i32 {
                 let b = (bb << 3) + 4;
-                let mut best = 0usize;
-                let mut best_dist = u32::MAX;
-                for (idx, &(pr, pg, pb)) in pal_rgb.iter().enumerate() {
-                    let dr = r - pr;
-                    let dg = g - pg;
-                    let db = b - pb;
-                    let dist = (dr * dr + dg * dg + db * db) as u32;
-                    if dist < best_dist {
-                        best_dist = dist;
-                        best = idx;
-                        if dist == 0 {
-                            break;
-                        }
-                    }
-                }
-                lut[out_idx] = best as u8;
+                out[out_idx] = nearest_pal_index_scalar(pal, r, g, b);
                 out_idx += 1;
             }
         }
     }
-    lut
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+pub(crate) unsafe fn build_nearest_pal_5bit_sse2(
+    pal: &PackedPalette,
+    out: &mut [u8; NEAREST_PAL_5BIT_SIZE],
+) {
+    let mut out_idx = 0usize;
+    for rb in 0..32i32 {
+        let r = (rb << 3) + 4;
+        for gb in 0..32i32 {
+            let g = (gb << 3) + 4;
+            for bb in 0..32i32 {
+                let b = (bb << 3) + 4;
+                out[out_idx] = nearest_pal_index_sse2(pal, r, g, b);
+                out_idx += 1;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+pub(crate) unsafe fn build_nearest_pal_5bit_sse41(
+    pal: &PackedPalette,
+    out: &mut [u8; NEAREST_PAL_5BIT_SIZE],
+) {
+    let mut out_idx = 0usize;
+    for rb in 0..32i32 {
+        let r = (rb << 3) + 4;
+        for gb in 0..32i32 {
+            let g = (gb << 3) + 4;
+            for bb in 0..32i32 {
+                let b = (bb << 3) + 4;
+                out[out_idx] = nearest_pal_index_sse41(pal, r, g, b);
+                out_idx += 1;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn build_nearest_pal_5bit_avx2(
+    pal: &PackedPalette,
+    out: &mut [u8; NEAREST_PAL_5BIT_SIZE],
+) {
+    let mut out_idx = 0usize;
+    for rb in 0..32i32 {
+        let r = (rb << 3) + 4;
+        for gb in 0..32i32 {
+            let g = (gb << 3) + 4;
+            for bb in 0..32i32 {
+                let b = (bb << 3) + 4;
+                out[out_idx] = nearest_pal_index_avx2(pal, r, g, b);
+                out_idx += 1;
+            }
+        }
+    }
 }
 
 /// True-color lighting and palette-recovery tables for one gamma-baked
@@ -1434,6 +1827,259 @@ pub(crate) fn virtual_to_native_boundary(
         .clamp(0, dst_len as i64) as usize
 }
 
+pub(crate) type FillPixelsFn = unsafe fn(&mut [u32], u32);
+pub(crate) type CopyPixelsFn = unsafe fn(&mut [u32], &[u32]);
+pub(crate) type FillFlat64RowFn = unsafe fn(&mut [u32], &[u32; 64], &[u8]);
+
+pub(crate) unsafe fn fill_pixels_scalar(dst: &mut [u32], color: u32) {
+    for slot in dst.iter_mut() {
+        *slot = color;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+pub(crate) unsafe fn fill_pixels_sse2(dst: &mut [u32], color: u32) {
+    use std::arch::x86_64::*;
+    let n = dst.len();
+    let ptr = dst.as_mut_ptr();
+    let v = _mm_set1_epi32(color as i32);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        _mm_storeu_si128(ptr.add(i) as *mut __m128i, v);
+        _mm_storeu_si128(ptr.add(i + 4) as *mut __m128i, v);
+        _mm_storeu_si128(ptr.add(i + 8) as *mut __m128i, v);
+        _mm_storeu_si128(ptr.add(i + 12) as *mut __m128i, v);
+        i += 16;
+    }
+    while i + 4 <= n {
+        _mm_storeu_si128(ptr.add(i) as *mut __m128i, v);
+        i += 4;
+    }
+    while i < n {
+        *ptr.add(i) = color;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+pub(crate) unsafe fn fill_pixels_avx(dst: &mut [u32], color: u32) {
+    use std::arch::x86_64::*;
+    let n = dst.len();
+    let ptr = dst.as_mut_ptr();
+    let v = _mm256_set1_epi32(color as i32);
+    let mut i = 0usize;
+    while i + 32 <= n {
+        _mm256_storeu_si256(ptr.add(i) as *mut __m256i, v);
+        _mm256_storeu_si256(ptr.add(i + 8) as *mut __m256i, v);
+        _mm256_storeu_si256(ptr.add(i + 16) as *mut __m256i, v);
+        _mm256_storeu_si256(ptr.add(i + 24) as *mut __m256i, v);
+        i += 32;
+    }
+    while i + 8 <= n {
+        _mm256_storeu_si256(ptr.add(i) as *mut __m256i, v);
+        i += 8;
+    }
+    while i < n {
+        *ptr.add(i) = color;
+        i += 1;
+    }
+}
+
+pub(crate) unsafe fn copy_pixels_scalar(dst: &mut [u32], src: &[u32]) {
+    let n = dst.len().min(src.len());
+    debug_assert_eq!(dst.len(), src.len());
+    for i in 0..n {
+        *dst.get_unchecked_mut(i) = *src.get_unchecked(i);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+pub(crate) unsafe fn copy_pixels_sse2(dst: &mut [u32], src: &[u32]) {
+    use std::arch::x86_64::*;
+    let n = dst.len().min(src.len());
+    debug_assert_eq!(dst.len(), src.len());
+    let d = dst.as_mut_ptr();
+    let s = src.as_ptr();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        _mm_storeu_si128(d.add(i) as *mut __m128i, _mm_loadu_si128(s.add(i) as *const __m128i));
+        _mm_storeu_si128(
+            d.add(i + 4) as *mut __m128i,
+            _mm_loadu_si128(s.add(i + 4) as *const __m128i),
+        );
+        _mm_storeu_si128(
+            d.add(i + 8) as *mut __m128i,
+            _mm_loadu_si128(s.add(i + 8) as *const __m128i),
+        );
+        _mm_storeu_si128(
+            d.add(i + 12) as *mut __m128i,
+            _mm_loadu_si128(s.add(i + 12) as *const __m128i),
+        );
+        i += 16;
+    }
+    while i + 4 <= n {
+        _mm_storeu_si128(d.add(i) as *mut __m128i, _mm_loadu_si128(s.add(i) as *const __m128i));
+        i += 4;
+    }
+    while i < n {
+        *d.add(i) = *s.add(i);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+pub(crate) unsafe fn copy_pixels_avx(dst: &mut [u32], src: &[u32]) {
+    use std::arch::x86_64::*;
+    let n = dst.len().min(src.len());
+    debug_assert_eq!(dst.len(), src.len());
+    let d = dst.as_mut_ptr();
+    let s = src.as_ptr();
+    let mut i = 0usize;
+    while i + 32 <= n {
+        _mm256_storeu_si256(
+            d.add(i) as *mut __m256i,
+            _mm256_loadu_si256(s.add(i) as *const __m256i),
+        );
+        _mm256_storeu_si256(
+            d.add(i + 8) as *mut __m256i,
+            _mm256_loadu_si256(s.add(i + 8) as *const __m256i),
+        );
+        _mm256_storeu_si256(
+            d.add(i + 16) as *mut __m256i,
+            _mm256_loadu_si256(s.add(i + 16) as *const __m256i),
+        );
+        _mm256_storeu_si256(
+            d.add(i + 24) as *mut __m256i,
+            _mm256_loadu_si256(s.add(i + 24) as *const __m256i),
+        );
+        i += 32;
+    }
+    while i + 8 <= n {
+        _mm256_storeu_si256(
+            d.add(i) as *mut __m256i,
+            _mm256_loadu_si256(s.add(i) as *const __m256i),
+        );
+        i += 8;
+    }
+    while i < n {
+        *d.add(i) = *s.add(i);
+        i += 1;
+    }
+}
+
+pub(crate) unsafe fn fill_flat_64_row_scalar(dst: &mut [u32], src_row: &[u32; 64], xs: &[u8]) {
+    let n = dst.len().min(xs.len());
+    debug_assert_eq!(dst.len(), xs.len());
+    for i in 0..n {
+        let idx = (*xs.get_unchecked(i) & 63) as usize;
+        *dst.get_unchecked_mut(i) = *src_row.get_unchecked(idx);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+pub(crate) unsafe fn fill_flat_64_row_sse41(dst: &mut [u32], src_row: &[u32; 64], xs: &[u8]) {
+    use std::arch::x86_64::*;
+    let n = dst.len().min(xs.len());
+    debug_assert_eq!(dst.len(), xs.len());
+    let ptr = dst.as_mut_ptr();
+    let mask = _mm_set1_epi32(63);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let raw = std::ptr::read_unaligned(xs.as_ptr().add(i) as *const i32);
+        let idx = _mm_and_si128(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(raw)), mask);
+        let mut lanes = [0i32; 4];
+        _mm_storeu_si128(lanes.as_mut_ptr() as *mut __m128i, idx);
+        let vals = _mm_setr_epi32(
+            *src_row.get_unchecked(lanes[0] as usize) as i32,
+            *src_row.get_unchecked(lanes[1] as usize) as i32,
+            *src_row.get_unchecked(lanes[2] as usize) as i32,
+            *src_row.get_unchecked(lanes[3] as usize) as i32,
+        );
+        _mm_storeu_si128(ptr.add(i) as *mut __m128i, vals);
+        i += 4;
+    }
+    while i < n {
+        let idx = (*xs.get_unchecked(i) & 63) as usize;
+        *ptr.add(i) = *src_row.get_unchecked(idx);
+        i += 1;
+    }
+}
+
+/// Parity-tested benchmark alternative to `fill_flat_64_row_avx2_loads`; the
+/// dispatch table selects scalar loads because `vpgatherdd` measured slower on
+/// the Zen 3 target (see `bench_s13_s14_kernels`).
+#[allow(dead_code)]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn fill_flat_64_row_avx2_gather(
+    dst: &mut [u32],
+    src_row: &[u32; 64],
+    xs: &[u8],
+) {
+    use std::arch::x86_64::*;
+    let n = dst.len().min(xs.len());
+    debug_assert_eq!(dst.len(), xs.len());
+    let ptr = dst.as_mut_ptr();
+    let base = src_row.as_ptr() as *const i32;
+    let mask = _mm256_set1_epi32(63);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let raw = std::ptr::read_unaligned(xs.as_ptr().add(i) as *const i64);
+        let idx = _mm256_and_si256(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(raw)), mask);
+        let vals = _mm256_i32gather_epi32::<4>(base, idx);
+        _mm256_storeu_si256(ptr.add(i) as *mut __m256i, vals);
+        i += 8;
+    }
+    while i < n {
+        let idx = (*xs.get_unchecked(i) & 63) as usize;
+        *ptr.add(i) = *src_row.get_unchecked(idx);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn fill_flat_64_row_avx2_loads(
+    dst: &mut [u32],
+    src_row: &[u32; 64],
+    xs: &[u8],
+) {
+    use std::arch::x86_64::*;
+    let n = dst.len().min(xs.len());
+    debug_assert_eq!(dst.len(), xs.len());
+    let ptr = dst.as_mut_ptr();
+    let mask = _mm256_set1_epi32(63);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let raw = std::ptr::read_unaligned(xs.as_ptr().add(i) as *const i64);
+        let idx = _mm256_and_si256(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(raw)), mask);
+        let mut lanes = [0i32; 8];
+        _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, idx);
+        let vals = _mm256_setr_epi32(
+            *src_row.get_unchecked(lanes[0] as usize) as i32,
+            *src_row.get_unchecked(lanes[1] as usize) as i32,
+            *src_row.get_unchecked(lanes[2] as usize) as i32,
+            *src_row.get_unchecked(lanes[3] as usize) as i32,
+            *src_row.get_unchecked(lanes[4] as usize) as i32,
+            *src_row.get_unchecked(lanes[5] as usize) as i32,
+            *src_row.get_unchecked(lanes[6] as usize) as i32,
+            *src_row.get_unchecked(lanes[7] as usize) as i32,
+        );
+        _mm256_storeu_si256(ptr.add(i) as *mut __m256i, vals);
+        i += 8;
+    }
+    while i < n {
+        let idx = (*xs.get_unchecked(i) & 63) as usize;
+        *ptr.add(i) = *src_row.get_unchecked(idx);
+        i += 1;
+    }
+}
+
 /// Profiling-only counters for 2D framebuffer operations in one frame.
 /// Incremented only while a profiling session enables them on the framebuffer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1646,7 +2292,8 @@ impl Framebuffer {
         if self.profile_2d_enabled {
             self.profile_2d.clears += 1;
         }
-        self.pixels.fill(pal_u32[color as usize]);
+        // SAFETY: pure pixel fill over the framebuffer slice.
+        unsafe { (simd::dispatch().fill_pixels)(&mut self.pixels, pal_u32[color as usize]) };
     }
 
     /// Clear the whole target framebuffer to an already-resolved `0x00RRGGBB`
@@ -1656,7 +2303,8 @@ impl Framebuffer {
         if self.profile_2d_enabled {
             self.profile_2d.clears += 1;
         }
-        self.pixels.fill(color);
+        // SAFETY: pure pixel fill over the framebuffer slice.
+        unsafe { (simd::dispatch().fill_pixels)(&mut self.pixels, color) };
     }
 
     /// Fill a native rectangle with an already-resolved color, clipping to
@@ -1672,9 +2320,11 @@ impl Framebuffer {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
+        let fill_pixels = simd::dispatch().fill_pixels;
         for y in y0..y1 {
             let row = y * self.width;
-            self.pixels[row + x0..row + x1].fill(color);
+            // SAFETY: pure pixel fill over the clipped row span.
+            unsafe { fill_pixels(&mut self.pixels[row + x0..row + x1], color) };
         }
     }
 
@@ -1696,10 +2346,12 @@ impl Framebuffer {
         let skip_x1 = skip.right().clamp(x0, x1);
         let skip_y0 = skip.y.clamp(y0, y1);
         let skip_y1 = skip.bottom().clamp(y0, y1);
+        let fill_pixels = simd::dispatch().fill_pixels;
         if skip_x0 >= skip_x1 || skip_y0 >= skip_y1 {
             for y in y0..y1 {
                 let row = y * self.width;
-                self.pixels[row + x0..row + x1].fill(color);
+                // SAFETY: pure pixel fill over the clipped row span.
+                unsafe { fill_pixels(&mut self.pixels[row + x0..row + x1], color) };
             }
             return;
         }
@@ -1709,13 +2361,16 @@ impl Framebuffer {
         for y in y0..y1 {
             let row = y * self.width;
             if y < skip_y0 || y >= skip_y1 {
-                self.pixels[row + x0..row + x1].fill(color);
+                // SAFETY: pure pixel fill over the clipped row span.
+                unsafe { fill_pixels(&mut self.pixels[row + x0..row + x1], color) };
             } else {
                 if x0 < skip_x0 {
-                    self.pixels[row + x0..row + skip_x0].fill(color);
+                    // SAFETY: pure pixel fill over the clipped row span.
+                    unsafe { fill_pixels(&mut self.pixels[row + x0..row + skip_x0], color) };
                 }
                 if skip_x1 < x1 {
-                    self.pixels[row + skip_x1..row + x1].fill(color);
+                    // SAFETY: pure pixel fill over the clipped row span.
+                    unsafe { fill_pixels(&mut self.pixels[row + skip_x1..row + x1], color) };
                 }
             }
         }
@@ -1765,14 +2420,16 @@ impl Framebuffer {
         let xs = &self.maps.flat_content_x;
         let ys = &self.maps.flat_content_y;
         let pixels = &mut self.pixels;
+        let fill_row = simd::dispatch().fill_flat_64_row;
         for dy in y0..y1 {
             let vy = ys[dy] as usize;
-            let src_row = &resolved[(vy << 6)..(vy << 6) + 64];
+            let src_row: &[u32; 64] = resolved[(vy << 6)..(vy << 6) + 64]
+                .try_into()
+                .expect("flat row is 64 pixels");
             let row = dy * fb_w;
             let dst = &mut pixels[row + x0..row + x1];
-            for (dst_px, &vx) in dst.iter_mut().zip(&xs[x0..x1]) {
-                *dst_px = src_row[vx as usize];
-            }
+            // SAFETY: dest and x-map cover the same clipped visible span.
+            unsafe { fill_row(dst, src_row, &xs[x0..x1]) };
         }
     }
 
@@ -1816,14 +2473,16 @@ impl Framebuffer {
         let xs = &self.maps.flat_grid_x;
         let ys = &self.maps.flat_grid_y;
         let pixels = &mut self.pixels;
+        let fill_row = simd::dispatch().fill_flat_64_row;
         for dy in y0..y1 {
             let vy = ys[dy] as usize;
-            let src_row = &resolved[(vy << 6)..(vy << 6) + 64];
+            let src_row: &[u32; 64] = resolved[(vy << 6)..(vy << 6) + 64]
+                .try_into()
+                .expect("flat row is 64 pixels");
             let row = dy * fb_w;
             let dst = &mut pixels[row + x0..row + x1];
-            for (dst_px, &vx) in dst.iter_mut().zip(&xs[x0..x1]) {
-                *dst_px = src_row[vx as usize];
-            }
+            // SAFETY: dest and x-map cover the same clipped visible span.
+            unsafe { fill_row(dst, src_row, &xs[x0..x1]) };
         }
     }
 
@@ -1870,27 +2529,27 @@ impl Framebuffer {
         let xs = &self.maps.flat_grid_x;
         let ys = &self.maps.flat_grid_y;
         let pixels = &mut self.pixels;
+        let fill_row = simd::dispatch().fill_flat_64_row;
         for dy in y0..y1 {
             let vy = ys[dy] as usize;
-            let src_row = &resolved[(vy << 6)..(vy << 6) + 64];
+            let src_row: &[u32; 64] = resolved[(vy << 6)..(vy << 6) + 64]
+                .try_into()
+                .expect("flat row is 64 pixels");
             let row = dy * fb_w;
             if !has_skip || dy < skip_y0 || dy >= skip_y1 {
                 let dst = &mut pixels[row + x0..row + x1];
-                for (dst_px, &vx) in dst.iter_mut().zip(&xs[x0..x1]) {
-                    *dst_px = src_row[vx as usize];
-                }
+                // SAFETY: dest and x-map cover the same clipped visible span.
+                unsafe { fill_row(dst, src_row, &xs[x0..x1]) };
             } else {
                 if x0 < skip_x0 {
                     let dst = &mut pixels[row + x0..row + skip_x0];
-                    for (dst_px, &vx) in dst.iter_mut().zip(&xs[x0..skip_x0]) {
-                        *dst_px = src_row[vx as usize];
-                    }
+                    // SAFETY: dest and x-map cover the same clipped span.
+                    unsafe { fill_row(dst, src_row, &xs[x0..skip_x0]) };
                 }
                 if skip_x1 < x1 {
                     let dst = &mut pixels[row + skip_x1..row + x1];
-                    for (dst_px, &vx) in dst.iter_mut().zip(&xs[skip_x1..x1]) {
-                        *dst_px = src_row[vx as usize];
-                    }
+                    // SAFETY: dest and x-map cover the same clipped span.
+                    unsafe { fill_row(dst, src_row, &xs[skip_x1..x1]) };
                 }
             }
         }
@@ -3105,6 +3764,119 @@ mod tests {
     }
 
     #[test]
+    fn lerp_rgb_row_tier_parity_matches_scalar() {
+        use crate::render::simd::{self, SimdDispatch};
+        let mut seed = 0x0123_4567_89ab_cdefu64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 32) as u32) & 0x00FF_FFFF
+        };
+        for level in simd::supported_levels() {
+            let d = SimdDispatch::for_level(level);
+            for &len in &[0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 256] {
+                for &off in &[0usize, 1, 2, 3] {
+                    let total = len + off;
+                    let mut a = vec![0u32; total];
+                    let mut b = vec![0u32; total];
+                    for i in 0..total {
+                        a[i] = next();
+                        b[i] = next();
+                    }
+                    if off < total {
+                        a[off] = 0;
+                        b[off] = 0x00FF_FFFF;
+                    }
+                    if off + 1 < total {
+                        a[off + 1] = 0x00FF_FFFF;
+                        b[off + 1] = 0;
+                    }
+                    for &w in &[0u32, 1, 17, 127, 128, 129, 255, 256] {
+                        let mut want = vec![0xA5A5_A5A5u32; len];
+                        let mut got = vec![0x5A5A_5A5Au32; len];
+                        // SAFETY: equal-length slices within allocated ranges.
+                        unsafe {
+                            lerp_rgb_row_scalar(
+                                &a[off..off + len],
+                                &b[off..off + len],
+                                &mut want,
+                                w,
+                            );
+                            (d.lerp_rgb_row)(
+                                &a[off..off + len],
+                                &b[off..off + len],
+                                &mut got,
+                                w,
+                            );
+                        }
+                        assert_eq!(got, want, "level={} len={len} off={off} w={w}", level.name());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nearest_palette_tier_parity_matches_scalar() {
+        use crate::render::simd::{self, SimdDispatch};
+        let mut pal_u32 = [0u32; 256];
+        for (i, slot) in pal_u32.iter_mut().enumerate() {
+            let r = (i * 73 + 11) & 0xFF;
+            let g = (i * 151 + 17) & 0xFF;
+            let b = (i * 199 + 5) & 0xFF;
+            *slot = ((r as u32) << 16) | ((g as u32) << 8) | b as u32;
+        }
+        // Duplicate values force lowest-index tie breaking.
+        pal_u32[255] = pal_u32[0];
+        pal_u32[128] = pal_u32[64];
+        let packed = PackedPalette::from_pal_u32(&pal_u32);
+
+        let mut scalar_lut = Box::new([0u8; NEAREST_PAL_5BIT_SIZE]);
+        // SAFETY: packed palette and LUT sizes match.
+        unsafe { build_nearest_pal_5bit_scalar(&packed, &mut scalar_lut) };
+
+        let mut queries = Vec::new();
+        for &r in &[0i32, 1, 4, 63, 127, 128, 252, 254, 255] {
+            for &g in &[0i32, 4, 127, 128, 255] {
+                for &b in &[0i32, 4, 127, 128, 255] {
+                    queries.push((r, g, b));
+                }
+            }
+        }
+        for i in 0..64usize {
+            queries.push((
+                ((pal_u32[i] >> 16) & 0xFF) as i32,
+                ((pal_u32[i] >> 8) & 0xFF) as i32,
+                (pal_u32[i] & 0xFF) as i32,
+            ));
+        }
+        let mut scalar_answers = Vec::with_capacity(queries.len());
+        for &(r, g, b) in &queries {
+            // SAFETY: query channels are in 0..=255.
+            scalar_answers.push(unsafe { nearest_pal_index_scalar(&packed, r, g, b) });
+        }
+
+        for level in simd::supported_levels() {
+            let d = SimdDispatch::for_level(level);
+            let mut lut = Box::new([0u8; NEAREST_PAL_5BIT_SIZE]);
+            // SAFETY: packed palette and LUT sizes match.
+            unsafe { (d.build_nearest_pal_5bit)(&packed, &mut lut) };
+            assert_eq!(&lut[..], &scalar_lut[..], "LUT level={}", level.name());
+            for (qi, &(r, g, b)) in queries.iter().enumerate() {
+                // SAFETY: query channels are in 0..=255.
+                let got = unsafe { (d.nearest_pal_index)(&packed, r, g, b) };
+                assert_eq!(
+                    got,
+                    scalar_answers[qi],
+                    "query=({r},{g},{b}) level={}",
+                    level.name()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn fuzz_shade_covers_smooth_colors_and_nearest_fallback() {
         let playpal = test_playpal(|i| [i as u8, 255 - i as u8, (i * 3 % 256) as u8]);
         let pal = Palette::from_playpal(&playpal);
@@ -3841,5 +4613,333 @@ mod tests {
         let before = fb.pixels.clone();
         fb.fill_rect_u32_skip(rect, rect, 0x0077_8899);
         assert_eq!(fb.pixels, before);
+    }
+
+    #[test]
+    fn fill_copy_and_flat_row_kernels_match_scalar_across_tiers() {
+        use crate::render::simd::{self, SimdDispatch};
+        let mut seed = 0xCAFE_BABE_1234_5678u64;
+        let mut next_u32 = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 32) as u32
+        };
+        let lengths = [
+            0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 129,
+        ];
+        for level in simd::supported_levels() {
+            let d = SimdDispatch::for_level(level);
+            for &len in &lengths {
+                for &off in &[0usize, 1, 3, 8] {
+                    let total = len + off;
+                    // fill_pixels with prefix/suffix guards.
+                    let mut want = vec![0xA5A5_5A5Au32; total];
+                    let mut got = vec![0xA5A5_5A5Au32; total];
+                    let color = next_u32() & 0x00FF_FFFF;
+                    // SAFETY: slices stay within allocated vectors.
+                    unsafe {
+                        fill_pixels_scalar(&mut want[off..off + len], color);
+                        (d.fill_pixels)(&mut got[off..off + len], color);
+                    }
+                    assert_eq!(
+                        got, want,
+                        "fill level={} len={len} off={off}",
+                        level.name()
+                    );
+                    // copy_pixels with prefix/suffix guards.
+                    let src: Vec<u32> = (0..len).map(|_| next_u32()).collect();
+                    let mut want = vec![0x1111_1111u32; total];
+                    let mut got = vec![0x1111_1111u32; total];
+                    // SAFETY: equal-length slices within allocated vectors.
+                    unsafe {
+                        copy_pixels_scalar(&mut want[off..off + len], &src);
+                        (d.copy_pixels)(&mut got[off..off + len], &src);
+                    }
+                    assert_eq!(
+                        got, want,
+                        "copy level={} len={len} off={off}",
+                        level.name()
+                    );
+                    // fill_flat_64_row with 64-entry source row and
+                    // arbitrary 6-bit x map.
+                    let mut src_row = [0u32; 64];
+                    for (i, slot) in src_row.iter_mut().enumerate() {
+                        *slot = next_u32() ^ (i as u32).wrapping_mul(0x0001_0001);
+                    }
+                    let mut xs = vec![0u8; len + off];
+                    for (i, slot) in xs.iter_mut().enumerate() {
+                        *slot = match i % 17 {
+                            0 => 0,
+                            1 => 63,
+                            2 => (i * 3) as u8 & 63,
+                            _ => (next_u32() & 63) as u8,
+                        };
+                    }
+                    let mut want = vec![0x3333_3333u32; total];
+                    let mut got = vec![0x3333_3333u32; total];
+                    // SAFETY: dst and x-map cover equal slices; indices are
+                    // masked into the 64-entry source row.
+                    unsafe {
+                        fill_flat_64_row_scalar(
+                            &mut want[off..off + len],
+                            &src_row,
+                            &xs[off..off + len],
+                        );
+                        (d.fill_flat_64_row)(
+                            &mut got[off..off + len],
+                            &src_row,
+                            &xs[off..off + len],
+                        );
+                    }
+                    assert_eq!(
+                        got, want,
+                        "flat row level={} len={len} off={off}",
+                        level.name()
+                    );
+                    #[cfg(target_arch = "x86_64")]
+                    if simd::caps().supports(simd::SimdLevel::Avx2) {
+                        let mut gather = vec![0x3333_3333u32; total];
+                        // SAFETY: dst and x-map cover equal slices; gather
+                        // indices stay within the 64-entry source row.
+                        unsafe {
+                            fill_flat_64_row_avx2_gather(
+                                &mut gather[off..off + len],
+                                &src_row,
+                                &xs[off..off + len],
+                            );
+                        }
+                        assert_eq!(
+                            gather, want,
+                            "flat row gather level={} len={len} off={off}",
+                            level.name()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_s13_s14_kernels() {
+        use crate::render::simd::{self, SimdDispatch};
+        let levels = simd::supported_levels();
+
+        let mut a = [0u32; 256];
+        let mut b = [0u32; 256];
+        let mut out = [0u32; 256];
+        for i in 0..256usize {
+            a[i] = ((i * 73 + 3) as u32 & 0xFF) << 16
+                | ((i * 151 + 7) as u32 & 0xFF) << 8
+                | (i * 199 + 11) as u32 & 0xFF;
+            b[i] = ((255 - i) as u32) << 16
+                | ((i * 37 + 19) as u32 & 0xFF) << 8
+                | (i * 101 + 23) as u32 & 0xFF;
+        }
+        let mut line = String::from("lerp_rgb_row ns/px:");
+        for &level in &levels {
+            let d = SimdDispatch::for_level(level);
+            let iters = 20_000usize;
+            let mut best = f64::INFINITY;
+            for _ in 0..5 {
+                let start = std::time::Instant::now();
+                for _ in 0..iters {
+                    // SAFETY: fixed-size row buffers.
+                    unsafe { (d.lerp_rgb_row)(&a, &b, &mut out, 137) };
+                    std::hint::black_box(out[0]);
+                }
+                let ns = start.elapsed().as_nanos() as f64 / (iters * 256) as f64;
+                if ns < best {
+                    best = ns;
+                }
+            }
+            line.push_str(&format!(" {}={best:.4}", level.name()));
+        }
+        println!("{line}");
+
+        let mut pal_u32 = [0u32; 256];
+        for (i, slot) in pal_u32.iter_mut().enumerate() {
+            *slot = (((i * 73 + 11) & 0xFF) as u32) << 16
+                | (((i * 151 + 17) & 0xFF) as u32) << 8
+                | ((i * 199 + 5) & 0xFF) as u32;
+        }
+        let packed = PackedPalette::from_pal_u32(&pal_u32);
+        let mut line = String::from("nearest_pal_5bit ms:");
+        for &level in &levels {
+            let d = SimdDispatch::for_level(level);
+            let mut lut = Box::new([0u8; NEAREST_PAL_5BIT_SIZE]);
+            let mut best = f64::INFINITY;
+            for _ in 0..3 {
+                let start = std::time::Instant::now();
+                // SAFETY: packed palette and LUT sizes match.
+                unsafe { (d.build_nearest_pal_5bit)(&packed, &mut lut) };
+                std::hint::black_box(lut[0]);
+                let ms = start.elapsed().as_secs_f64() * 1e3;
+                if ms < best {
+                    best = ms;
+                }
+            }
+            line.push_str(&format!(" {}={best:.3}", level.name()));
+        }
+        println!("{line}");
+
+        let mut playpal = vec![0u8; 256 * 3];
+        for i in 0..256usize {
+            playpal[i * 3] = ((i * 37 + 11) & 0xFF) as u8;
+            playpal[i * 3 + 1] = ((i * 73 + 29) & 0xFF) as u8;
+            playpal[i * 3 + 2] = ((i * 151 + 7) & 0xFF) as u8;
+        }
+        let mut tranmap = vec![0u8; 65536];
+        let mut line = String::from("synthesize_tranmap ms:");
+        {
+            let start = std::time::Instant::now();
+            // SAFETY: synthetic palette and 65536-byte output buffer.
+            unsafe {
+                crate::render::textures::synthesize_boom_tranmap_scalar(
+                    &playpal,
+                    &mut tranmap,
+                )
+            };
+            std::hint::black_box(tranmap[0]);
+            line.push_str(&format!(
+                " scalar={:.3}",
+                start.elapsed().as_secs_f64() * 1e3
+            ));
+        }
+        #[cfg(target_arch = "x86_64")]
+        if simd::caps().supports(simd::SimdLevel::Sse41) {
+            let start = std::time::Instant::now();
+            // SAFETY: synthetic palette and 65536-byte output buffer.
+            unsafe {
+                crate::render::textures::synthesize_boom_tranmap_sse41(
+                    &playpal,
+                    &mut tranmap,
+                )
+            };
+            std::hint::black_box(tranmap[0]);
+            line.push_str(&format!(
+                " sse41={:.3}",
+                start.elapsed().as_secs_f64() * 1e3
+            ));
+        }
+        #[cfg(target_arch = "x86_64")]
+        if simd::caps().supports(simd::SimdLevel::Avx2) {
+            let start = std::time::Instant::now();
+            // SAFETY: synthetic palette and 65536-byte output buffer.
+            unsafe {
+                crate::render::textures::synthesize_boom_tranmap_avx2(
+                    &playpal,
+                    &mut tranmap,
+                )
+            };
+            std::hint::black_box(tranmap[0]);
+            line.push_str(&format!(
+                " avx2={:.3}",
+                start.elapsed().as_secs_f64() * 1e3
+            ));
+        }
+        println!("{line}");
+
+        let mut line = String::from("fill_flat_64_row ns/px (3840-row):");
+        let mut src_row = [0u32; 64];
+        for (i, slot) in src_row.iter_mut().enumerate() {
+            *slot = 0x0020_3040 + i as u32 * 0x0001_0101;
+        }
+        let row_len = 3840usize;
+        let xs: Vec<u8> = (0..row_len).map(|i| ((i * 37 + 11) & 63) as u8).collect();
+        let mut dst = vec![0u32; row_len];
+        for &level in &levels {
+            let d = SimdDispatch::for_level(level);
+            if level < simd::SimdLevel::Sse41 {
+                continue;
+            }
+            let iters = 4000usize;
+            let mut best = f64::INFINITY;
+            for _ in 0..5 {
+                let start = std::time::Instant::now();
+                for _ in 0..iters {
+                    // SAFETY: dest and x-map have equal length; indices < 64.
+                    unsafe { (d.fill_flat_64_row)(&mut dst, &src_row, &xs) };
+                    std::hint::black_box(dst[0]);
+                }
+                let ns = start.elapsed().as_nanos() as f64 / (iters * row_len) as f64;
+                if ns < best {
+                    best = ns;
+                }
+            }
+            line.push_str(&format!(" {}={best:.4}", level.name()));
+        }
+        #[cfg(target_arch = "x86_64")]
+        if simd::caps().supports(simd::SimdLevel::Avx2) {
+            for (name, f) in [
+                (
+                    "avx2_loads",
+                    fill_flat_64_row_avx2_loads as unsafe fn(&mut [u32], &[u32; 64], &[u8]),
+                ),
+                (
+                    "avx2_gather",
+                    fill_flat_64_row_avx2_gather as unsafe fn(&mut [u32], &[u32; 64], &[u8]),
+                ),
+            ] {
+                let iters = 4000usize;
+                let mut best = f64::INFINITY;
+                for _ in 0..5 {
+                    let start = std::time::Instant::now();
+                    for _ in 0..iters {
+                        // SAFETY: dest and x-map have equal length; indices < 64.
+                        unsafe { f(&mut dst, &src_row, &xs) };
+                        std::hint::black_box(dst[0]);
+                    }
+                    let ns = start.elapsed().as_nanos() as f64 / (iters * row_len) as f64;
+                    if ns < best {
+                        best = ns;
+                    }
+                }
+                line.push_str(&format!(" {name}={best:.4}"));
+            }
+        }
+        println!("{line}");
+
+        let frame_px = 1920usize * 1080;
+        let mut frame = vec![0u32; frame_px];
+        let mut src_frame = vec![0x0012_3456u32; frame_px];
+        let mut line = String::from("fill/copy us per 1080p pass:");
+        for &level in &levels {
+            let d = SimdDispatch::for_level(level);
+            if !matches!(
+                level,
+                simd::SimdLevel::Scalar
+                    | simd::SimdLevel::Sse2
+                    | simd::SimdLevel::Avx
+                    | simd::SimdLevel::Avx2
+            ) {
+                continue;
+            }
+            let iters = 20usize;
+            let mut best_fill = f64::INFINITY;
+            let mut best_copy = f64::INFINITY;
+            for _ in 0..3 {
+                let start = std::time::Instant::now();
+                for _ in 0..iters {
+                    // SAFETY: full framebuffer slice.
+                    unsafe { (d.fill_pixels)(&mut frame, 0x0011_2233) };
+                }
+                std::hint::black_box(frame[0]);
+                best_fill = best_fill.min(start.elapsed().as_secs_f64() * 1e6 / iters as f64);
+                let start = std::time::Instant::now();
+                for _ in 0..iters {
+                    // SAFETY: equal-length non-overlapping framebuffer slices.
+                    unsafe { (d.copy_pixels)(&mut frame, &src_frame) };
+                }
+                std::hint::black_box(frame[0]);
+                best_copy = best_copy.min(start.elapsed().as_secs_f64() * 1e6 / iters as f64);
+            }
+            line.push_str(&format!(
+                " {}={best_fill:.1}/{best_copy:.1}",
+                level.name()
+            ));
+        }
+        println!("{line}");
     }
 }

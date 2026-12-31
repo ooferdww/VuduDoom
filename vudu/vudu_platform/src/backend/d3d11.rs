@@ -1150,18 +1150,17 @@ impl D3d11Presenter {
                 context_unmap(self.context, self.src_texture, 0);
                 return GpuPresentResult::Fallback;
             }
-            let src_bytes = pixels.as_ptr() as *const u8;
             let dst_bytes = mapped.p_data as *mut u8;
             let row_bytes = row_pitch as usize;
             let dst_pitch = mapped.row_pitch as usize;
             if dst_pitch == row_bytes {
-                ptr::copy_nonoverlapping(src_bytes, dst_bytes, row_bytes * src_height);
+                super::copy_pixels_streaming(&pixels[..required], dst_bytes);
             } else {
                 for y in 0..src_height {
-                    ptr::copy_nonoverlapping(
-                        src_bytes.add(y * row_bytes),
+                    let row_start = y * src_width;
+                    super::copy_pixels_streaming(
+                        &pixels[row_start..row_start + src_width],
                         dst_bytes.add(y * dst_pitch),
-                        row_bytes,
                     );
                 }
             }

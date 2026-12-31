@@ -7,6 +7,8 @@ use doom_sim::compat::CompatFlags;
 use doom_sim::game_tables::GameTables;
 use doom_wad::stack::WadStack;
 
+use crate::render::simd;
+
 /// Half-open vertical run of opaque texels within one texture column.
 #[derive(Clone, Copy, Debug)]
 pub struct OpaqueSpan {
@@ -172,10 +174,48 @@ fn parse_boom_animated(raw: &[u8]) -> Vec<(bool, [u8; 8], [u8; 8], usize)> {
     out
 }
 
+pub(crate) type SynthesizeTranmapFn = unsafe fn(&[u8], &mut [u8]);
+
 /// Boom `R_InitTranMap` default 66% translucency map synthesis
 /// (`R_DATA.C:680-775`), computed from raw `PLAYPAL` palette 0.
 fn synthesize_boom_tranmap(playpal: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; 256 * 256];
+    // SAFETY: pure palette-table synthesis into the 65536-byte output map.
+    unsafe {
+        (simd::dispatch().synthesize_tranmap)(playpal, &mut out);
+    }
+    out
+}
+
+/// Shared 66% blend coefficient setup for the SIMD `TRANMAP` kernels.
+/// Every intermediate is proven to fit signed `i32`:
+/// `w1 + w2 = 4096`, `r,g,b <= 255 * 4096`, `tot <= 399_513_600`, and
+/// each error stays in `[-799_027_200, +399_513_600]`.
+fn prepare_tranmap_i32(playpal: &[u8]) -> ([[i32; 256]; 3], [[i32; 256]; 3], [i32; 256]) {
+    const TSC: i32 = 12;
+    let w1 = (66i32 << TSC) / 100;
+    let mut pal = [[0i32; 256]; 3];
+    let mut pal_w1 = [[0i32; 256]; 3];
+    let mut tot = [0i32; 256];
+    for i in 0..256 {
+        let base = i * 3;
+        let r = playpal.get(base).copied().unwrap_or(0) as i32;
+        let g = playpal.get(base + 1).copied().unwrap_or(0) as i32;
+        let b = playpal.get(base + 2).copied().unwrap_or(0) as i32;
+        pal[0][i] = r;
+        pal[1][i] = g;
+        pal[2][i] = b;
+        pal_w1[0][i] = r * w1;
+        pal_w1[1][i] = g * w1;
+        pal_w1[2][i] = b * w1;
+        tot[i] = (r * r + g * g + b * b) << (TSC - 1);
+    }
+    (pal, pal_w1, tot)
+}
+
+pub(crate) unsafe fn synthesize_boom_tranmap_scalar(playpal: &[u8], out: &mut [u8]) {
     const TSC: i64 = 12;
+    debug_assert_eq!(out.len(), 256 * 256);
     let mut pal = [[0i64; 256]; 3];
     let mut pal_w1 = [[0i64; 256]; 3];
     let mut tot = [0i64; 256];
@@ -194,7 +234,6 @@ fn synthesize_boom_tranmap(playpal: &[u8]) -> Vec<u8> {
         pal_w1[2][i] = b * w1;
         tot[i] = (r * r + g * g + b * b) << (TSC - 1);
     }
-    let mut out = vec![0u8; 256 * 256];
     let mut tp = 0usize;
     for i in 0..256 {
         let r1 = pal[0][i] * w2;
@@ -218,7 +257,158 @@ fn synthesize_boom_tranmap(playpal: &[u8]) -> Vec<u8> {
             tp += 1;
         }
     }
-    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+pub(crate) unsafe fn synthesize_boom_tranmap_sse41(playpal: &[u8], out: &mut [u8]) {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(out.len(), 256 * 256);
+    let (pal, pal_w1, tot) = prepare_tranmap_i32(playpal);
+    let w2 = 4096 - (66 * 4096) / 100;
+    // Reverse the scan arrays so ascending vector lanes hold descending
+    // palette indices (255, 254, ...), preserving highest-index tie breaks.
+    let mut scan_r = [0i32; 256];
+    let mut scan_g = [0i32; 256];
+    let mut scan_b = [0i32; 256];
+    let mut scan_tot = [0i32; 256];
+    for c in 0..256usize {
+        let k = 255 - c;
+        scan_r[k] = pal[0][c];
+        scan_g[k] = pal[1][c];
+        scan_b[k] = pal[2][c];
+        scan_tot[k] = tot[c];
+    }
+    let rr = scan_r.as_ptr() as *const __m128i;
+    let gg = scan_g.as_ptr() as *const __m128i;
+    let bb = scan_b.as_ptr() as *const __m128i;
+    let tt = scan_tot.as_ptr() as *const __m128i;
+    let mut tp = 0usize;
+    for i in 0..256usize {
+        let r1 = pal[0][i] * w2;
+        let g1 = pal[1][i] * w2;
+        let b1 = pal[2][i] * w2;
+        for j in 0..256usize {
+            let r = pal_w1[0][j] + r1;
+            let g = pal_w1[1][j] + g1;
+            let b = pal_w1[2][j] + b1;
+            let vr = _mm_set1_epi32(r);
+            let vg = _mm_set1_epi32(g);
+            let vb = _mm_set1_epi32(b);
+            let mut best_err = _mm_set1_epi32(i32::MAX);
+            let mut best_col = _mm_set1_epi32(-1);
+            let mut cols = _mm_setr_epi32(255, 254, 253, 252);
+            let step = _mm_set1_epi32(4);
+            for chunk in 0..64usize {
+                let pr = _mm_loadu_si128(rr.add(chunk));
+                let pg = _mm_loadu_si128(gg.add(chunk));
+                let pb = _mm_loadu_si128(bb.add(chunk));
+                let tv = _mm_loadu_si128(tt.add(chunk));
+                let err = _mm_sub_epi32(
+                    _mm_sub_epi32(
+                        _mm_sub_epi32(tv, _mm_mullo_epi32(pr, vr)),
+                        _mm_mullo_epi32(pg, vg),
+                    ),
+                    _mm_mullo_epi32(pb, vb),
+                );
+                let mask = _mm_cmpgt_epi32(best_err, err);
+                best_err = _mm_blendv_epi8(best_err, err, mask);
+                best_col = _mm_blendv_epi8(best_col, cols, mask);
+                cols = _mm_sub_epi32(cols, step);
+            }
+            let mut errs = [0i32; 4];
+            let mut colors = [0i32; 4];
+            _mm_storeu_si128(errs.as_mut_ptr() as *mut __m128i, best_err);
+            _mm_storeu_si128(colors.as_mut_ptr() as *mut __m128i, best_col);
+            let mut best = i32::MAX;
+            let mut color = -1i32;
+            for lane in 0..4 {
+                let e = errs[lane];
+                let c = colors[lane];
+                if e < best || (e == best && c > color) {
+                    best = e;
+                    color = c;
+                }
+            }
+            out[tp] = color as u8;
+            tp += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn synthesize_boom_tranmap_avx2(playpal: &[u8], out: &mut [u8]) {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(out.len(), 256 * 256);
+    let (pal, pal_w1, tot) = prepare_tranmap_i32(playpal);
+    let w2 = 4096 - (66 * 4096) / 100;
+    let mut scan_r = [0i32; 256];
+    let mut scan_g = [0i32; 256];
+    let mut scan_b = [0i32; 256];
+    let mut scan_tot = [0i32; 256];
+    for c in 0..256usize {
+        let k = 255 - c;
+        scan_r[k] = pal[0][c];
+        scan_g[k] = pal[1][c];
+        scan_b[k] = pal[2][c];
+        scan_tot[k] = tot[c];
+    }
+    let rr = scan_r.as_ptr() as *const __m256i;
+    let gg = scan_g.as_ptr() as *const __m256i;
+    let bb = scan_b.as_ptr() as *const __m256i;
+    let tt = scan_tot.as_ptr() as *const __m256i;
+    let mut tp = 0usize;
+    for i in 0..256usize {
+        let r1 = pal[0][i] * w2;
+        let g1 = pal[1][i] * w2;
+        let b1 = pal[2][i] * w2;
+        for j in 0..256usize {
+            let r = pal_w1[0][j] + r1;
+            let g = pal_w1[1][j] + g1;
+            let b = pal_w1[2][j] + b1;
+            let vr = _mm256_set1_epi32(r);
+            let vg = _mm256_set1_epi32(g);
+            let vb = _mm256_set1_epi32(b);
+            let mut best_err = _mm256_set1_epi32(i32::MAX);
+            let mut best_col = _mm256_set1_epi32(-1);
+            let mut cols = _mm256_setr_epi32(255, 254, 253, 252, 251, 250, 249, 248);
+            let step = _mm256_set1_epi32(8);
+            for chunk in 0..32usize {
+                let pr = _mm256_loadu_si256(rr.add(chunk));
+                let pg = _mm256_loadu_si256(gg.add(chunk));
+                let pb = _mm256_loadu_si256(bb.add(chunk));
+                let tv = _mm256_loadu_si256(tt.add(chunk));
+                let err = _mm256_sub_epi32(
+                    _mm256_sub_epi32(
+                        _mm256_sub_epi32(tv, _mm256_mullo_epi32(pr, vr)),
+                        _mm256_mullo_epi32(pg, vg),
+                    ),
+                    _mm256_mullo_epi32(pb, vb),
+                );
+                let mask = _mm256_cmpgt_epi32(best_err, err);
+                best_err = _mm256_blendv_epi8(best_err, err, mask);
+                best_col = _mm256_blendv_epi8(best_col, cols, mask);
+                cols = _mm256_sub_epi32(cols, step);
+            }
+            let mut errs = [0i32; 8];
+            let mut colors = [0i32; 8];
+            _mm256_storeu_si256(errs.as_mut_ptr() as *mut __m256i, best_err);
+            _mm256_storeu_si256(colors.as_mut_ptr() as *mut __m256i, best_col);
+            let mut best = i32::MAX;
+            let mut color = -1i32;
+            for lane in 0..8 {
+                let e = errs[lane];
+                let c = colors[lane];
+                if e < best || (e == best && c > color) {
+                    best = e;
+                    color = c;
+                }
+            }
+            out[tp] = color as u8;
+            tp += 1;
+        }
+    }
 }
 
 /// One animation frame of a sprite with up to 8 directional rotations (`doom_og/r_defs.h:spriteframe_t`).
@@ -1640,5 +1830,30 @@ mod tests {
         let short = DecodedPatch::decode(&[1, 0, 2, 0]);
         assert_eq!(short.width, 0);
         assert!(short.columns.is_empty());
+    }
+
+    #[test]
+    fn tranmap_synthesis_tier_parity_matches_scalar() {
+        use crate::render::simd::{self, SimdDispatch};
+        let mut playpal = vec![0u8; 256 * 3];
+        for i in 0..256usize {
+            playpal[i * 3] = ((i * 37 + 11) & 0xFF) as u8;
+            playpal[i * 3 + 1] = ((i * 73 + 29) & 0xFF) as u8;
+            playpal[i * 3 + 2] = ((i * 151 + 7) & 0xFF) as u8;
+        }
+        // Duplicate colors force descending-color tie breaks in the scan.
+        playpal[255 * 3] = playpal[0];
+        playpal[255 * 3 + 1] = playpal[1];
+        playpal[255 * 3 + 2] = playpal[2];
+        let mut want = vec![0u8; 65536];
+        // SAFETY: output length matches the 256x256 TRANMAP.
+        unsafe { synthesize_boom_tranmap_scalar(&playpal, &mut want) };
+        for level in simd::supported_levels() {
+            let d = SimdDispatch::for_level(level);
+            let mut got = vec![0u8; 65536];
+            // SAFETY: output length matches the 256x256 TRANMAP.
+            unsafe { (d.synthesize_tranmap)(&playpal, &mut got) };
+            assert_eq!(got, want, "tranmap level={}", level.name());
+        }
     }
 }

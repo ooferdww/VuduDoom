@@ -55,9 +55,270 @@ pub(crate) fn gpu_present_preference() -> GpuPresentPreference {
     }
 }
 
+/// CPU copy strategy for the full-frame CPU -> GPU staging upload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamingCopyTier {
+    Scalar,
+    Sse2,
+    Avx,
+}
+
+fn parse_streaming_copy_tier(raw: &str) -> Option<StreamingCopyTier> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "scalar" | "copy" | "memcpy" | "off" | "0" => Some(StreamingCopyTier::Scalar),
+        "sse2" => Some(StreamingCopyTier::Sse2),
+        "avx" | "avx1" => Some(StreamingCopyTier::Avx),
+        "auto" | "max" => None,
+        _ => None,
+    }
+}
+
+fn streaming_copy_tier() -> StreamingCopyTier {
+    static TIER: std::sync::OnceLock<StreamingCopyTier> = std::sync::OnceLock::new();
+    *TIER.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        let detected = if std::arch::is_x86_feature_detected!("avx") {
+            StreamingCopyTier::Avx
+        } else if std::arch::is_x86_feature_detected!("sse2") {
+            StreamingCopyTier::Sse2
+        } else {
+            StreamingCopyTier::Scalar
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let detected = StreamingCopyTier::Scalar;
+
+        // Optional benchmark override (same boundary-local style as
+        // `VUDU_PRESENT_BACKEND`); unsupported tiers fall back cleanly.
+        let forced = std::env::var("VUDU_PRESENT_COPY")
+            .ok()
+            .and_then(|v| parse_streaming_copy_tier(&v));
+        match forced {
+            Some(StreamingCopyTier::Avx) if cfg!(target_arch = "x86_64") => {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if std::arch::is_x86_feature_detected!("avx") {
+                        return StreamingCopyTier::Avx;
+                    }
+                }
+                detected
+            }
+            Some(StreamingCopyTier::Sse2) if cfg!(target_arch = "x86_64") => {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if std::arch::is_x86_feature_detected!("sse2") {
+                        return StreamingCopyTier::Sse2;
+                    }
+                }
+                StreamingCopyTier::Scalar
+            }
+            Some(tier) => tier,
+            None => detected,
+        }
+    })
+}
+
+/// Copy one contiguous `u32` pixel span into a mapped staging destination.
+/// Sse2/Avx use non-temporal streaming stores (`movntdq` / `vmovntdq`) for
+/// the destination-aligned body followed by `sfence`; prefixes and remainders
+/// use ordinary byte copies.
+///
+/// # Safety
+/// `dst` must be valid for `src.len() * 4` writable bytes (any alignment) and
+/// must not overlap `src`.
+pub(crate) unsafe fn copy_pixels_streaming(src: &[u32], dst: *mut u8) {
+    if src.is_empty() {
+        return;
+    }
+    let len = src.len() * 4;
+    let src_ptr = src.as_ptr() as *const u8;
+    if len > isize::MAX as usize {
+        std::ptr::copy_nonoverlapping(src_ptr, dst, len);
+        return;
+    }
+    match streaming_copy_tier() {
+        StreamingCopyTier::Scalar => {
+            std::ptr::copy_nonoverlapping(src_ptr, dst, len);
+        }
+        #[cfg(target_arch = "x86_64")]
+        StreamingCopyTier::Sse2 => stream_copy_sse2(src_ptr, dst, len),
+        #[cfg(target_arch = "x86_64")]
+        StreamingCopyTier::Avx => stream_copy_avx(src_ptr, dst, len),
+        #[cfg(not(target_arch = "x86_64"))]
+        _ => std::ptr::copy_nonoverlapping(src_ptr, dst, len),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn stream_copy_sse2(src: *const u8, dst: *mut u8, len: usize) {
+    use std::arch::x86_64::*;
+    let align = 16usize;
+    let misalign = (dst as usize) & (align - 1);
+    let prefix = if misalign == 0 {
+        0
+    } else {
+        (align - misalign).min(len)
+    };
+    let mut s = src;
+    let mut d = dst;
+    let mut rem = len;
+    if prefix > 0 {
+        std::ptr::copy_nonoverlapping(s, d, prefix);
+        s = s.add(prefix);
+        d = d.add(prefix);
+        rem -= prefix;
+    }
+    let mut streamed = false;
+    while rem >= 64 {
+        let a0 = _mm_loadu_si128(s as *const __m128i);
+        let a1 = _mm_loadu_si128(s.add(16) as *const __m128i);
+        let a2 = _mm_loadu_si128(s.add(32) as *const __m128i);
+        let a3 = _mm_loadu_si128(s.add(48) as *const __m128i);
+        _mm_stream_si128(d as *mut __m128i, a0);
+        _mm_stream_si128(d.add(16) as *mut __m128i, a1);
+        _mm_stream_si128(d.add(32) as *mut __m128i, a2);
+        _mm_stream_si128(d.add(48) as *mut __m128i, a3);
+        s = s.add(64);
+        d = d.add(64);
+        rem -= 64;
+        streamed = true;
+    }
+    while rem >= 16 {
+        let a = _mm_loadu_si128(s as *const __m128i);
+        _mm_stream_si128(d as *mut __m128i, a);
+        s = s.add(16);
+        d = d.add(16);
+        rem -= 16;
+        streamed = true;
+    }
+    if rem > 0 {
+        std::ptr::copy_nonoverlapping(s, d, rem);
+    }
+    if streamed {
+        _mm_sfence();
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn stream_copy_avx(src: *const u8, dst: *mut u8, len: usize) {
+    use std::arch::x86_64::*;
+    let align = 32usize;
+    let misalign = (dst as usize) & (align - 1);
+    let prefix = if misalign == 0 {
+        0
+    } else {
+        (align - misalign).min(len)
+    };
+    let mut s = src;
+    let mut d = dst;
+    let mut rem = len;
+    if prefix > 0 {
+        std::ptr::copy_nonoverlapping(s, d, prefix);
+        s = s.add(prefix);
+        d = d.add(prefix);
+        rem -= prefix;
+    }
+    let mut streamed = false;
+    while rem >= 128 {
+        let a0 = _mm256_loadu_si256(s as *const __m256i);
+        let a1 = _mm256_loadu_si256(s.add(32) as *const __m256i);
+        let a2 = _mm256_loadu_si256(s.add(64) as *const __m256i);
+        let a3 = _mm256_loadu_si256(s.add(96) as *const __m256i);
+        _mm256_stream_si256(d as *mut __m256i, a0);
+        _mm256_stream_si256(d.add(32) as *mut __m256i, a1);
+        _mm256_stream_si256(d.add(64) as *mut __m256i, a2);
+        _mm256_stream_si256(d.add(96) as *mut __m256i, a3);
+        s = s.add(128);
+        d = d.add(128);
+        rem -= 128;
+        streamed = true;
+    }
+    while rem >= 32 {
+        let a = _mm256_loadu_si256(s as *const __m256i);
+        _mm256_stream_si256(d as *mut __m256i, a);
+        s = s.add(32);
+        d = d.add(32);
+        rem -= 32;
+        streamed = true;
+    }
+    if rem > 0 {
+        std::ptr::copy_nonoverlapping(s, d, rem);
+    }
+    if streamed {
+        _mm_sfence();
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{parse_gpu_present_preference, GpuPresentPreference};
+    use super::{
+        parse_gpu_present_preference, parse_streaming_copy_tier, GpuPresentPreference,
+        StreamingCopyTier,
+    };
+
+    #[test]
+    fn streaming_copy_tier_parses_overrides() {
+        assert_eq!(
+            parse_streaming_copy_tier("scalar"),
+            Some(StreamingCopyTier::Scalar)
+        );
+        assert_eq!(
+            parse_streaming_copy_tier(" SSE2 "),
+            Some(StreamingCopyTier::Sse2)
+        );
+        assert_eq!(
+            parse_streaming_copy_tier("avx"),
+            Some(StreamingCopyTier::Avx)
+        );
+        assert_eq!(parse_streaming_copy_tier("auto"), None);
+        assert_eq!(parse_streaming_copy_tier("bogus"), None);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn streaming_copy_tiers_match_bytewise() {
+        use super::{stream_copy_avx, stream_copy_sse2};
+        let lengths = [
+            0usize, 1, 3, 4, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 1920, 7697,
+        ];
+        let src: Vec<u8> = (0..8000usize)
+            .map(|i| (i.wrapping_mul(37) ^ (i >> 3)) as u8)
+            .collect();
+        let mut check = |name: &str, f: unsafe fn(*const u8, *mut u8, usize)| {
+            for &len in &lengths {
+                for dst_off in [0usize, 1, 7, 15, 16, 17, 31, 32, 33] {
+                    let mut dst = vec![0xA5u8; dst_off + len + 32];
+                    let dst_ptr = unsafe { dst.as_mut_ptr().add(dst_off) };
+                    unsafe {
+                        f(src.as_ptr(), dst_ptr, len);
+                    }
+                    assert_eq!(
+                        &dst[dst_off..dst_off + len],
+                        &src[..len],
+                        "{name} len={len} off={dst_off}"
+                    );
+                    assert!(
+                        dst[..dst_off].iter().all(|&b| b == 0xA5),
+                        "{name} prefix clobber len={len} off={dst_off}"
+                    );
+                    assert!(
+                        dst[dst_off + len..].iter().all(|&b| b == 0xA5),
+                        "{name} suffix clobber len={len} off={dst_off}"
+                    );
+                }
+            }
+        };
+        check("scalar", |s, d, n| unsafe {
+            std::ptr::copy_nonoverlapping(s, d, n);
+        });
+        if std::arch::is_x86_feature_detected!("sse2") {
+            check("sse2", stream_copy_sse2);
+        }
+        if std::arch::is_x86_feature_detected!("avx") {
+            check("avx", stream_copy_avx);
+        }
+    }
 
     #[test]
     fn present_backend_override_parsing() {
