@@ -446,13 +446,35 @@ impl HudMessenger {
         width
     }
 
-    /// Format the FPS overlay label (`FPS --` until the first complete window;
-    /// absurd measured values clamp to the layout bound).
-    fn format_fps_overlay(fps: Option<u32>) -> String {
-        match fps {
-            Some(value) => format!("FPS {}", value.min(crate::timing::FPS_DISPLAY_MAX)),
-            None => "FPS --".to_string(),
-        }
+    /// Format the FPS overlay label into a stack buffer (`FPS --` until the
+    /// first complete window; absurd measured values clamp to the layout bound)
+    /// without heap allocation.
+    fn format_fps_overlay(fps: Option<u32>, buf: &mut [u8; 16]) -> &str {
+        buf[..4].copy_from_slice(b"FPS ");
+        let len = match fps {
+            None => {
+                buf[4..6].copy_from_slice(b"--");
+                6
+            }
+            Some(value) => {
+                let mut v = value.min(crate::timing::FPS_DISPLAY_MAX);
+                let mut digits = [0u8; 10];
+                let mut n = 0usize;
+                loop {
+                    digits[n] = b'0' + (v % 10) as u8;
+                    n += 1;
+                    v /= 10;
+                    if v == 0 {
+                        break;
+                    }
+                }
+                for i in 0..n {
+                    buf[4 + i] = digits[n - 1 - i];
+                }
+                4 + n
+            }
+        };
+        std::str::from_utf8(&buf[..len]).unwrap_or("FPS --")
     }
 
     /// Draw the measured presented-frame rate at the top-right corner of the
@@ -469,8 +491,9 @@ impl HudMessenger {
         pal_u32: &[u32; 256],
         fps: Option<u32>,
     ) {
-        let label = Self::format_fps_overlay(fps);
-        let width = self.text_width(&label);
+        let mut buf = [0u8; 16];
+        let label = Self::format_fps_overlay(fps, &mut buf);
+        let width = self.text_width(label);
         let x = (VIRTUAL_WIDTH as i32 - FPS_OVERLAY_RIGHT_MARGIN - width).max(0);
         let color_index = match fps {
             Some(rate) if rate < FPS_OVERLAY_MIN_GOOD_FPS => FPS_OVERLAY_COLOR_WARNING,
@@ -489,7 +512,7 @@ impl HudMessenger {
             pal_u32,
             x,
             FPS_OVERLAY_Y,
-            &label,
+            label,
             canvas,
             Some(color_index),
         );
@@ -744,10 +767,12 @@ mod tests {
 
     #[test]
     fn fps_overlay_formats_labels_and_uses_normal_or_red_color() {
-        assert_eq!(HudMessenger::format_fps_overlay(None), "FPS --");
-        assert_eq!(HudMessenger::format_fps_overlay(Some(35)), "FPS 35");
-        assert_eq!(HudMessenger::format_fps_overlay(Some(120)), "FPS 120");
-        assert_eq!(HudMessenger::format_fps_overlay(Some(12_345)), "FPS 9999");
+        let mut buf = [0u8; 16];
+        assert_eq!(HudMessenger::format_fps_overlay(None, &mut buf), "FPS --");
+        assert_eq!(HudMessenger::format_fps_overlay(Some(0), &mut buf), "FPS 0");
+        assert_eq!(HudMessenger::format_fps_overlay(Some(35), &mut buf), "FPS 35");
+        assert_eq!(HudMessenger::format_fps_overlay(Some(120), &mut buf), "FPS 120");
+        assert_eq!(HudMessenger::format_fps_overlay(Some(12_345), &mut buf), "FPS 9999");
 
         let hud = test_overlay_hud();
         let pal = test_pal_u32();

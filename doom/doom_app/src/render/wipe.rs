@@ -159,9 +159,16 @@ impl ScreenWipe {
         let height_usize = self.height;
         let width = self.width;
 
-        let mut splits = [0usize; WIPE_COLS];
-        let mut spans = [(0usize, 0usize); WIPE_COLS];
+        // Coalesce consecutive columns with equal split rows upfront so early
+        // and late melt frames copy wide contiguous spans per row.
+        let mut runs = [(0usize, 0usize, 0usize); WIPE_COLS];
+        let mut run_count = 0usize;
         for i in 0..WIPE_COLS {
+            let x0 = i * width / WIPE_COLS;
+            let x1 = (i + 1) * width / WIPE_COLS;
+            if x1 <= x0 {
+                continue;
+            }
             let from = self.prev_y[i];
             let to = self.y[i];
             let split = if frac <= 0.0 {
@@ -172,33 +179,45 @@ impl ScreenWipe {
                 (from as f64 + (to - from) as f64 * frac).round() as i32
             }
             .clamp(0, height) as usize;
-            splits[i] = split;
-            spans[i] = (i * width / WIPE_COLS, (i + 1) * width / WIPE_COLS);
+            if run_count > 0 && runs[run_count - 1].2 == split && runs[run_count - 1].1 == x0 {
+                runs[run_count - 1].1 = x1;
+            } else {
+                runs[run_count] = (x0, x1, split);
+                run_count += 1;
+            }
         }
 
         // Row-major composition streams framebuffer rows in order instead of
-        // walking the full target one virtual column at a time. Each
-        // destination pixel takes the same source image row/column as the
-        // original per-column loop.
+        // walking the full target one virtual column at a time. Adjacent runs
+        // that all sample `end_pixels` on the current row (`row < split`) are
+        // also merged into one slice copy.
         let pixels = &mut fb.pixels;
+        let active_runs = &runs[..run_count];
         for row in 0..height_usize {
             let dst_row_base = row * width;
-            for i in 0..WIPE_COLS {
-                let (x0, x1) = spans[i];
-                if x1 <= x0 {
-                    continue;
-                }
-                let split = splits[i];
-                let (src, src_row) = if row < split {
-                    (&self.end_pixels[..], row)
+            let mut r = 0usize;
+            while r < active_runs.len() {
+                let (x0, mut x1, split) = active_runs[r];
+                r += 1;
+                if row < split {
+                    while r < active_runs.len()
+                        && row < active_runs[r].2
+                        && active_runs[r].0 == x1
+                    {
+                        x1 = active_runs[r].1;
+                        r += 1;
+                    }
+                    let dst_idx = dst_row_base + x0;
+                    let span = x1 - x0;
+                    pixels[dst_idx..dst_idx + span]
+                        .copy_from_slice(&self.end_pixels[dst_idx..dst_idx + span]);
                 } else {
-                    (&self.start_pixels[..], row - split)
-                };
-                let dst_idx = dst_row_base + x0;
-                let src_idx = src_row * width + x0;
-                let span = x1 - x0;
-                pixels[dst_idx..dst_idx + span]
-                    .copy_from_slice(&src[src_idx..src_idx + span]);
+                    let dst_idx = dst_row_base + x0;
+                    let src_idx = (row - split) * width + x0;
+                    let span = x1 - x0;
+                    pixels[dst_idx..dst_idx + span]
+                        .copy_from_slice(&self.start_pixels[src_idx..src_idx + span]);
+                }
             }
         }
     }

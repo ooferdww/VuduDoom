@@ -121,6 +121,14 @@ const VK_ERROR_OUT_OF_DATE_KHR: VkResult = -1000001004;
 
 const VK_API_VERSION_1_0: u32 = 1 << 22;
 
+const FRAMES_IN_FLIGHT: usize = 2;
+
+const VK_PHYSICAL_DEVICE_TYPE_OTHER: u32 = 0;
+const VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: u32 = 1;
+const VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: u32 = 2;
+const VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: u32 = 3;
+const VK_PHYSICAL_DEVICE_TYPE_CPU: u32 = 4;
+
 const VK_STRUCTURE_TYPE_APPLICATION_INFO: i32 = 0;
 const VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: i32 = 1;
 const VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO: i32 = 2;
@@ -458,6 +466,20 @@ struct VkPhysicalDeviceMemoryProperties {
     memory_types: [VkMemoryType; MAX_MEMORY_TYPES],
     memory_heap_count: u32,
     memory_heaps: [VkMemoryHeap; MAX_MEMORY_HEAPS],
+}
+
+#[repr(C)]
+struct VkPhysicalDeviceProperties {
+    api_version: u32,
+    driver_version: u32,
+    vendor_id: u32,
+    device_id: u32,
+    device_type: u32,
+    device_name: [u8; 256],
+    pipeline_cache_uuid: [u8; 16],
+    // VkPhysicalDeviceLimits (504 bytes, 8-byte aligned) +
+    // VkPhysicalDeviceSparseProperties (20 bytes) + generous safety tail.
+    _rest: [u64; 128],
 }
 
 #[repr(C)]
@@ -977,6 +999,8 @@ type FnEnumeratePhysicalDevices = unsafe extern "system" fn(
 ) -> VkResult;
 type FnGetPhysicalDeviceQueueFamilyProperties =
     unsafe extern "system" fn(VkPhysicalDevice, *mut u32, *mut VkQueueFamilyProperties);
+type FnGetPhysicalDeviceProperties =
+    unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties);
 type FnGetPhysicalDeviceMemoryProperties =
     unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceMemoryProperties);
 type FnGetPhysicalDeviceSurfaceSupportKhr =
@@ -1250,6 +1274,7 @@ struct InstanceFns {
     create_device: FnCreateDevice,
     destroy_device: FnDestroyDevice,
     enumerate_physical_devices: FnEnumeratePhysicalDevices,
+    get_physical_device_properties: FnGetPhysicalDeviceProperties,
     get_physical_device_queue_family_properties: FnGetPhysicalDeviceQueueFamilyProperties,
     get_physical_device_memory_properties: FnGetPhysicalDeviceMemoryProperties,
     get_physical_device_surface_support_khr: FnGetPhysicalDeviceSurfaceSupportKhr,
@@ -1359,6 +1384,8 @@ impl InstanceFns {
         let destroy_device: FnDestroyDevice = transmute_copy(&ptr);
         let ptr = load(c"vkEnumeratePhysicalDevices")?;
         let enumerate_physical_devices: FnEnumeratePhysicalDevices = transmute_copy(&ptr);
+        let ptr = load(c"vkGetPhysicalDeviceProperties")?;
+        let get_physical_device_properties: FnGetPhysicalDeviceProperties = transmute_copy(&ptr);
         let ptr = load(c"vkGetPhysicalDeviceQueueFamilyProperties")?;
         let get_physical_device_queue_family_properties: FnGetPhysicalDeviceQueueFamilyProperties =
             transmute_copy(&ptr);
@@ -1386,6 +1413,7 @@ impl InstanceFns {
             create_device,
             destroy_device,
             enumerate_physical_devices,
+            get_physical_device_properties,
             get_physical_device_queue_family_properties,
             get_physical_device_memory_properties,
             get_physical_device_surface_support_khr,
@@ -1634,6 +1662,7 @@ unsafe fn pick_physical_device(
     }
     let n = (count as usize).min(devices.len());
     devices.truncate(n);
+    let mut best: Option<(u8, VkPhysicalDevice, u32, VkPhysicalDeviceMemoryProperties)> = None;
     for physical_device in devices {
         let mut caps: VkSurfaceCapabilitiesKhr = zeroed();
         if (ifns.get_physical_device_surface_capabilities_khr)(
@@ -1675,6 +1704,7 @@ unsafe fn pick_physical_device(
             queue_props.as_mut_ptr(),
         );
         let qn = (queue_count as usize).min(queue_props.len());
+        let mut graphics_queue = None;
         for (index, props) in queue_props.iter().take(qn).enumerate() {
             if props.queue_flags & VK_QUEUE_GRAPHICS_BIT == 0 || props.queue_count == 0 {
                 continue;
@@ -1688,11 +1718,31 @@ unsafe fn pick_physical_device(
             ) == VK_SUCCESS
                 && supported != 0
             {
-                return Some((physical_device, index as u32, memory_props));
+                graphics_queue = Some(index as u32);
+                break;
+            }
+        }
+        let Some(queue_family_index) = graphics_queue else {
+            continue;
+        };
+        let mut dev_props: VkPhysicalDeviceProperties = zeroed();
+        (ifns.get_physical_device_properties)(physical_device, &mut dev_props);
+        let rank: u8 = match dev_props.device_type {
+            VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU => 0,
+            VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU => 1,
+            VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU => 2,
+            VK_PHYSICAL_DEVICE_TYPE_OTHER => 3,
+            VK_PHYSICAL_DEVICE_TYPE_CPU => 4,
+            _ => 5,
+        };
+        if best.as_ref().map_or(true, |(best_rank, _, _, _)| rank < *best_rank) {
+            best = Some((rank, physical_device, queue_family_index, memory_props));
+            if rank == 0 {
+                break;
             }
         }
     }
-    None
+    best.map(|(_, dev, q, mem)| (dev, q, mem))
 }
 
 use super::GpuPresentResult;
@@ -1781,10 +1831,12 @@ fn find_memory_type(
 
 /// Pick host-visible memory for the CPU-written staging buffer.
 ///
-/// On discrete GPUs the first host-visible type is usually device-local BAR
-/// memory (small, write-combined), making the per-frame multi-megabyte upload
-/// much slower than cached system RAM. Prefer `HOST_CACHED` non-device-local
-/// memory; preserve `HOST_COHERENT` only when the chosen type actually has it.
+/// Uploads are purely sequential write-only CPU copies (~8 MB/frame at 1080p).
+/// Writing to `HOST_CACHED` memory triggers RFO cache-line fills and evicts
+/// hot software-renderer data from L2/L3 every frame, while device-local PCIe
+/// BAR heaps are often small/contended. Prefer uncached write-combining
+/// coherent system RAM first, fall back to cached system RAM (e.g. on UMA/iGPU
+/// drivers), and keep device-local BAR heaps last.
 fn find_staging_memory_type(
     props: &VkPhysicalDeviceMemoryProperties,
     type_bits: u32,
@@ -1802,21 +1854,65 @@ fn find_staging_memory_type(
         let cached = flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT != 0;
         let coherent = flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT != 0;
         let device_local = flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT != 0;
-        let rank = match (cached, coherent, device_local) {
-            (true, true, false) => 0,
-            (true, false, false) => 1,
-            (true, true, true) => 2,
-            (true, false, true) => 3,
-            (false, true, false) => 4,
-            (false, false, false) => 5,
-            (false, true, true) => 6,
-            (false, false, true) => 7,
+        let rank = match (device_local, cached, coherent) {
+            (false, false, true) => 0,
+            (false, true, true) => 1,
+            (false, false, false) => 2,
+            (false, true, false) => 3,
+            (true, false, true) => 4,
+            (true, true, true) => 5,
+            (true, false, false) => 6,
+            (true, true, false) => 7,
         };
         if best.map_or(true, |(_, _, r)| rank < r) {
             best = Some((i as u32, coherent, rank));
         }
     }
     best.map(|(idx, coherent, _)| (idx, coherent))
+}
+
+struct FrameSlot {
+    command_buffer: VkCommandBuffer,
+    fence: VkFence,
+    fence_pending: bool,
+    acquire_semaphore: VkSemaphore,
+
+    staging_buffer: VkBuffer,
+    staging_memory: VkDeviceMemory,
+    staging_mapped: *mut c_void,
+    staging_size: u64,
+    staging_coherent: bool,
+
+    src_image: VkImage,
+    src_memory: VkDeviceMemory,
+    src_view: VkImageView,
+    src_width: usize,
+    src_height: usize,
+    descriptor_nearest: VkDescriptorSet,
+    descriptor_smooth: VkDescriptorSet,
+}
+
+impl FrameSlot {
+    const fn empty() -> Self {
+        Self {
+            command_buffer: ptr::null_mut(),
+            fence: 0,
+            fence_pending: false,
+            acquire_semaphore: 0,
+            staging_buffer: 0,
+            staging_memory: 0,
+            staging_mapped: ptr::null_mut(),
+            staging_size: 0,
+            staging_coherent: false,
+            src_image: 0,
+            src_memory: 0,
+            src_view: 0,
+            src_width: 0,
+            src_height: 0,
+            descriptor_nearest: 0,
+            descriptor_smooth: 0,
+        }
+    }
 }
 
 pub struct VulkanPresenter {
@@ -1843,20 +1939,16 @@ pub struct VulkanPresenter {
     /// Desired vsync state; FIFO when true, legacy non-blocking modes when off.
     vsync: bool,
     images: Vec<VkImage>,
-    acquire_semaphore: VkSemaphore,
+    /// Tracks which frame slot last submitted work referencing each swapchain
+    /// image so two in-flight frames never race on the same swapchain image or
+    /// its `render_finished` semaphore.
+    image_in_flight: Vec<Option<usize>>,
     render_finished: Vec<VkSemaphore>,
     needs_recreate: bool,
 
     command_pool: VkCommandPool,
-    command_buffer: VkCommandBuffer,
-    fence: VkFence,
-    fence_pending: bool,
-
-    staging_buffer: VkBuffer,
-    staging_memory: VkDeviceMemory,
-    staging_mapped: *mut c_void,
-    staging_size: u64,
-    staging_coherent: bool,
+    frames: [FrameSlot; FRAMES_IN_FLIGHT],
+    frame_index: usize,
 
     // GPU scaling pipeline resources.
     vertex_shader: VkShaderModule,
@@ -1865,8 +1957,6 @@ pub struct VulkanPresenter {
     descriptor_set_layout: VkDescriptorSetLayout,
     pipeline_layout: VkPipelineLayout,
     descriptor_pool: VkDescriptorPool,
-    descriptor_nearest: VkDescriptorSet,
-    descriptor_smooth: VkDescriptorSet,
     sampler_nearest: VkSampler,
     sampler_smooth: VkSampler,
     render_pass: VkRenderPass,
@@ -1879,12 +1969,6 @@ pub struct VulkanPresenter {
     pipeline_smooth: VkPipeline,
     swapchain_views: Vec<VkImageView>,
     framebuffers: Vec<VkFramebuffer>,
-
-    src_image: VkImage,
-    src_memory: VkDeviceMemory,
-    src_view: VkImageView,
-    src_width: usize,
-    src_height: usize,
 }
 
 impl VulkanPresenter {
@@ -2083,26 +2167,18 @@ impl VulkanPresenter {
             present_mode: 0,
             vsync: false,
             images: Vec::new(),
-            acquire_semaphore: 0,
+            image_in_flight: Vec::new(),
             render_finished: Vec::new(),
             needs_recreate: false,
             command_pool: 0,
-            command_buffer: ptr::null_mut(),
-            fence: 0,
-            fence_pending: false,
-            staging_buffer: 0,
-            staging_memory: 0,
-            staging_mapped: ptr::null_mut(),
-            staging_size: 0,
-            staging_coherent: false,
+            frames: [FrameSlot::empty(), FrameSlot::empty()],
+            frame_index: 0,
             vertex_shader: 0,
             fragment_shader_nearest: 0,
             fragment_shader_smooth: 0,
             descriptor_set_layout: 0,
             pipeline_layout: 0,
             descriptor_pool: 0,
-            descriptor_nearest: 0,
-            descriptor_smooth: 0,
             sampler_nearest: 0,
             sampler_smooth: 0,
             render_pass: 0,
@@ -2112,11 +2188,6 @@ impl VulkanPresenter {
             pipeline_smooth: 0,
             swapchain_views: Vec::new(),
             framebuffers: Vec::new(),
-            src_image: 0,
-            src_memory: 0,
-            src_view: 0,
-            src_width: 0,
-            src_height: 0,
         };
         if !presenter.create_command_resources() {
             eprintln!("vudu_platform: Vulkan command resource creation failed");
@@ -2161,14 +2232,15 @@ impl VulkanPresenter {
             p_next: ptr::null(),
             command_pool: self.command_pool,
             level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-            command_buffer_count: 1,
+            command_buffer_count: FRAMES_IN_FLIGHT as u32,
         };
+        let mut command_buffers: [VkCommandBuffer; FRAMES_IN_FLIGHT] =
+            [ptr::null_mut(); FRAMES_IN_FLIGHT];
         if (self.device_fns.allocate_command_buffers)(
             self.device,
             &alloc_info,
-            &mut self.command_buffer,
+            command_buffers.as_mut_ptr(),
         ) != VK_SUCCESS
-            || self.command_buffer.is_null()
         {
             return false;
         }
@@ -2177,30 +2249,36 @@ impl VulkanPresenter {
             p_next: ptr::null(),
             flags: 0,
         };
-        if (self.device_fns.create_fence)(
-            self.device,
-            &fence_info,
-            ptr::null(),
-            &mut self.fence,
-        ) != VK_SUCCESS
-            || self.fence == 0
-        {
-            return false;
-        }
         let semaphore_info = VkSemaphoreCreateInfo {
             s_type: VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
             p_next: ptr::null(),
             flags: 0,
         };
-        if (self.device_fns.create_semaphore)(
-            self.device,
-            &semaphore_info,
-            ptr::null(),
-            &mut self.acquire_semaphore,
-        ) != VK_SUCCESS
-            || self.acquire_semaphore == 0
-        {
-            return false;
+        for slot in 0..FRAMES_IN_FLIGHT {
+            if command_buffers[slot].is_null() {
+                return false;
+            }
+            self.frames[slot].command_buffer = command_buffers[slot];
+            if (self.device_fns.create_fence)(
+                self.device,
+                &fence_info,
+                ptr::null(),
+                &mut self.frames[slot].fence,
+            ) != VK_SUCCESS
+                || self.frames[slot].fence == 0
+            {
+                return false;
+            }
+            if (self.device_fns.create_semaphore)(
+                self.device,
+                &semaphore_info,
+                ptr::null(),
+                &mut self.frames[slot].acquire_semaphore,
+            ) != VK_SUCCESS
+                || self.frames[slot].acquire_semaphore == 0
+            {
+                return false;
+            }
         }
         true
     }
@@ -2345,21 +2423,22 @@ impl VulkanPresenter {
             return false;
         }
 
+        const TOTAL_SETS: usize = FRAMES_IN_FLIGHT * 2;
         let pool_sizes = [
             VkDescriptorPoolSize {
                 descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                descriptor_count: 2,
+                descriptor_count: TOTAL_SETS as u32,
             },
             VkDescriptorPoolSize {
                 descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLER,
-                descriptor_count: 2,
+                descriptor_count: TOTAL_SETS as u32,
             },
         ];
         let pool_info = VkDescriptorPoolCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
             p_next: ptr::null(),
             flags: 0,
-            max_sets: 2,
+            max_sets: TOTAL_SETS as u32,
             pool_size_count: pool_sizes.len() as u32,
             p_pool_sizes: pool_sizes.as_ptr(),
         };
@@ -2373,27 +2452,32 @@ impl VulkanPresenter {
         {
             return false;
         }
-        let layouts = [self.descriptor_set_layout, self.descriptor_set_layout];
+        let layouts = [self.descriptor_set_layout; TOTAL_SETS];
         let alloc_info = VkDescriptorSetAllocateInfo {
             s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
             p_next: ptr::null(),
             descriptor_pool: self.descriptor_pool,
-            descriptor_set_count: 2,
+            descriptor_set_count: TOTAL_SETS as u32,
             p_set_layouts: layouts.as_ptr(),
         };
-        let mut sets: [VkDescriptorSet; 2] = [0, 0];
+        let mut sets: [VkDescriptorSet; TOTAL_SETS] = [0; TOTAL_SETS];
         if (self.device_fns.allocate_descriptor_sets)(
             self.device,
             &alloc_info,
             sets.as_mut_ptr(),
         ) != VK_SUCCESS
-            || sets[0] == 0
-            || sets[1] == 0
         {
             return false;
         }
-        self.descriptor_nearest = sets[0];
-        self.descriptor_smooth = sets[1];
+        for slot in 0..FRAMES_IN_FLIGHT {
+            let nearest = sets[slot * 2];
+            let smooth = sets[slot * 2 + 1];
+            if nearest == 0 || smooth == 0 {
+                return false;
+            }
+            self.frames[slot].descriptor_nearest = nearest;
+            self.frames[slot].descriptor_smooth = smooth;
+        }
         true
     }
 
@@ -2687,30 +2771,49 @@ impl VulkanPresenter {
         true
     }
 
-    unsafe fn destroy_source_image(&mut self) {
+    unsafe fn destroy_source_image(&mut self, slot: usize) {
         if !self.device.is_null() {
-            if self.src_view != 0 {
-                (self.device_fns.destroy_image_view)(self.device, self.src_view, ptr::null());
-                self.src_view = 0;
+            if self.frames[slot].src_view != 0 {
+                (self.device_fns.destroy_image_view)(
+                    self.device,
+                    self.frames[slot].src_view,
+                    ptr::null(),
+                );
+                self.frames[slot].src_view = 0;
             }
-            if self.src_image != 0 {
-                (self.device_fns.destroy_image)(self.device, self.src_image, ptr::null());
-                self.src_image = 0;
+            if self.frames[slot].src_image != 0 {
+                (self.device_fns.destroy_image)(
+                    self.device,
+                    self.frames[slot].src_image,
+                    ptr::null(),
+                );
+                self.frames[slot].src_image = 0;
             }
-            if self.src_memory != 0 {
-                (self.device_fns.free_memory)(self.device, self.src_memory, ptr::null());
-                self.src_memory = 0;
+            if self.frames[slot].src_memory != 0 {
+                (self.device_fns.free_memory)(
+                    self.device,
+                    self.frames[slot].src_memory,
+                    ptr::null(),
+                );
+                self.frames[slot].src_memory = 0;
             }
         }
-        self.src_width = 0;
-        self.src_height = 0;
+        self.frames[slot].src_width = 0;
+        self.frames[slot].src_height = 0;
     }
 
-    unsafe fn update_source_descriptors(&self) {
+    unsafe fn destroy_all_source_images(&mut self) {
+        for slot in 0..FRAMES_IN_FLIGHT {
+            self.destroy_source_image(slot);
+        }
+    }
+
+    unsafe fn update_source_descriptors(&self, slot: usize) {
+        let frame = &self.frames[slot];
         let infos = [
             VkDescriptorImageInfo {
                 sampler: 0,
-                image_view: self.src_view,
+                image_view: frame.src_view,
                 image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             },
             VkDescriptorImageInfo {
@@ -2720,7 +2823,7 @@ impl VulkanPresenter {
             },
             VkDescriptorImageInfo {
                 sampler: 0,
-                image_view: self.src_view,
+                image_view: frame.src_view,
                 image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             },
             VkDescriptorImageInfo {
@@ -2733,7 +2836,7 @@ impl VulkanPresenter {
             VkWriteDescriptorSet {
                 s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 p_next: ptr::null(),
-                dst_set: self.descriptor_nearest,
+                dst_set: frame.descriptor_nearest,
                 dst_binding: 0,
                 dst_array_element: 0,
                 descriptor_count: 1,
@@ -2745,7 +2848,7 @@ impl VulkanPresenter {
             VkWriteDescriptorSet {
                 s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 p_next: ptr::null(),
-                dst_set: self.descriptor_nearest,
+                dst_set: frame.descriptor_nearest,
                 dst_binding: 1,
                 dst_array_element: 0,
                 descriptor_count: 1,
@@ -2757,7 +2860,7 @@ impl VulkanPresenter {
             VkWriteDescriptorSet {
                 s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 p_next: ptr::null(),
-                dst_set: self.descriptor_smooth,
+                dst_set: frame.descriptor_smooth,
                 dst_binding: 0,
                 dst_array_element: 0,
                 descriptor_count: 1,
@@ -2769,7 +2872,7 @@ impl VulkanPresenter {
             VkWriteDescriptorSet {
                 s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 p_next: ptr::null(),
-                dst_set: self.descriptor_smooth,
+                dst_set: frame.descriptor_smooth,
                 dst_binding: 1,
                 dst_array_element: 0,
                 descriptor_count: 1,
@@ -2784,10 +2887,14 @@ impl VulkanPresenter {
 
     unsafe fn ensure_source_image(
         &mut self,
+        slot: usize,
         width: usize,
         height: usize,
     ) -> Result<(), GpuPresentResult> {
-        if self.src_view != 0 && self.src_width == width && self.src_height == height {
+        if self.frames[slot].src_view != 0
+            && self.frames[slot].src_width == width
+            && self.frames[slot].src_height == height
+        {
             return Ok(());
         }
         let Ok(width_u32) = u32::try_from(width) else {
@@ -2799,7 +2906,7 @@ impl VulkanPresenter {
         if width_u32 == 0 || height_u32 == 0 || width_u32 > 16384 || height_u32 > 16384 {
             return Err(GpuPresentResult::Fallback);
         }
-        self.destroy_source_image();
+        self.destroy_source_image(slot);
         let image_info = VkImageCreateInfo {
             s_type: VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             p_next: ptr::null(),
@@ -2909,20 +3016,20 @@ impl VulkanPresenter {
             (self.device_fns.destroy_image)(self.device, image, ptr::null());
             return Err(GpuPresentResult::Failed);
         }
-        self.src_image = image;
-        self.src_memory = memory;
-        self.src_view = view;
-        self.src_width = width;
-        self.src_height = height;
-        self.update_source_descriptors();
+        self.frames[slot].src_image = image;
+        self.frames[slot].src_memory = memory;
+        self.frames[slot].src_view = view;
+        self.frames[slot].src_width = width;
+        self.frames[slot].src_height = height;
+        self.update_source_descriptors(slot);
         Ok(())
     }
 
-    unsafe fn wait_pending_fence(&mut self) -> bool {
-        if !self.fence_pending {
+    unsafe fn wait_slot_fence(&mut self, slot: usize) -> bool {
+        if !self.frames[slot].fence_pending {
             return true;
         }
-        let fences = [self.fence];
+        let fences = [self.frames[slot].fence];
         let res = (self.device_fns.wait_for_fences)(self.device, 1, fences.as_ptr(), 1, u64::MAX);
         if res != VK_SUCCESS {
             return false;
@@ -2931,7 +3038,16 @@ impl VulkanPresenter {
         if res != VK_SUCCESS {
             return false;
         }
-        self.fence_pending = false;
+        self.frames[slot].fence_pending = false;
+        true
+    }
+
+    unsafe fn wait_all_fences(&mut self) -> bool {
+        for slot in 0..FRAMES_IN_FLIGHT {
+            if !self.wait_slot_fence(slot) {
+                return false;
+            }
+        }
         true
     }
 
@@ -2971,6 +3087,7 @@ impl VulkanPresenter {
             self.render_finished.clear();
         }
         self.images.clear();
+        self.image_in_flight.clear();
     }
 
     unsafe fn rebuild_swapchain(
@@ -2984,7 +3101,7 @@ impl VulkanPresenter {
         if width == 0 || height == 0 || width > 16384 || height > 16384 {
             return Err(GpuPresentResult::Fallback);
         }
-        if !self.wait_pending_fence() {
+        if !self.wait_all_fences() {
             return Err(GpuPresentResult::Failed);
         }
         if (self.device_fns.device_wait_idle)(self.device) != VK_SUCCESS {
@@ -3042,13 +3159,11 @@ impl VulkanPresenter {
             return Err(GpuPresentResult::Failed);
         };
         let min_count = caps.min_image_count.max(1);
+        let desired_count = min_count.saturating_add(1).max(3);
         let image_count = if caps.max_image_count == 0 {
-            min_count.max(2)
+            desired_count
         } else {
-            min_count
-                .saturating_add(1)
-                .min(caps.max_image_count)
-                .max(min_count)
+            desired_count.min(caps.max_image_count).max(min_count)
         };
         let composite_alpha = if caps.supported_composite_alpha
             & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
@@ -3134,6 +3249,7 @@ impl VulkanPresenter {
             return Err(GpuPresentResult::Failed);
         }
         self.images = images;
+        self.image_in_flight = vec![None; self.images.len()];
 
         // The color-attachment render pass and graphics pipelines depend on
         // the swap-chain format, so create them once the format is known.
@@ -3261,26 +3377,45 @@ impl VulkanPresenter {
         Ok(())
     }
 
-    unsafe fn destroy_staging(&mut self) {
+    unsafe fn destroy_staging(&mut self, slot: usize) {
         if !self.device.is_null() {
-            if !self.staging_mapped.is_null() {
-                (self.device_fns.unmap_memory)(self.device, self.staging_memory);
-                self.staging_mapped = ptr::null_mut();
+            if !self.frames[slot].staging_mapped.is_null() {
+                (self.device_fns.unmap_memory)(self.device, self.frames[slot].staging_memory);
+                self.frames[slot].staging_mapped = ptr::null_mut();
             }
-            if self.staging_buffer != 0 {
-                (self.device_fns.destroy_buffer)(self.device, self.staging_buffer, ptr::null());
-                self.staging_buffer = 0;
+            if self.frames[slot].staging_buffer != 0 {
+                (self.device_fns.destroy_buffer)(
+                    self.device,
+                    self.frames[slot].staging_buffer,
+                    ptr::null(),
+                );
+                self.frames[slot].staging_buffer = 0;
             }
-            if self.staging_memory != 0 {
-                (self.device_fns.free_memory)(self.device, self.staging_memory, ptr::null());
-                self.staging_memory = 0;
+            if self.frames[slot].staging_memory != 0 {
+                (self.device_fns.free_memory)(
+                    self.device,
+                    self.frames[slot].staging_memory,
+                    ptr::null(),
+                );
+                self.frames[slot].staging_memory = 0;
             }
         }
-        self.staging_size = 0;
-        self.staging_coherent = false;
+        self.frames[slot].staging_size = 0;
+        self.frames[slot].staging_coherent = false;
     }
 
-    unsafe fn ensure_staging(&mut self, width: usize, height: usize) -> Result<(), GpuPresentResult> {
+    unsafe fn destroy_all_staging(&mut self) {
+        for slot in 0..FRAMES_IN_FLIGHT {
+            self.destroy_staging(slot);
+        }
+    }
+
+    unsafe fn ensure_staging(
+        &mut self,
+        slot: usize,
+        width: usize,
+        height: usize,
+    ) -> Result<(), GpuPresentResult> {
         let Some(bytes) = width
             .checked_mul(height)
             .and_then(|px| px.checked_mul(4))
@@ -3288,13 +3423,13 @@ impl VulkanPresenter {
         else {
             return Err(GpuPresentResult::Fallback);
         };
-        if self.staging_buffer != 0
-            && !self.staging_mapped.is_null()
-            && self.staging_size >= bytes
+        if self.frames[slot].staging_buffer != 0
+            && !self.frames[slot].staging_mapped.is_null()
+            && self.frames[slot].staging_size >= bytes
         {
             return Ok(());
         }
-        self.destroy_staging();
+        self.destroy_staging(slot);
         let buffer_info = VkBufferCreateInfo {
             s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
             p_next: ptr::null(),
@@ -3309,22 +3444,22 @@ impl VulkanPresenter {
             self.device,
             &buffer_info,
             ptr::null(),
-            &mut self.staging_buffer,
+            &mut self.frames[slot].staging_buffer,
         ) != VK_SUCCESS
-            || self.staging_buffer == 0
+            || self.frames[slot].staging_buffer == 0
         {
             return Err(GpuPresentResult::Failed);
         }
         let mut requirements: VkMemoryRequirements = zeroed();
         (self.device_fns.get_buffer_memory_requirements)(
             self.device,
-            self.staging_buffer,
+            self.frames[slot].staging_buffer,
             &mut requirements,
         );
         let Some((memory_type_index, coherent)) =
             find_staging_memory_type(&self.memory_props, requirements.memory_type_bits)
         else {
-            self.destroy_staging();
+            self.destroy_staging(slot);
             return Err(GpuPresentResult::Failed);
         };
         let alloc_info = VkMemoryAllocateInfo {
@@ -3337,44 +3472,44 @@ impl VulkanPresenter {
             self.device,
             &alloc_info,
             ptr::null(),
-            &mut self.staging_memory,
+            &mut self.frames[slot].staging_memory,
         ) != VK_SUCCESS
-            || self.staging_memory == 0
+            || self.frames[slot].staging_memory == 0
         {
-            self.destroy_staging();
+            self.destroy_staging(slot);
             return Err(GpuPresentResult::Failed);
         }
         if (self.device_fns.bind_buffer_memory)(
             self.device,
-            self.staging_buffer,
-            self.staging_memory,
+            self.frames[slot].staging_buffer,
+            self.frames[slot].staging_memory,
             0,
         ) != VK_SUCCESS
         {
-            self.destroy_staging();
+            self.destroy_staging(slot);
             return Err(GpuPresentResult::Failed);
         }
         if (self.device_fns.map_memory)(
             self.device,
-            self.staging_memory,
+            self.frames[slot].staging_memory,
             0,
             requirements.size,
             0,
-            &mut self.staging_mapped,
+            &mut self.frames[slot].staging_mapped,
         ) != VK_SUCCESS
-            || self.staging_mapped.is_null()
+            || self.frames[slot].staging_mapped.is_null()
         {
-            self.destroy_staging();
+            self.destroy_staging(slot);
             return Err(GpuPresentResult::Failed);
         }
-        self.staging_size = bytes;
-        self.staging_coherent = coherent;
+        self.frames[slot].staging_size = bytes;
+        self.frames[slot].staging_coherent = coherent;
         Ok(())
     }
 
     /// Toggle FIFO/blocking-vblank versus non-blocking present modes at a safe
     /// next-frame boundary. The swapchain is recreated lazily by `present`
-    /// after waiting for the in-flight fence.
+    /// after waiting for all in-flight fences.
     pub fn set_vsync(&mut self, enabled: bool) {
         if self.vsync != enabled {
             self.vsync = enabled;
@@ -3399,12 +3534,13 @@ impl VulkanPresenter {
         fit: PresentFit,
         filter: ScalingFilter,
     ) -> GpuPresentResult {
+        let slot = self.frame_index % FRAMES_IN_FLIGHT;
         if self.device.is_null()
             || self.queue.is_null()
             || self.command_pool == 0
-            || self.command_buffer.is_null()
-            || self.fence == 0
-            || self.acquire_semaphore == 0
+            || self.frames[slot].command_buffer.is_null()
+            || self.frames[slot].fence == 0
+            || self.frames[slot].acquire_semaphore == 0
         {
             return GpuPresentResult::Failed;
         }
@@ -3423,7 +3559,7 @@ impl VulkanPresenter {
         };
 
         unsafe {
-            if !self.wait_pending_fence() {
+            if !self.wait_slot_fence(slot) {
                 return GpuPresentResult::Failed;
             }
             if self.needs_recreate
@@ -3441,21 +3577,35 @@ impl VulkanPresenter {
                     return result;
                 }
             }
-            if let Err(result) = self.ensure_staging(src_width, src_height) {
+            let full_target_rect = rect.x == 0
+                && rect.y == 0
+                && rect.width == target_width
+                && rect.height == target_height;
+            let direct_upload = self.swapchain_direct_upload
+                && src_width == target_width
+                && src_height == target_height
+                && full_target_rect;
+            if let Err(result) = self.ensure_staging(slot, src_width, src_height) {
                 return result;
             }
-            if let Err(result) = self.ensure_source_image(src_width, src_height) {
-                return result;
+            if !direct_upload {
+                if let Err(result) = self.ensure_source_image(slot, src_width, src_height) {
+                    return result;
+                }
             }
 
             let mut image_index: u32 = 0;
-            // Short timeout keeps a minimized/hidden window from stalling the
-            // main loop; transient timeout falls back to software for this frame.
+            // Wait up to 100 ms in FIFO/vsync mode so vblank (up to 16.67 ms at
+            // 60 Hz) never triggers spurious VK_TIMEOUT frame drops; keep a
+            // 1 ms timeout when vsync is off so backpressured/minimized
+            // surfaces stay responsive.
+            let acquire_timeout_ns = if self.vsync { 100_000_000 } else { 1_000_000 };
+            let acquire_semaphore = self.frames[slot].acquire_semaphore;
             let acquire_res = (self.device_fns.acquire_next_image_khr)(
                 self.device,
                 self.swapchain,
-                1_000_000,
-                self.acquire_semaphore,
+                acquire_timeout_ns,
+                acquire_semaphore,
                 0,
                 &mut image_index,
             );
@@ -3480,21 +3630,37 @@ impl VulkanPresenter {
             if image_slot >= self.images.len()
                 || image_slot >= self.render_finished.len()
                 || image_slot >= self.framebuffers.len()
+                || image_slot >= self.image_in_flight.len()
             {
                 return GpuPresentResult::Failed;
             }
+            if let Some(prev_slot) = self.image_in_flight[image_slot] {
+                if prev_slot != slot && !self.wait_slot_fence(prev_slot) {
+                    return GpuPresentResult::Failed;
+                }
+            }
+
+            let command_buffer = self.frames[slot].command_buffer;
+            let staging_buffer = self.frames[slot].staging_buffer;
+            let staging_memory = self.frames[slot].staging_memory;
+            let staging_mapped = self.frames[slot].staging_mapped;
+            let staging_coherent = self.frames[slot].staging_coherent;
+            let src_image = self.frames[slot].src_image;
+            let descriptor_nearest = self.frames[slot].descriptor_nearest;
+            let descriptor_smooth = self.frames[slot].descriptor_smooth;
+            let fence = self.frames[slot].fence;
 
             let byte_len = required * 4;
             ptr::copy_nonoverlapping(
                 pixels.as_ptr() as *const u8,
-                self.staging_mapped as *mut u8,
+                staging_mapped as *mut u8,
                 byte_len,
             );
-            if !self.staging_coherent {
+            if !staging_coherent {
                 let range = VkMappedMemoryRange {
                     s_type: VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
                     p_next: ptr::null(),
-                    memory: self.staging_memory,
+                    memory: staging_memory,
                     offset: 0,
                     size: VK_WHOLE_SIZE,
                 };
@@ -3504,7 +3670,7 @@ impl VulkanPresenter {
                     return GpuPresentResult::Failed;
                 }
             }
-            if (self.device_fns.reset_command_buffer)(self.command_buffer, 0) != VK_SUCCESS {
+            if (self.device_fns.reset_command_buffer)(command_buffer, 0) != VK_SUCCESS {
                 return GpuPresentResult::Failed;
             }
             let begin_info = VkCommandBufferBeginInfo {
@@ -3513,19 +3679,9 @@ impl VulkanPresenter {
                 flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
                 p_inheritance_info: ptr::null(),
             };
-            if (self.device_fns.begin_command_buffer)(self.command_buffer, &begin_info)
-                != VK_SUCCESS
-            {
+            if (self.device_fns.begin_command_buffer)(command_buffer, &begin_info) != VK_SUCCESS {
                 return GpuPresentResult::Failed;
             }
-            let full_target_rect = rect.x == 0
-                && rect.y == 0
-                && rect.width == target_width
-                && rect.height == target_height;
-            let direct_upload = self.swapchain_direct_upload
-                && src_width == target_width
-                && src_height == target_height
-                && full_target_rect;
             let subresource_range = VkImageSubresourceRange {
                 aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
                 base_mip_level: 0,
@@ -3552,7 +3708,7 @@ impl VulkanPresenter {
                     subresource_range,
                 };
                 (self.device_fns.cmd_pipeline_barrier)(
-                    self.command_buffer,
+                    command_buffer,
                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                     VK_PIPELINE_STAGE_TRANSFER_BIT,
                     0,
@@ -3581,8 +3737,8 @@ impl VulkanPresenter {
                     },
                 };
                 (self.device_fns.cmd_copy_buffer_to_image)(
-                    self.command_buffer,
-                    self.staging_buffer,
+                    command_buffer,
+                    staging_buffer,
                     target_image,
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                     1,
@@ -3601,7 +3757,7 @@ impl VulkanPresenter {
                     subresource_range,
                 };
                 (self.device_fns.cmd_pipeline_barrier)(
-                    self.command_buffer,
+                    command_buffer,
                     VK_PIPELINE_STAGE_TRANSFER_BIT,
                     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                     0,
@@ -3613,172 +3769,174 @@ impl VulkanPresenter {
                     &to_present,
                 );
             } else {
-            let to_transfer = VkImageMemoryBarrier {
-                s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                p_next: ptr::null(),
-                src_access_mask: 0,
-                dst_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
-                old_layout: VK_IMAGE_LAYOUT_UNDEFINED,
-                new_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                image: self.src_image,
-                subresource_range,
-            };
-            (self.device_fns.cmd_pipeline_barrier)(
-                self.command_buffer,
-                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT,
-                0,
-                0,
-                ptr::null(),
-                0,
-                ptr::null(),
-                1,
-                &to_transfer,
-            );
-            let copy_region = VkBufferImageCopy {
-                buffer_offset: 0,
-                buffer_row_length: 0,
-                buffer_image_height: 0,
-                image_subresource: VkImageSubresourceLayers {
-                    aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                },
-                image_offset: VkOffset3D { x: 0, y: 0, z: 0 },
-                image_extent: VkExtent3D {
-                    width: src_width as u32,
-                    height: src_height as u32,
-                    depth: 1,
-                },
-            };
-            (self.device_fns.cmd_copy_buffer_to_image)(
-                self.command_buffer,
-                self.staging_buffer,
-                self.src_image,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                1,
-                &copy_region,
-            );
-            let to_sampled = VkImageMemoryBarrier {
-                s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                p_next: ptr::null(),
-                src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
-                dst_access_mask: VK_ACCESS_SHADER_READ_BIT,
-                old_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                new_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                image: self.src_image,
-                subresource_range,
-            };
-            (self.device_fns.cmd_pipeline_barrier)(
-                self.command_buffer,
-                VK_PIPELINE_STAGE_TRANSFER_BIT,
-                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                0,
-                0,
-                ptr::null(),
-                0,
-                ptr::null(),
-                1,
-                &to_sampled,
-            );
+                let to_transfer = VkImageMemoryBarrier {
+                    s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                    p_next: ptr::null(),
+                    src_access_mask: 0,
+                    dst_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                    old_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+                    new_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                    dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                    image: src_image,
+                    subresource_range,
+                };
+                (self.device_fns.cmd_pipeline_barrier)(
+                    command_buffer,
+                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0,
+                    0,
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    1,
+                    &to_transfer,
+                );
+                let copy_region = VkBufferImageCopy {
+                    buffer_offset: 0,
+                    buffer_row_length: 0,
+                    buffer_image_height: 0,
+                    image_subresource: VkImageSubresourceLayers {
+                        aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                    image_offset: VkOffset3D { x: 0, y: 0, z: 0 },
+                    image_extent: VkExtent3D {
+                        width: src_width as u32,
+                        height: src_height as u32,
+                        depth: 1,
+                    },
+                };
+                (self.device_fns.cmd_copy_buffer_to_image)(
+                    command_buffer,
+                    staging_buffer,
+                    src_image,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    1,
+                    &copy_region,
+                );
+                let to_sampled = VkImageMemoryBarrier {
+                    s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                    p_next: ptr::null(),
+                    src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                    dst_access_mask: VK_ACCESS_SHADER_READ_BIT,
+                    old_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    new_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                    dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                    image: src_image,
+                    subresource_range,
+                };
+                (self.device_fns.cmd_pipeline_barrier)(
+                    command_buffer,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                    0,
+                    0,
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    1,
+                    &to_sampled,
+                );
 
-            let clear_value = VkClearValue {
-                color: [0.0, 0.0, 0.0, 1.0],
-            };
-            let render_area = VkRect2D {
-                offset: VkOffset2D { x: 0, y: 0 },
-                extent: self.swapchain_extent,
-            };
-            let render_pass_begin = VkRenderPassBeginInfo {
-                s_type: VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-                p_next: ptr::null(),
-                render_pass: if full_target_rect {
-                    self.render_pass_full
-                } else {
-                    self.render_pass
-                },
-                framebuffer: self.framebuffers[image_slot],
-                render_area,
-                clear_value_count: 1,
-                p_clear_values: &clear_value,
-            };
-            (self.device_fns.cmd_begin_render_pass)(
-                self.command_buffer,
-                &render_pass_begin,
-                VK_SUBPASS_CONTENTS_INLINE,
-            );
-            let (pipeline, descriptor_set) = match filter {
-                ScalingFilter::Nearest => (self.pipeline_nearest, self.descriptor_nearest),
-                ScalingFilter::Smooth => (self.pipeline_smooth, self.descriptor_smooth),
-            };
-            (self.device_fns.cmd_bind_pipeline)(
-                self.command_buffer,
-                VK_PIPELINE_BIND_POINT_GRAPHICS,
-                pipeline,
-            );
-            (self.device_fns.cmd_bind_descriptor_sets)(
-                self.command_buffer,
-                VK_PIPELINE_BIND_POINT_GRAPHICS,
-                self.pipeline_layout,
-                0,
-                1,
-                &descriptor_set,
-                0,
-                ptr::null(),
-            );
-            let viewport = VkViewport {
-                x: rect.x as f32,
-                y: rect.y as f32,
-                width: rect.width as f32,
-                height: rect.height as f32,
-                min_depth: 0.0,
-                max_depth: 1.0,
-            };
-            (self.device_fns.cmd_set_viewport)(self.command_buffer, 0, 1, &viewport);
-            let scissor = VkRect2D {
-                offset: VkOffset2D {
-                    x: rect.x as i32,
-                    y: rect.y as i32,
-                },
-                extent: VkExtent2D {
-                    width: rect.width as u32,
-                    height: rect.height as u32,
-                },
-            };
-            (self.device_fns.cmd_set_scissor)(self.command_buffer, 0, 1, &scissor);
-            let params: [f32; 4] = [
-                src_width as f32,
-                src_height as f32,
-                1.0 / rect.width as f32,
-                1.0 / rect.height as f32,
-            ];
-            (self.device_fns.cmd_push_constants)(
-                self.command_buffer,
-                self.pipeline_layout,
-                VK_SHADER_STAGE_FRAGMENT_BIT,
-                0,
-                16,
-                params.as_ptr() as *const c_void,
-            );
-            (self.device_fns.cmd_draw)(self.command_buffer, 3, 1, 0, 0);
-            (self.device_fns.cmd_end_render_pass)(self.command_buffer);
+                let clear_value = VkClearValue {
+                    color: [0.0, 0.0, 0.0, 1.0],
+                };
+                let render_area = VkRect2D {
+                    offset: VkOffset2D { x: 0, y: 0 },
+                    extent: self.swapchain_extent,
+                };
+                let render_pass_begin = VkRenderPassBeginInfo {
+                    s_type: VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                    p_next: ptr::null(),
+                    render_pass: if full_target_rect {
+                        self.render_pass_full
+                    } else {
+                        self.render_pass
+                    },
+                    framebuffer: self.framebuffers[image_slot],
+                    render_area,
+                    clear_value_count: 1,
+                    p_clear_values: &clear_value,
+                };
+                (self.device_fns.cmd_begin_render_pass)(
+                    command_buffer,
+                    &render_pass_begin,
+                    VK_SUBPASS_CONTENTS_INLINE,
+                );
+                let (pipeline, descriptor_set) = match filter {
+                    ScalingFilter::Nearest => (self.pipeline_nearest, descriptor_nearest),
+                    ScalingFilter::Smooth => (self.pipeline_smooth, descriptor_smooth),
+                };
+                (self.device_fns.cmd_bind_pipeline)(
+                    command_buffer,
+                    VK_PIPELINE_BIND_POINT_GRAPHICS,
+                    pipeline,
+                );
+                (self.device_fns.cmd_bind_descriptor_sets)(
+                    command_buffer,
+                    VK_PIPELINE_BIND_POINT_GRAPHICS,
+                    self.pipeline_layout,
+                    0,
+                    1,
+                    &descriptor_set,
+                    0,
+                    ptr::null(),
+                );
+                let viewport = VkViewport {
+                    x: rect.x as f32,
+                    y: rect.y as f32,
+                    width: rect.width as f32,
+                    height: rect.height as f32,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                };
+                (self.device_fns.cmd_set_viewport)(command_buffer, 0, 1, &viewport);
+                let scissor = VkRect2D {
+                    offset: VkOffset2D {
+                        x: rect.x as i32,
+                        y: rect.y as i32,
+                    },
+                    extent: VkExtent2D {
+                        width: rect.width as u32,
+                        height: rect.height as u32,
+                    },
+                };
+                (self.device_fns.cmd_set_scissor)(command_buffer, 0, 1, &scissor);
+                if filter == ScalingFilter::Smooth {
+                    let params: [f32; 4] = [
+                        src_width as f32,
+                        src_height as f32,
+                        1.0 / rect.width as f32,
+                        1.0 / rect.height as f32,
+                    ];
+                    (self.device_fns.cmd_push_constants)(
+                        command_buffer,
+                        self.pipeline_layout,
+                        VK_SHADER_STAGE_FRAGMENT_BIT,
+                        0,
+                        16,
+                        params.as_ptr() as *const c_void,
+                    );
+                }
+                (self.device_fns.cmd_draw)(command_buffer, 3, 1, 0, 0);
+                (self.device_fns.cmd_end_render_pass)(command_buffer);
             }
-            if (self.device_fns.end_command_buffer)(self.command_buffer) != VK_SUCCESS {
+            if (self.device_fns.end_command_buffer)(command_buffer) != VK_SUCCESS {
                 return GpuPresentResult::Failed;
             }
-            let wait_semaphores = [self.acquire_semaphore];
+            let wait_semaphores = [acquire_semaphore];
             let wait_stages = [if direct_upload {
                 VK_PIPELINE_STAGE_TRANSFER_BIT
             } else {
                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
             }];
             let signal_semaphores = [self.render_finished[image_slot]];
-            let command_buffers = [self.command_buffer];
+            let command_buffers = [command_buffer];
             let submit_info = VkSubmitInfo {
                 s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
                 p_next: ptr::null(),
@@ -3790,16 +3948,12 @@ impl VulkanPresenter {
                 signal_semaphore_count: 1,
                 p_signal_semaphores: signal_semaphores.as_ptr(),
             };
-            if (self.device_fns.queue_submit)(
-                self.queue,
-                1,
-                &submit_info,
-                self.fence,
-            ) != VK_SUCCESS
-            {
+            if (self.device_fns.queue_submit)(self.queue, 1, &submit_info, fence) != VK_SUCCESS {
                 return GpuPresentResult::Failed;
             }
-            self.fence_pending = true;
+            self.frames[slot].fence_pending = true;
+            self.image_in_flight[image_slot] = Some(slot);
+            self.frame_index = (slot + 1) % FRAMES_IN_FLIGHT;
 
             let swapchains = [self.swapchain];
             let image_indices = [image_index];
@@ -3833,20 +3987,22 @@ impl Drop for VulkanPresenter {
     fn drop(&mut self) {
         unsafe {
             if !self.device.is_null() {
-                if self.fence_pending {
-                    let fences = [self.fence];
-                    let _ = (self.device_fns.wait_for_fences)(
-                        self.device,
-                        1,
-                        fences.as_ptr(),
-                        1,
-                        u64::MAX,
-                    );
-                    self.fence_pending = false;
+                for slot in 0..FRAMES_IN_FLIGHT {
+                    if self.frames[slot].fence_pending {
+                        let fences = [self.frames[slot].fence];
+                        let _ = (self.device_fns.wait_for_fences)(
+                            self.device,
+                            1,
+                            fences.as_ptr(),
+                            1,
+                            u64::MAX,
+                        );
+                        self.frames[slot].fence_pending = false;
+                    }
                 }
                 let _ = (self.device_fns.device_wait_idle)(self.device);
                 self.destroy_swapchain_objects();
-                self.destroy_source_image();
+                self.destroy_all_source_images();
                 self.destroy_render_pass_objects();
                 if self.descriptor_pool != 0 {
                     (self.device_fns.destroy_descriptor_pool)(
@@ -3912,7 +4068,7 @@ impl Drop for VulkanPresenter {
                     );
                     self.sampler_smooth = 0;
                 }
-                self.destroy_staging();
+                self.destroy_all_staging();
                 if self.command_pool != 0 {
                     (self.device_fns.destroy_command_pool)(
                         self.device,
@@ -3921,17 +4077,23 @@ impl Drop for VulkanPresenter {
                     );
                     self.command_pool = 0;
                 }
-                if self.fence != 0 {
-                    (self.device_fns.destroy_fence)(self.device, self.fence, ptr::null());
-                    self.fence = 0;
-                }
-                if self.acquire_semaphore != 0 {
-                    (self.device_fns.destroy_semaphore)(
-                        self.device,
-                        self.acquire_semaphore,
-                        ptr::null(),
-                    );
-                    self.acquire_semaphore = 0;
+                for slot in 0..FRAMES_IN_FLIGHT {
+                    if self.frames[slot].fence != 0 {
+                        (self.device_fns.destroy_fence)(
+                            self.device,
+                            self.frames[slot].fence,
+                            ptr::null(),
+                        );
+                        self.frames[slot].fence = 0;
+                    }
+                    if self.frames[slot].acquire_semaphore != 0 {
+                        (self.device_fns.destroy_semaphore)(
+                            self.device,
+                            self.frames[slot].acquire_semaphore,
+                            ptr::null(),
+                        );
+                        self.frames[slot].acquire_semaphore = 0;
+                    }
                 }
                 (self.instance_fns.destroy_device)(self.device, ptr::null());
                 self.device = ptr::null_mut();
@@ -3958,3 +4120,35 @@ const _ASSERT_STRUCT_SIZES: [usize; 3] = [
     size_of::<VkBufferImageCopy>(),
     size_of::<VkSwapchainCreateInfoKhr>(),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staging_memory_prefers_wc_system_ram_then_cached_then_bar() {
+        let mut props: VkPhysicalDeviceMemoryProperties = unsafe { zeroed() };
+        props.memory_type_count = 4;
+        // 0: device-local VRAM only (not host-visible)
+        props.memory_types[0].property_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        // 1: device-local BAR (host-visible + coherent)
+        props.memory_types[1].property_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+            | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+            | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        // 2: cached system RAM
+        props.memory_types[2].property_flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+            | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+            | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        // 3: uncached write-combining system RAM
+        props.memory_types[3].property_flags =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+        assert_eq!(find_staging_memory_type(&props, 0b1111), Some((3, true)));
+        // Without WC system RAM (e.g. UMA/iGPU), fall back to cached system RAM before BAR.
+        assert_eq!(find_staging_memory_type(&props, 0b0111), Some((2, true)));
+        // Only BAR left.
+        assert_eq!(find_staging_memory_type(&props, 0b0011), Some((1, true)));
+        // None host-visible.
+        assert_eq!(find_staging_memory_type(&props, 0b0001), None);
+    }
+}

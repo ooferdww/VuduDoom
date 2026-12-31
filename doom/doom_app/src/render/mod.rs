@@ -1277,6 +1277,7 @@ impl ColorTables {
 
     /// Deterministic base-palette index for a framebuffer RGB pixel.
     #[inline]
+    #[allow(dead_code)] // Exact reference fallback retained for tests.
     pub fn palette_index(&self, color: u32) -> u8 {
         if let Some(index) = self.lookup_exact_pal(color) {
             return index;
@@ -1302,6 +1303,17 @@ impl ColorTables {
         best as u8
     }
 
+    #[inline(always)]
+    fn nearest_pal_index_5bit(&self, color: u32) -> u8 {
+        let lut = self
+            .nearest_pal_5bit
+            .get_or_init(|| build_nearest_pal_5bit(&self.pal_u32));
+        let r = ((color >> 19) & 0x1F) as usize;
+        let g = ((color >> 11) & 0x1F) as usize;
+        let b = ((color >> 3) & 0x1F) as usize;
+        lut[(r << 10) | (g << 5) | b]
+    }
+
     /// Fast base-palette index for per-pixel Boom translucency. Exact palette
     /// colors still map exactly; smooth/interpolated colors use a lazily
     /// built 5-bit RGB nearest-palette table instead of scanning all 256
@@ -1311,13 +1323,7 @@ impl ColorTables {
         if let Some(index) = self.lookup_exact_pal(color) {
             return index;
         }
-        let lut = self
-            .nearest_pal_5bit
-            .get_or_init(|| build_nearest_pal_5bit(&self.pal_u32));
-        let r = ((color >> 19) & 0x1F) as usize;
-        let g = ((color >> 11) & 0x1F) as usize;
-        let b = ((color >> 3) & 0x1F) as usize;
-        lut[(r << 10) | (g << 5) | b]
+        self.nearest_pal_index_5bit(color)
     }
 
     #[inline]
@@ -1328,7 +1334,7 @@ impl ColorTables {
         if color & 0xFF00_0000 != 0 {
             return color;
         }
-        fuzz_row[self.palette_index(color) as usize]
+        fuzz_row[self.nearest_pal_index_5bit(color) as usize]
     }
 
     /// Vanilla parity fuzz through exact `COLORMAP[6]`. Base-palette RGB

@@ -10,7 +10,7 @@
 //! fall back to GDI without panicking.
 
 use std::ffi::{c_char, c_void};
-use std::mem::transmute_copy;
+use std::mem::{size_of, transmute_copy};
 use std::ptr;
 
 use super::GpuPresentResult;
@@ -38,6 +38,9 @@ const DXGI_USAGE_RENDER_TARGET_OUTPUT: u32 = 0x20;
 const DXGI_SWAP_EFFECT_DISCARD: u32 = 0;
 const DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL: u32 = 3;
 const DXGI_SWAP_EFFECT_FLIP_DISCARD: u32 = 4;
+const DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING: u32 = 0x800;
+const DXGI_PRESENT_ALLOW_TEARING: u32 = 0x200;
+const DXGI_FEATURE_PRESENT_ALLOW_TEARING: u32 = 0;
 const SWAP_EFFECTS: [u32; 3] = [
     DXGI_SWAP_EFFECT_FLIP_DISCARD,
     DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
@@ -47,23 +50,27 @@ const SWAP_EFFECTS: [u32; 3] = [
 const D3D11_BIND_SHADER_RESOURCE: u32 = 0x8;
 const D3D11_BIND_CONSTANT_BUFFER: u32 = 0x4;
 const D3D11_USAGE_DEFAULT: u32 = 0;
+const D3D11_USAGE_DYNAMIC: u32 = 2;
+const D3D11_CPU_ACCESS_WRITE: u32 = 0x10000;
+const D3D11_MAP_WRITE_DISCARD: u32 = 4;
 const D3D11_FILTER_MIN_MAG_MIP_POINT: u32 = 0;
 const D3D11_FILTER_MIN_MAG_MIP_LINEAR: u32 = 0x15;
 const D3D11_TEXTURE_ADDRESS_CLAMP: u32 = 3;
 const D3D11_COMPARISON_NEVER: u32 = 1;
 const D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST: u32 = 4;
 
-// COM vtable slots (verified against Windows SDK d3d11.h / dxgi.h):
+// COM vtable slots (verified against Windows SDK d3d11.h / dxgi.h / dxgi1_5.h):
 // IUnknown::Release = 2;
 // ID3D11Device::CreateBuffer = 3, CreateTexture2D = 5,
 //   CreateShaderResourceView = 7, CreateRenderTargetView = 9,
 //   CreateVertexShader = 12, CreatePixelShader = 15, CreateSamplerState = 23;
 // ID3D11DeviceContext::VSSetConstantBuffers = 7, PSSetShaderResources = 8,
 //   PSSetShader = 9, PSSetSamplers = 10, VSSetShader = 11, Draw = 13,
-//   PSSetConstantBuffers = 16, IASetInputLayout = 17,
+//   Map = 14, Unmap = 15, PSSetConstantBuffers = 16, IASetInputLayout = 17,
 //   IASetPrimitiveTopology = 24, OMSetRenderTargets = 33, RSSetViewports = 44,
 //   UpdateSubresource = 48, ClearRenderTargetView = 50;
-// IDXGISwapChain::Present = 8, GetBuffer = 9, ResizeBuffers = 13.
+// IDXGISwapChain::Present = 8, GetBuffer = 9, ResizeBuffers = 13;
+// IDXGIFactory5::CheckFeatureSupport = 28.
 const COM_RELEASE: usize = 2;
 const DEVICE_CREATE_BUFFER: usize = 3;
 const DEVICE_CREATE_TEXTURE2D: usize = 5;
@@ -77,6 +84,8 @@ const CONTEXT_PS_SET_SHADER: usize = 9;
 const CONTEXT_PS_SET_SAMPLERS: usize = 10;
 const CONTEXT_VS_SET_SHADER: usize = 11;
 const CONTEXT_DRAW: usize = 13;
+const CONTEXT_MAP: usize = 14;
+const CONTEXT_UNMAP: usize = 15;
 const CONTEXT_PS_SET_CONSTANT_BUFFERS: usize = 16;
 const CONTEXT_IA_SET_INPUT_LAYOUT: usize = 17;
 const CONTEXT_IA_SET_PRIMITIVE_TOPOLOGY: usize = 24;
@@ -87,6 +96,7 @@ const CONTEXT_CLEAR_RENDER_TARGET_VIEW: usize = 50;
 const SWAPCHAIN_PRESENT: usize = 8;
 const SWAPCHAIN_GET_BUFFER: usize = 9;
 const SWAPCHAIN_RESIZE_BUFFERS: usize = 13;
+const FACTORY5_CHECK_FEATURE_SUPPORT: usize = 28;
 
 // ID3DBlob::GetBufferPointer = 3, GetBufferSize = 4 (Release = 2).
 const BLOB_GET_BUFFER_POINTER: usize = 3;
@@ -106,6 +116,21 @@ const IID_ID3D11_TEXTURE2D: Guid = Guid {
     data3: 0x4e89,
     data4: [0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c],
 };
+
+// DEFINE_GUID(IID_IDXGIFactory5, 0x7632e1f5, 0xee65, 0x4dca, 0x87, 0xfd, 0x84, 0xcd, 0x75, 0xf8, 0x83, 0x8d)
+const IID_IDXGIFACTORY5: Guid = Guid {
+    data1: 0x7632_e1f5,
+    data2: 0xee65,
+    data3: 0x4dca,
+    data4: [0x87, 0xfd, 0x84, 0xcd, 0x75, 0xf8, 0x83, 0x8d],
+};
+
+#[repr(C)]
+struct D3d11MappedSubresource {
+    p_data: *mut c_void,
+    row_pitch: u32,
+    depth_pitch: u32,
+}
 
 #[repr(C)]
 struct DxgiRational {
@@ -270,6 +295,66 @@ unsafe fn swapchain_resize_buffers(
     let resize: unsafe extern "system" fn(ComPtr, u32, u32, u32, u32, u32) -> Hresult =
         com_method(swapchain, SWAPCHAIN_RESIZE_BUFFERS);
     resize(swapchain, buffer_count, width, height, format, flags)
+}
+
+unsafe fn context_map(
+    context: ComPtr,
+    resource: ComPtr,
+    subresource: u32,
+    map_type: u32,
+    map_flags: u32,
+    mapped: *mut D3d11MappedSubresource,
+) -> Hresult {
+    let map: unsafe extern "system" fn(
+        ComPtr,
+        ComPtr,
+        u32,
+        u32,
+        u32,
+        *mut D3d11MappedSubresource,
+    ) -> Hresult = com_method(context, CONTEXT_MAP);
+    map(context, resource, subresource, map_type, map_flags, mapped)
+}
+
+unsafe fn context_unmap(context: ComPtr, resource: ComPtr, subresource: u32) {
+    let unmap: unsafe extern "system" fn(ComPtr, ComPtr, u32) =
+        com_method(context, CONTEXT_UNMAP);
+    unmap(context, resource, subresource);
+}
+
+/// Query DXGI 1.5 for windowed flip-model tearing (`DXGI_PRESENT_ALLOW_TEARING`).
+/// Returns `false` safely on older Windows / missing `dxgi.dll` or `IDXGIFactory5`.
+unsafe fn query_allow_tearing() -> bool {
+    let library = LoadLibraryA(b"dxgi.dll\0".as_ptr() as *const c_char);
+    if library.is_null() {
+        return false;
+    }
+    let supported = (|| -> bool {
+        let proc = GetProcAddress(library, b"CreateDXGIFactory1\0".as_ptr() as *const c_char);
+        if proc.is_null() {
+            return false;
+        }
+        let create_factory1: unsafe extern "system" fn(*const Guid, *mut ComPtr) -> Hresult =
+            transmute_copy(&proc);
+        let mut factory5: ComPtr = ptr::null_mut();
+        if create_factory1(&IID_IDXGIFACTORY5, &mut factory5) < 0 || factory5.is_null() {
+            com_release(factory5);
+            return false;
+        }
+        let check: unsafe extern "system" fn(ComPtr, u32, *mut c_void, u32) -> Hresult =
+            com_method(factory5, FACTORY5_CHECK_FEATURE_SUPPORT);
+        let mut allow_tearing: u32 = 0;
+        let hr = check(
+            factory5,
+            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+            (&mut allow_tearing as *mut u32) as *mut c_void,
+            size_of::<u32>() as u32,
+        );
+        com_release(factory5);
+        hr >= 0 && allow_tearing != 0
+    })();
+    FreeLibrary(library);
+    supported
 }
 
 unsafe fn context_update_subresource(
@@ -616,6 +701,11 @@ pub struct D3d11Presenter {
     height: usize,
     /// DXGI present sync interval: 0 = immediate/unsynced (default), 1 = vsync.
     sync_interval: u32,
+    /// True when flip-model swap chain was created with
+    /// `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` and `Present(0, ALLOW_TEARING)` is valid.
+    allow_tearing: bool,
+    /// Flags passed to swap-chain creation and preserved across `ResizeBuffers`.
+    swapchain_flags: u32,
     src_texture: ComPtr,
     src_srv: ComPtr,
     src_width: usize,
@@ -641,90 +731,106 @@ impl D3d11Presenter {
         }
 
         unsafe {
+            let tearing_supported = query_allow_tearing();
             for swap_effect in SWAP_EFFECTS {
-                let desc = DxgiSwapChainDesc {
-                    buffer_desc: DxgiModeDesc {
-                        width: width_u32,
-                        height: height_u32,
-                        refresh_rate: DxgiRational {
-                            numerator: 0,
-                            denominator: 0,
+                let is_flip_model = swap_effect == DXGI_SWAP_EFFECT_FLIP_DISCARD
+                    || swap_effect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+                let buffer_count = if is_flip_model { 3 } else { 2 };
+                // Prefer tearing-enabled flip-model when supported, falling back
+                // cleanly to flags=0 on drivers that reject ALLOW_TEARING.
+                let flag_attempts: &[u32] = if is_flip_model && tearing_supported {
+                    &[DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, 0]
+                } else {
+                    &[0]
+                };
+                for &swapchain_flags in flag_attempts {
+                    let allow_tearing = swapchain_flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING != 0;
+                    let desc = DxgiSwapChainDesc {
+                        buffer_desc: DxgiModeDesc {
+                            width: width_u32,
+                            height: height_u32,
+                            refresh_rate: DxgiRational {
+                                numerator: 0,
+                                denominator: 0,
+                            },
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            scanline_ordering: 0,
+                            scaling: 0,
                         },
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        scanline_ordering: 0,
-                        scaling: 0,
-                    },
-                    sample_desc: DxgiSampleDesc {
-                        count: 1,
-                        quality: 0,
-                    },
-                    buffer_usage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                    buffer_count: 2,
-                    output_window: hwnd,
-                    windowed: 1,
-                    swap_effect,
-                    flags: 0,
-                };
-                let mut swapchain: ComPtr = ptr::null_mut();
-                let mut device: ComPtr = ptr::null_mut();
-                let mut context: ComPtr = ptr::null_mut();
-                let mut feature_level: u32 = 0;
-                let hr = D3D11CreateDeviceAndSwapChain(
-                    ptr::null_mut(),
-                    D3D_DRIVER_TYPE_HARDWARE,
-                    ptr::null_mut(),
-                    0,
-                    FEATURE_LEVELS.as_ptr(),
-                    FEATURE_LEVELS.len() as u32,
-                    D3D11_SDK_VERSION,
-                    &desc,
-                    &mut swapchain,
-                    &mut device,
-                    &mut feature_level,
-                    &mut context,
-                );
-                if hr < 0 || swapchain.is_null() || device.is_null() || context.is_null() {
-                    com_release(swapchain);
-                    com_release(context);
-                    com_release(device);
-                    continue;
+                        sample_desc: DxgiSampleDesc {
+                            count: 1,
+                            quality: 0,
+                        },
+                        buffer_usage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                        buffer_count,
+                        output_window: hwnd,
+                        windowed: 1,
+                        swap_effect,
+                        flags: swapchain_flags,
+                    };
+                    let mut swapchain: ComPtr = ptr::null_mut();
+                    let mut device: ComPtr = ptr::null_mut();
+                    let mut context: ComPtr = ptr::null_mut();
+                    let mut feature_level: u32 = 0;
+                    let hr = D3D11CreateDeviceAndSwapChain(
+                        ptr::null_mut(),
+                        D3D_DRIVER_TYPE_HARDWARE,
+                        ptr::null_mut(),
+                        0,
+                        FEATURE_LEVELS.as_ptr(),
+                        FEATURE_LEVELS.len() as u32,
+                        D3D11_SDK_VERSION,
+                        &desc,
+                        &mut swapchain,
+                        &mut device,
+                        &mut feature_level,
+                        &mut context,
+                    );
+                    if hr < 0 || swapchain.is_null() || device.is_null() || context.is_null() {
+                        com_release(swapchain);
+                        com_release(context);
+                        com_release(device);
+                        continue;
+                    }
+                    let mut backbuffer: ComPtr = ptr::null_mut();
+                    let get_hr =
+                        swapchain_get_buffer(swapchain, 0, &IID_ID3D11_TEXTURE2D, &mut backbuffer);
+                    if get_hr < 0 || backbuffer.is_null() {
+                        com_release(backbuffer);
+                        com_release(swapchain);
+                        com_release(context);
+                        com_release(device);
+                        continue;
+                    }
+                    let mut presenter = Self {
+                        device,
+                        context,
+                        swapchain,
+                        backbuffer,
+                        rtv: ptr::null_mut(),
+                        width,
+                        height,
+                        sync_interval: 0,
+                        allow_tearing,
+                        swapchain_flags,
+                        src_texture: ptr::null_mut(),
+                        src_srv: ptr::null_mut(),
+                        src_width: 0,
+                        src_height: 0,
+                        vertex_shader: ptr::null_mut(),
+                        pixel_shader_nearest: ptr::null_mut(),
+                        pixel_shader_smooth: ptr::null_mut(),
+                        sampler_nearest: ptr::null_mut(),
+                        sampler_smooth: ptr::null_mut(),
+                        params_buffer: ptr::null_mut(),
+                        params_dims: (0, 0),
+                    };
+                    if presenter.init_pipeline() {
+                        return Some(presenter);
+                    }
+                    // Next attempt (or final failure) drops the partially
+                    // initialized presenter through its Drop impl.
                 }
-                let mut backbuffer: ComPtr = ptr::null_mut();
-                let get_hr =
-                    swapchain_get_buffer(swapchain, 0, &IID_ID3D11_TEXTURE2D, &mut backbuffer);
-                if get_hr < 0 || backbuffer.is_null() {
-                    com_release(backbuffer);
-                    com_release(swapchain);
-                    com_release(context);
-                    com_release(device);
-                    continue;
-                }
-                let mut presenter = Self {
-                    device,
-                    context,
-                    swapchain,
-                    backbuffer,
-                    rtv: ptr::null_mut(),
-                    width,
-                    height,
-                    sync_interval: 0,
-                    src_texture: ptr::null_mut(),
-                    src_srv: ptr::null_mut(),
-                    src_width: 0,
-                    src_height: 0,
-                    vertex_shader: ptr::null_mut(),
-                    pixel_shader_nearest: ptr::null_mut(),
-                    pixel_shader_smooth: ptr::null_mut(),
-                    sampler_nearest: ptr::null_mut(),
-                    sampler_smooth: ptr::null_mut(),
-                    params_buffer: ptr::null_mut(),
-                    params_dims: (0, 0),
-                };
-                if presenter.init_pipeline() {
-                    return Some(presenter);
-                }
-                // Next swap-effect attempt (or final failure) drops the
-                // partially initialized presenter through its Drop impl.
             }
         }
         None
@@ -835,9 +941,10 @@ impl D3d11Presenter {
             return Err(GpuPresentResult::Fallback);
         };
         unsafe {
-            // The swap-chain back-buffer and its RTV references must be
-            // released before ResizeBuffers, then reacquired for the new
-            // extent.
+            // Unbind the RTV from the immediate context before releasing the
+            // swap-chain back-buffer references; otherwise ResizeBuffers can
+            // fail with DXGI_ERROR_INVALID_CALL after a scaled draw.
+            context_om_set_render_targets(self.context, 0, ptr::null(), ptr::null_mut());
             com_release(self.rtv);
             self.rtv = ptr::null_mut();
             com_release(self.backbuffer);
@@ -848,7 +955,7 @@ impl D3d11Presenter {
                 width_u32,
                 height_u32,
                 DXGI_FORMAT_B8G8R8A8_UNORM,
-                0,
+                self.swapchain_flags,
             );
             if hr < 0 {
                 return Err(GpuPresentResult::Failed);
@@ -911,9 +1018,9 @@ impl D3d11Presenter {
                 count: 1,
                 quality: 0,
             },
-            usage: D3D11_USAGE_DEFAULT,
+            usage: D3D11_USAGE_DYNAMIC,
             bind_flags: D3D11_BIND_SHADER_RESOURCE,
-            cpu_access_flags: 0,
+            cpu_access_flags: D3D11_CPU_ACCESS_WRITE,
             misc_flags: 0,
         };
         let mut texture: ComPtr = ptr::null_mut();
@@ -981,6 +1088,11 @@ impl D3d11Presenter {
         else {
             return GpuPresentResult::Fallback;
         };
+        let present_flags = if self.sync_interval == 0 && self.allow_tearing {
+            DXGI_PRESENT_ALLOW_TEARING
+        } else {
+            0
+        };
         // 1:1 presentation needs no shader pass: upload straight to the
         // back buffer (identical for both filters at integer scale).
         if src_width == target_width && src_height == target_height {
@@ -997,7 +1109,7 @@ impl D3d11Presenter {
                     row_pitch,
                     0,
                 );
-                let hr = swapchain_present(self.swapchain, self.sync_interval, 0);
+                let hr = swapchain_present(self.swapchain, self.sync_interval, present_flags);
                 return if hr >= 0 {
                     GpuPresentResult::Presented
                 } else {
@@ -1018,15 +1130,42 @@ impl D3d11Presenter {
             return result;
         }
         unsafe {
-            context_update_subresource(
+            let mut mapped = D3d11MappedSubresource {
+                p_data: ptr::null_mut(),
+                row_pitch: 0,
+                depth_pitch: 0,
+            };
+            if context_map(
                 self.context,
                 self.src_texture,
                 0,
-                ptr::null(),
-                pixels.as_ptr() as *const c_void,
-                row_pitch,
+                D3D11_MAP_WRITE_DISCARD,
                 0,
-            );
+                &mut mapped,
+            ) < 0
+            {
+                return GpuPresentResult::Fallback;
+            }
+            if mapped.p_data.is_null() || mapped.row_pitch < row_pitch {
+                context_unmap(self.context, self.src_texture, 0);
+                return GpuPresentResult::Fallback;
+            }
+            let src_bytes = pixels.as_ptr() as *const u8;
+            let dst_bytes = mapped.p_data as *mut u8;
+            let row_bytes = row_pitch as usize;
+            let dst_pitch = mapped.row_pitch as usize;
+            if dst_pitch == row_bytes {
+                ptr::copy_nonoverlapping(src_bytes, dst_bytes, row_bytes * src_height);
+            } else {
+                for y in 0..src_height {
+                    ptr::copy_nonoverlapping(
+                        src_bytes.add(y * row_bytes),
+                        dst_bytes.add(y * dst_pitch),
+                        row_bytes,
+                    );
+                }
+            }
+            context_unmap(self.context, self.src_texture, 0);
             if self.params_dims != (src_width, src_height) {
                 let params: [f32; 4] = [src_width as f32, src_height as f32, 0.0, 0.0];
                 context_update_subresource(
@@ -1040,8 +1179,14 @@ impl D3d11Presenter {
                 );
                 self.params_dims = (src_width, src_height);
             }
-            let clear = [0.0f32, 0.0, 0.0, 1.0];
-            context_clear_render_target_view(self.context, self.rtv, clear.as_ptr());
+            let full_target_rect = rect.x == 0
+                && rect.y == 0
+                && rect.width == target_width
+                && rect.height == target_height;
+            if !full_target_rect {
+                let clear = [0.0f32, 0.0, 0.0, 1.0];
+                context_clear_render_target_view(self.context, self.rtv, clear.as_ptr());
+            }
             let rtv = self.rtv;
             context_om_set_render_targets(self.context, 1, &rtv, ptr::null_mut());
             let viewport = D3d11Viewport {
@@ -1077,7 +1222,7 @@ impl D3d11Presenter {
             // Unbind the source view before the next frame's upload.
             let null_srv: ComPtr = ptr::null_mut();
             context_ps_set_shader_resources(self.context, 0, 1, &null_srv);
-            let hr = swapchain_present(self.swapchain, self.sync_interval, 0);
+            let hr = swapchain_present(self.swapchain, self.sync_interval, present_flags);
             if hr >= 0 {
                 GpuPresentResult::Presented
             } else {

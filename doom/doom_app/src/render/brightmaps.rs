@@ -27,6 +27,7 @@ use super::textures::normalize_name;
 
 pub const COLORMASK_SIZE: usize = 256;
 pub const EMPTY_MASK: [u8; COLORMASK_SIZE] = [0u8; COLORMASK_SIZE];
+const UNMAPPED_MASK: u32 = u32::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GameFilter {
@@ -57,14 +58,16 @@ pub struct BrightmapSet {
     mask_nonempty: Vec<bool>,
     textures: HashMap<[u8; 8], u32>,
     flats: HashMap<[u8; 8], u32>,
-    /// Sprite index (`GameTables::sprnames` / `SpriteNum`) -> mask index.
-    sprites: HashMap<usize, u32>,
-    /// Fixed state index (`StateNum` 0..NUMSTATES) -> mask index.
+    /// Sprite index (`GameTables::sprnames` / `SpriteNum`) -> mask index
+    /// (`UNMAPPED_MASK` when unmapped).
+    sprites: Vec<u32>,
+    /// Fixed state index (`StateNum` 0..NUMSTATES) -> mask index
+    /// (`UNMAPPED_MASK` when unmapped).
     ///
     /// DeH extended states beyond the fixed `StateNum` enum are not addressable
     /// by the renderer's `Mobj::state` yet; their mappings are skipped with a
     /// warning rather than corrupting the fixed table.
-    states: HashMap<usize, u32>,
+    states: Vec<u32>,
 }
 
 impl Default for BrightmapSet {
@@ -82,8 +85,8 @@ impl BrightmapSet {
             mask_nonempty: vec![false],
             textures: HashMap::new(),
             flats: HashMap::new(),
-            sprites: HashMap::new(),
-            states: HashMap::new(),
+            sprites: vec![UNMAPPED_MASK; NUMSPRITES],
+            states: vec![UNMAPPED_MASK; NUMSTATES],
         }
     }
 
@@ -175,7 +178,7 @@ impl BrightmapSet {
                             for (i, spr) in sprite_names.iter().enumerate() {
                                 let len = spr.iter().position(|&b| b == 0).unwrap_or(spr.len());
                                 if spr[..len].eq_ignore_ascii_case(name_b) {
-                                    self.sprites.insert(i, idx);
+                                    self.sprites[i] = idx;
                                     break;
                                 }
                             }
@@ -223,7 +226,7 @@ impl BrightmapSet {
                         return Err(());
                     };
                     let idx = self.find_definition(&mask_name).ok_or(())?;
-                    self.states.insert(state as usize, idx);
+                    self.states[state as usize] = idx;
                     Ok(())
                 })();
                 if parsed.is_err() {
@@ -266,7 +269,10 @@ impl BrightmapSet {
     /// Brightmap for a sprite index (`SpriteNum as usize`).
     #[inline]
     pub fn sprite_mask_index(&self, sprite: usize) -> Option<&[u8; COLORMASK_SIZE]> {
-        let &idx = self.sprites.get(&sprite)?;
+        let idx = *self.sprites.get(sprite)?;
+        if idx == UNMAPPED_MASK {
+            return None;
+        }
         self.mask_by_idx(idx)
     }
 
@@ -286,7 +292,10 @@ impl BrightmapSet {
     /// Brightmap for a fixed state index (`StateNum as usize`).
     #[inline]
     pub fn state_mask(&self, state: usize) -> Option<&[u8; COLORMASK_SIZE]> {
-        let &idx = self.states.get(&state)?;
+        let idx = *self.states.get(state)?;
+        if idx == UNMAPPED_MASK {
+            return None;
+        }
         self.mask_by_idx(idx)
     }
 
@@ -300,8 +309,10 @@ impl BrightmapSet {
         state: usize,
         sprite: SpriteNum,
     ) -> Option<&[u8; COLORMASK_SIZE]> {
-        if let Some(&idx) = self.states.get(&state) {
-            return self.mask_by_idx(idx);
+        if let Some(&idx) = self.states.get(state) {
+            if idx != UNMAPPED_MASK {
+                return self.mask_by_idx(idx);
+            }
         }
         self.sprite_mask(sprite)
     }
